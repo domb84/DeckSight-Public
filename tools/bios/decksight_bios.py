@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Rebuild the DeckSight r04 BIOS from the stock F7A0133_sign.fd.
+"""Build DeckSight BIOS images from the stock Steam Deck F7A0133_sign.fd.
 
-Pipeline (each step mirrors what was done to produce r04):
+All DeckSight-specific data (EDID, ANX DPCD/OCM tables, panel DCS sequence)
+comes from the named values in decksight_panel.py. With no build options the
+output is byte-identical to ShadeTechnik's signed r04 image.
+
+Pipeline:
   1. Unpack the stock Insyde capsule (.fd) and pull out BIOSIMG (16 MiB flash image).
   2. Replace the boot splash PNG (FFS file F0DA323C..., section 0x19) with
      BiosMaker/UEFIReplace. This recompresses both A/B DXE volumes; the
      UEFIReplace 0.28.0 LZMA encoder is required for byte-identical output.
-  3. Patch both EC firmware copies (0x00000 and 0x40000) with the DeckSight
-     panel tables, then fix the EC checksum.
+  3. Patch both EC firmware copies (0x00000 and 0x40000) with the tables
+     generated from decksight_panel.py, then fix the EC checksum.
   4. Append " DS" to the $BVDT$ BIOS version strings.
   5. Repack BIOSIMG into the capsule, fix the chunk sizes, PE checksums and
      security directories, and attach signatures.
@@ -16,7 +20,26 @@ Signatures: r04 is signed with Insyde's "QA Certificate." key (BIOSCER is an
 RSA-SHA256 signature over BIOSIMG; the inner DRV_IMG PE and the outer flasher PE
 each carry an Authenticode signature). All three are deterministic. Without that
 private key, `--signatures-from` splices the signatures from an existing signed
-.fd and verifies that each one really covers the rebuilt content.
+.fd and verifies that each one really covers the rebuilt content. That only
+succeeds for the unmodified r04 baseline.
+
+Firmware-fix build options (any of them changes the image, so the output must
+be a raw BIOSIMG via --biosimg-only, to be signed by someone holding the key):
+
+  --fix-ec2-swap        write the panel DCS table correctly into EC copy 2
+  --burst               ANX DSI burst mode (SW_PANEL_INFO_1 0x44 -> 0x48, as stock)
+  --rate-select HEX     value for ICNA35xx DCS 0x48 (r04: 0x03)
+  --edid FILE           use a 256-byte EDID file instead of the generated one
+  --hdr-colorimetry     add a CTA BT2020RGB colorimetry block to the generated EDID
+  --stock-splash        keep Valve's boot splash (skips UEFIReplace)
+
+  --audit               attribute every byte that differs from stock
+
+Examples:
+  ./decksight_bios.py ../../bios/F7A0133_sign.fd r04.fd \\
+      --signatures-from ../../bios/F7A0133_DeckSight_signed_r04.fd
+  ./decksight_bios.py ../../bios/F7A0133_sign.fd test.bin --biosimg-only \\
+      --fix-ec2-swap --burst --audit
 """
 
 import argparse
@@ -27,146 +50,81 @@ import struct
 import subprocess
 import sys
 import tempfile
+from dataclasses import replace
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import decksight_panel as panel  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 UEFIREPLACE = os.path.join(REPO, "BiosMaker", "UEFIReplace")
 SPLASH_GUID = "F0DA323C-43A4-48DB-AEFE-CB314F7F5F6E"
 DEFAULT_SPLASH = os.path.join(REPO, "bios", "extracted_logos", "deck_01_png.png")
 
+R04_FD_SHA256 = "4c0b33f4d48b9557337d690d20014941855acd39a1cfb7e3e46d04b1d12403ea"
+R04_BIOSIMG_SHA256 = "5ef3e6e8ddf84fb36c6368156ef67adfd0a92ad362a460fc264c748d653b3549"
+
 EC_BASES = (0x00000, 0x40000)
 EC_SIZE = 0x20000
 
 # ---------------------------------------------------------------------------
-# EC patch data (DeckSight r04)
+# EC layout (stock F7A0133 EC image, identical in both copies)
 # ---------------------------------------------------------------------------
 
-# 256-byte EDID (base block + CTA-861 extension with HDR static metadata),
-# extracted verbatim from r04. The first 128 bytes are also written over the
-# stock panel EDID at 0x68e5.
-R04_EDID_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "r04_edid.bin")
-with open(R04_EDID_FILE, "rb") as _f:
-    R04_EDID = _f.read()
-assert len(R04_EDID) == 256
-
-EDID_STOCK_OFFSET = 0x68e5   # stock Deck panel EDID, overwritten with R04_EDID[:128]
-EDID_EXT_OFFSET = 0x7dcf     # free (0xff) space, receives the full 256-byte EDID
-
-# DPCD init: (slave_id, offset, value) triples, terminated by ff ff ff.
-DPCD_OFFSET = 0x6965
-R04_DPCD = [
-    (0x10, 0x01, 0x0a),  # MAX_LINK_RATE 2.7 Gbps  (stock 0x06)
-    (0x10, 0x02, 0x82),  # MAX_LANE_COUNT 2 + enhanced framing
-    (0x11, 0x00, 0x14),  # LINK_BW_SET               (stock 0x06)
-    (0x11, 0x01, 0x82),
-    (0x11, 0x03, 0x01),
-    (0x11, 0x04, 0x01),
-    (0x11, 0x05, 0x01),
-    (0x11, 0x06, 0x01),
-]
-
-# OCM/SPI panel registers: (register, value) pairs, terminated by ff ff.
-SPI_OFFSET = 0x69ae
-H_ACTIVE, HFP, HSYNC, HBP = 1080, 136, 1, 24
-V_ACTIVE, VFP, VSYNC, VBP = 1920, 20, 1, 15
-FRAME_RATE = 80
-R04_SPI = [
-    (0xa0, H_ACTIVE & 0xff), (0xa1, H_ACTIVE >> 8),
-    (0xa2, HFP & 0xff), (0xa3, HFP >> 8),
-    (0xa4, HSYNC & 0xff), (0xa5, HSYNC >> 8),
-    (0xa6, HBP & 0xff), (0xa7, HBP >> 8),
-    (0xa8, V_ACTIVE & 0xff), (0xa9, V_ACTIVE >> 8),
-    (0xaa, VFP & 0xff), (0xab, VFP >> 8),
-    (0xac, VSYNC & 0xff), (0xad, VSYNC >> 8),
-    (0xae, VBP & 0xff), (0xaf, VBP >> 8),
-    (0x9d, FRAME_RATE),   # SW_PANEL_FRAME_RATE
-    (0xb0, 0x0c),         # SW_PANEL_INFO_0
-    (0xb1, 0x44),         # SW_PANEL_INFO_1 (stock 0x48)
-    (0x9f, 0x7b),         # MISC_NOTIFY_OCM1
-    (0x9e, 0xc0),         # MISC_NOTIFY_OCM0
-]
-
-# MIPI port command table: (register, 32-bit value) records, 5 bytes each.
-# 0x6c GEN_HDR: value = 00 | wc_hi/param2 | wc_lo/param1 | data type
-# 0x70 GEN_PLD_DATA: payload bytes for the following long write
-# 0xaa DELAY (ms), 0xff END
-MIPI_OFFSET = 0x6e55
-GEN_HDR, GEN_PLD, DELAY, END = 0x6c, 0x70, 0xaa, 0xff
-R04_MIPI = [
-    (GEN_PLD, 0x00a5a59c), (GEN_HDR, 0x00000339),   # 9c a5 a5
-    (GEN_HDR, 0x00001105),                          # exit_sleep_mode
-    (DELAY, 60),
-    (GEN_HDR, 0x00034815),                          # 0x48 = 0x03
-    (GEN_HDR, 0x00695315),                          # write_control_display 0x69
-    (GEN_PLD, 0x00000951), (GEN_PLD, 0x00000000),
-    (GEN_HDR, 0x00000639),                          # set_display_brightness (6 bytes)
-    (GEN_HDR, 0x00003405),                          # set_tear_off
-    (GEN_PLD, 0x00100044), (GEN_HDR, 0x00000339),   # set_tear_scanline
-    (GEN_HDR, 0x00003505),                          # set_tear_on
-    (GEN_HDR, 0x00000107),
-    (GEN_HDR, 0x00000007),
-    (GEN_PLD, 0x005a5afd), (GEN_HDR, 0x00000339),   # fd 5a 5a
-    (GEN_HDR, 0x00029f15),                          # 0x9f = 0x02
-    (GEN_PLD, 0x003000ed), (GEN_HDR, 0x00000339),   # ed 00 30
-    (GEN_HDR, 0x00019f15),                          # 0x9f = 0x01
-    (GEN_PLD, 0x000010b4), (GEN_PLD, 0x00001003),
-    (GEN_HDR, 0x00000639),
-    (GEN_HDR, 0x00002905),                          # set_display_on
-    (END, 0),
-]
-
-# 8051 code patches: (offset, stock bytes, new bytes)
-R04_CODE = [
-    (0xf2d2, b"\x02", b"\x01"),          # display_id 2 -> 1 (DeckHD patch)
-    (0xf37d, b"\x68\xe5", b"\x7d\xcf"),  # MOV DPTR,#EDID -> 256-byte EDID at 0x7dcf
-    (0xf3ad, b"\x7f", b"\xff"),          # brightness clamp 0x7f -> 0xff
-]
-
+EDID_STOCK_OFFSET = 0x68e5   # stock Deck panel EDID (128 bytes): receives EDID[:128]
+EDID_EXT_OFFSET = 0x7dcf     # free (0xff) space: receives the full 256-byte EDID
+DPCD_OFFSET = 0x6965         # ANX DPCD table, pushed in display state 0x1F
+OCM_OFFSET = 0x69ae          # ANX OCM panel table, pushed in display state 0x07
+MIPI_OFFSET = 0x6e55         # panel DCS table for display_id 1, run in state 0x13
 EC_CHECKSUM_OFFSET = 0x1f7fe
+
+# Code bytes in the display state machine (bank 0). Each entry: offset, stock
+# bytes, function returning the new bytes for a PanelConfig, description.
+CODE_PATCHES = (
+    (0xf2d2, b"\x02", lambda cfg: bytes([cfg.display_id]),
+     "display_id (selects the DCS table at 0x6e55)"),
+    (0xf37d, b"\x68\xe5", lambda cfg: EDID_EXT_OFFSET.to_bytes(2, "big"),
+     "state 6 EDID push pointer -> full EDID copy"),
+    (0xf3ad, b"\x7f", lambda cfg: bytes([len(cfg.edid_bytes()) - 1]),
+     "state 6 EDID push loop bound (length - 1)"),
+)
 
 VERSION_TAG = b"$BVDT$"
 VERSION_SUFFIX = b" DS"
 
 
-def mipi_bytes(records, byteswap):
-    out = bytearray()
-    for reg, val in records:
-        raw = val.to_bytes(4, "big")
-        if byteswap:
-            raw = raw[::-1]
-        out += bytes([reg]) + raw
-    return bytes(out)
-
-
-def patch_ec(ec, copy_index, replicate_swap_bug):
+def patch_ec(ec, copy_index, config, swap_bug, regions=None):
+    """Apply `config` to one EC copy. `regions` collects (offset, length, label)."""
     ec = bytearray(ec)
-    ec[EDID_STOCK_OFFSET:EDID_STOCK_OFFSET + 128] = R04_EDID[:128]
-    ec[EDID_EXT_OFFSET:EDID_EXT_OFFSET + 256] = R04_EDID
 
-    dpcd = b"".join(bytes(t) for t in R04_DPCD) + b"\xff\xff\xff"
-    ec[DPCD_OFFSET:DPCD_OFFSET + len(dpcd)] = dpcd
+    def put(offset, data, label):
+        ec[offset:offset + len(data)] = data
+        if regions is not None:
+            regions.append((offset, len(data), label))
 
-    spi = b"".join(bytes(t) for t in R04_SPI) + b"\xff\xff"
-    ec[SPI_OFFSET:SPI_OFFSET + len(spi)] = spi
+    edid = config.edid_bytes()
+    put(EDID_STOCK_OFFSET, edid[:128], "EDID base block (stock EDID slot)")
+    put(EDID_EXT_OFFSET, edid, "EDID full copy")
+    put(DPCD_OFFSET, panel.dpcd_table(config.dpcd), "ANX DPCD table")
+    put(OCM_OFFSET, panel.ocm_table(config.ocm), "ANX OCM panel table")
+    # DeckHD's patcher.cpp byte-swapped its table in place on every call, so the
+    # second EC copy received little-endian values. r04 has the same defect.
+    swapped = swap_bug and copy_index == 1
+    put(MIPI_OFFSET, panel.encode_mipi(panel.mipi_records(config.dcs_sequence), swapped),
+        "panel DCS table" + (" (byte-reversed, inherited bug)" if swapped else ""))
 
-    # DeckHD's patcher.cpp byte-swaps its global init table in place on every
-    # patchEC() call, so the second EC copy receives little-endian values. r04
-    # has the same defect; reproduce it to stay byte-identical.
-    swapped = replicate_swap_bug and copy_index == 1
-    mipi = mipi_bytes(R04_MIPI, byteswap=swapped)
-    ec[MIPI_OFFSET:MIPI_OFFSET + len(mipi)] = mipi
-
-    for off, old, new in R04_CODE:
-        if ec[off:off + len(old)] != old:
-            sys.exit(f"EC copy {copy_index}: unexpected bytes at {off:#x} "
-                     f"({ec[off:off + len(old)].hex()} != {old.hex()}); not a stock F7A0133 EC?")
-        ec[off:off + len(new)] = new
+    for offset, stock, new, label in CODE_PATCHES:
+        if ec[offset:offset + len(stock)] != stock:
+            sys.exit(f"EC copy {copy_index}: unexpected bytes at {offset:#x} "
+                     f"({ec[offset:offset + len(stock)].hex()} != {stock.hex()}); "
+                     "not a stock F7A0133 EC?")
+        put(offset, new(config), f"code: {label}")
 
     checksum = sum(ec[0x2000:EC_CHECKSUM_OFFSET]) & 0xffff
-    ec[EC_CHECKSUM_OFFSET:EC_CHECKSUM_OFFSET + 2] = checksum.to_bytes(2, "big")
+    put(EC_CHECKSUM_OFFSET, checksum.to_bytes(2, "big"), "EC checksum")
     return bytes(ec)
 
 
-def tag_version(img):
+def tag_version(img, regions=None):
     img = bytearray(img)
     pos, count = 0, 0
     while True:
@@ -177,10 +135,48 @@ def tag_version(img):
         start = pos + 13
         end = img.index(0, start)
         img[end:end + len(VERSION_SUFFIX)] = VERSION_SUFFIX
+        if regions is not None:
+            regions.append((end, len(VERSION_SUFFIX), "BIOS version suffix ' DS'"))
         pos, count = end, count + 1
     if count != 2:
         sys.exit(f"expected 2 $BVDT$ version strings, found {count}")
     return bytes(img)
+
+
+def changed_ranges(a, b, lo=0, hi=None, gap=8):
+    """Byte ranges where a and b differ; ranges closer than `gap` are merged."""
+    hi = len(a) if hi is None else hi
+    out, i = [], lo
+    while i < hi:
+        if a[i] != b[i]:
+            j = i
+            while j < hi and (a[j] != b[j] or a[j:min(j + gap, hi)] != b[j:min(j + gap, hi)]):
+                j += 1
+            out.append((i, j))
+            i = j
+        else:
+            i += 1
+    return out
+
+
+def audit(stock, built, regions, splash_replaced):
+    """Print every changed range with the build step that explains it."""
+    unexplained = 0
+    print("audit: byte ranges that differ from stock BIOSIMG")
+    for start, end in changed_ranges(stock, built):
+        labels = sorted({label for offset, length, label in regions
+                         if start < offset + length and end > offset})
+        ec = next((i for i, base in enumerate(EC_BASES) if base <= start < base + EC_SIZE), None)
+        where = f"EC{ec + 1}+{start - EC_BASES[ec]:#07x}" if ec is not None else f"{start:#09x}"
+        if not labels and ec is None and splash_replaced:
+            labels = ["DXE volume recompressed by UEFIReplace (boot splash)"]
+        if not labels:
+            labels = ["UNEXPLAINED"]
+            unexplained += 1
+        print(f"  {where:>16}  {end - start:8} bytes  {'; '.join(labels)}")
+    print("audit: every changed byte is explained" if not unexplained
+          else f"audit: {unexplained} UNEXPLAINED range(s)")
+    return unexplained == 0
 
 
 # ---------------------------------------------------------------------------
@@ -376,37 +372,88 @@ def run_uefireplace(biosimg, splash, workdir):
         return f.read()
 
 
+def config_from_args(args):
+    """PanelConfig for the requested build options (baseline r04 if none)."""
+    config = panel.BASELINE_R04
+    if args.burst:
+        config = replace(config, ocm=replace(config.ocm, trans_mode=panel.BURST))
+    if args.rate_select is not None:
+        config = replace(config, dcs_sequence=panel.default_dcs_sequence(args.rate_select))
+    if args.hdr_colorimetry:
+        config = replace(config, edid=replace(config.edid, colorimetry=0x80))
+    if args.edid:
+        with open(args.edid, "rb") as f:
+            config = replace(config, edid_override=f.read())
+    return config
+
+
+def build_biosimg(stock_biosimg, config, args, regions):
+    img = stock_biosimg
+    if not args.stock_splash:
+        os.makedirs(args.work_dir, exist_ok=True)
+        img = run_uefireplace(img, args.splash, args.work_dir)
+        print(f"[2] splash replaced with {os.path.basename(args.splash)} (DXE volumes recompressed)")
+    else:
+        print("[2] splash left as stock")
+
+    img = bytearray(img)
+    for index, base in enumerate(EC_BASES):
+        ec_regions = []
+        img[base:base + EC_SIZE] = patch_ec(img[base:base + EC_SIZE], index, config,
+                                            swap_bug=not args.fix_ec2_swap, regions=ec_regions)
+        regions += [(base + offset, length, label) for offset, length, label in ec_regions]
+    print("[3] EC copies patched" + (" (EC2 DCS table fixed)" if args.fix_ec2_swap
+                                     else " (EC2 swap bug reproduced)"))
+    return tag_version(bytes(img), regions)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("stock_fd", help="stock F7A0133_sign.fd")
     ap.add_argument("output", help="output .fd (or .bin with --biosimg-only)")
     ap.add_argument("--splash", default=DEFAULT_SPLASH, help="replacement boot splash PNG")
+    ap.add_argument("--stock-splash", action="store_true", help="keep Valve's splash (no UEFIReplace)")
     ap.add_argument("--signatures-from", metavar="SIGNED_FD",
                     help="splice and verify BIOSCER/Authenticode signatures from this signed .fd")
     ap.add_argument("--biosimg-only", action="store_true", help="write the raw 16 MiB flash image instead of a .fd")
-    ap.add_argument("--fix-ec2-swap", action="store_true",
-                    help="write the MIPI table correctly into EC copy 2 (NOT byte-identical to r04)")
+    fixes = ap.add_argument_group("firmware fixes (change the image; need --biosimg-only)")
+    fixes.add_argument("--fix-ec2-swap", action="store_true",
+                       help="write the panel DCS table correctly into EC copy 2")
+    fixes.add_argument("--burst", action="store_true",
+                       help="ANX DSI burst mode (SW_PANEL_INFO_1 trans_mode 2, as stock)")
+    fixes.add_argument("--rate-select", type=lambda v: int(v, 0), metavar="VALUE",
+                       help="ICNA35xx DCS 0x48 refresh-rate select value (r04: 0x03)")
+    fixes.add_argument("--edid", metavar="FILE", help="256-byte EDID file instead of the generated one")
+    fixes.add_argument("--hdr-colorimetry", action="store_true",
+                       help="add a CTA BT2020RGB colorimetry block to the generated EDID")
+    ap.add_argument("--audit", action="store_true", help="explain every byte that differs from stock")
     ap.add_argument("--work-dir", default=os.path.expanduser("~/.cache/decksight-bios"),
                     help="scratch dir visible to the host (for UEFIReplace)")
     args = ap.parse_args()
 
+    config = config_from_args(args)
+    is_baseline = (config == panel.BASELINE_R04 and not args.fix_ec2_swap
+                   and not args.stock_splash and args.splash == DEFAULT_SPLASH)
+    if not is_baseline and not args.biosimg_only:
+        sys.exit("build options change the image, so r04's signatures cannot cover it: "
+                 "use --biosimg-only (the result must be signed by the key holder)")
+
     stock_fd = open(args.stock_fd, "rb").read()
     chunks = find_chunks(stock_fd)
     _, img_data, img_size = chunks["BIOSIMG"]
-    biosimg = stock_fd[img_data:img_data + img_size]
-    print(f"[1] BIOSIMG extracted: {img_size:#x} bytes, sha256 {hashlib.sha256(biosimg).hexdigest()[:16]}")
+    stock_biosimg = stock_fd[img_data:img_data + img_size]
+    print(f"[1] BIOSIMG extracted: {img_size:#x} bytes, sha256 {hashlib.sha256(stock_biosimg).hexdigest()[:16]}")
 
-    os.makedirs(args.work_dir, exist_ok=True)
-    biosimg = run_uefireplace(biosimg, args.splash, args.work_dir)
-    print(f"[2] splash replaced with {os.path.basename(args.splash)} (DXE volumes recompressed)")
+    regions = []
+    img = build_biosimg(stock_biosimg, config, args, regions)
+    img_sha = hashlib.sha256(img).hexdigest()
+    print(f"[4] version strings tagged; BIOSIMG sha256 {img_sha}")
+    if is_baseline:
+        print("    baseline: " + ("matches r04 BIOSIMG" if img_sha == R04_BIOSIMG_SHA256
+                                  else "DOES NOT match r04 BIOSIMG"))
 
-    img = bytearray(biosimg)
-    for idx, base in enumerate(EC_BASES):
-        img[base:base + EC_SIZE] = patch_ec(img[base:base + EC_SIZE], idx, not args.fix_ec2_swap)
-    print("[3] EC copies patched" + (" (EC2 MIPI table fixed)" if args.fix_ec2_swap else " (EC2 swap bug reproduced)"))
-
-    img = tag_version(bytes(img))
-    print(f"[4] version strings tagged; BIOSIMG sha256 {hashlib.sha256(img).hexdigest()}")
+    if args.audit and not audit(stock_biosimg, img, regions, not args.stock_splash):
+        sys.exit("audit failed")
 
     if args.biosimg_only:
         out = img
@@ -422,7 +469,10 @@ def main():
 
     with open(args.output, "wb") as f:
         f.write(out)
-    print(f"wrote {args.output} ({len(out):#x} bytes) sha256 {hashlib.sha256(out).hexdigest()}")
+    out_sha = hashlib.sha256(out).hexdigest()
+    print(f"wrote {args.output} ({len(out):#x} bytes) sha256 {out_sha}")
+    if not args.biosimg_only and out_sha == R04_FD_SHA256:
+        print("    identical to ShadeTechnik's signed r04 .fd")
 
 
 if __name__ == "__main__":

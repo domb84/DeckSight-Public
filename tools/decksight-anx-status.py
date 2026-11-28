@@ -6,12 +6,14 @@ The firmware exposes the ANX register mailbox at physical address
 registers. It does not send DCS commands or change bridge/panel configuration
 unless --panel-dcs-read is explicitly supplied. The optional error-latch read
 acknowledges the bridge's latched DSI errors, so use it once per bad-state
-reproduction and record its output.
+reproduction and record its output. --phy-config only reads D-PHY lane count,
+PHY timing, clock divider and chunking registers.
 """
 
 import argparse
 import mmap
 import os
+import random
 import subprocess
 import sys
 import time
@@ -36,6 +38,7 @@ DSI_CMD_PKT_STATUS = 0x74
 DSI_PHY_STATUS = 0xB0
 DSI_INT_STATUS0 = 0xBC
 DSI_INT_STATUS1 = 0xC0
+DSI_CLKMGR_CFG = 0x08
 DSI_DPI_COLOR_CODING = 0x10
 DSI_DPI_CFG_POL = 0x14
 DSI_DPI_LP_CMD_TIM = 0x18
@@ -43,6 +46,8 @@ DSI_PCKHDL_CFG = 0x2C
 DSI_MODE_CFG = 0x34
 DSI_VID_MODE_CFG = 0x38
 DSI_VID_PKT_SIZE = 0x3C
+DSI_VID_NUM_CHUNKS = 0x40
+DSI_VID_NULL_SIZE = 0x44
 DSI_VID_HSA_TIME = 0x48
 DSI_VID_HBP_TIME = 0x4C
 DSI_VID_HLINE_TIME = 0x50
@@ -56,9 +61,77 @@ DSI_GEN_PLD_DATA = 0x70
 DSI_TO_CNT_CFG = 0x78
 DSI_BTA_TO_CNT = 0x8C
 DSI_LPCLK_CTRL = 0x94
+DSI_PHY_TMR_LPCLK_CFG = 0x98
+DSI_PHY_TMR_CFG = 0x9C
+DSI_PHY_RSTZ = 0xA0
+DSI_PHY_IF_CFG = 0xA4
 DCS_MAXIMUM_RETURN_PACKET_HEADER = 0x00000137
 DCS_SHORT_READ_NO_PARAMETER = 0x06
 DCS_READ_COMMANDS = {0x06, 0x07, 0x08, 0x0A, 0x0C, 0x0D, 0x0F}
+PHY_CONFIG_REGISTERS = (
+    ("CLKMGR_CFG", DSI_CLKMGR_CFG),
+    ("VID_NUM_CHUNKS", DSI_VID_NUM_CHUNKS),
+    ("VID_NULL_SIZE", DSI_VID_NULL_SIZE),
+    ("PHY_TMR_LPCLK_CFG", DSI_PHY_TMR_LPCLK_CFG),
+    ("PHY_TMR_CFG", DSI_PHY_TMR_CFG),
+    ("PHY_RSTZ", DSI_PHY_RSTZ),
+    ("PHY_IF_CFG", DSI_PHY_IF_CFG),
+)
+# Bridge-side MIPI TX D-PHY timers (SLAVEID_MIPI_CTRL 0x08, chicago_registers.h).
+# Never captured before 2026-11-28; the last unread per-lane timing block.
+DPHY_TIMER_REGISTERS = (
+    ("MIPI_TX_PORT_PD", 0x00),
+    *((f"PHY_TIMER_{index}", 0x01 + index) for index in range(14)),
+    ("TLPX_COUNTER", 0x18),
+    *((f"PHY_TIMER_{14 + index}", 0x2A + index) for index in range(8)),
+    ("MIPI_PHY", 0x3A),
+)
+# Bridge blocks that follow the incoming eDP video: (name, 16-bit address).
+# The high byte selects the I2C slave, so 0x2284 is slave 0x22, offset 0x84.
+# Interrupt, error-latch, AEC and HDCP registers are left out on purpose, as
+# reading them may clear state. CONFIG should be stable between captures;
+# LIVE values can legitimately move with the host mode or between frames.
+VIDEO_PATH_CONFIG = (
+    ("DP_TOP RST_SEL_0", 0xA010), ("DP_TOP RST_SEL_1", 0xA014),
+    ("DP_TOP RST_CTRL_0", 0xA018), ("DP_TOP RST_CTRL_1", 0xA01C),
+    ("DP_TOP RST_CTRL_2", 0xA020), ("DP_TOP MISC_CTRL", 0xA030),
+    ("MAIN_LINK_CTRL", 0x209C), ("VIDEO_ACTIVE_MASK", 0x20C4),
+    ("VIDEO_FIFO_PRE_FILLER_L", 0x20E8), ("VIDEO_FIFO_PRE_FILLER_H", 0x20EC),
+    ("DP_IP SYSTEM_CTRL_0", 0x3028), ("DP_IP SYSTEM_CTRL_1", 0x302C),
+    ("VPLL_ANALOG_4", 0x7010), ("VPLL_CTRL_0", 0x7014),
+    ("M_FORCE_VALUE_3", 0x20A0), ("M_FORCE_VALUE_2", 0x20A4), ("M_FORCE_VALUE_1", 0x20A8),
+    ("N_FORCE_VALUE_3", 0x20AC), ("N_FORCE_VALUE_2", 0x20B0), ("N_FORCE_VALUE_1", 0x20B4),
+)
+LINK_LAYER_STATE_2 = 0x2284
+VIDEO_PATH_LIVE = (
+    ("DP_TOP POWER_STATUS", 0xA040),
+    ("HTOTAL_DBG", 0x2058), ("VTOTAL_DBG", 0x2080),
+    ("LINK_LAYER_STATE_2", 0x2284),
+    ("VID_M_23_16", 0x2290), ("VID_M_15_8", 0x2294), ("VID_M_7_0", 0x2298),
+    ("NVID_23_16", 0x229C), ("NVID_15_8", 0x22A0), ("NVID_7_0", 0x22A4),
+    ("ACT_PIX_LOW", 0x6010), ("ACT_PIX_HIGH", 0x6014),
+    ("ACT_LINE_LOW", 0x6018), ("ACT_LINE_HIGH", 0x601C),
+    ("VID_STABLE_DET", 0x6040),
+)
+# Bridge interrupt and error flags: (name, 16-bit address, {bit: header name}).
+# Read side effects are undocumented: a read may clear a flag, or hide it from
+# the bridge firmware. The firmware may also clear a flag before we see it, so
+# zero does not prove that no error happened. Nothing here is written.
+FAULT_FLAGS = (
+    ("MAIN_LINK_INTR0", 0x22C0, {}),
+    ("MAIN_LINK_INTR1", 0x22C4, {6: "MSA_UPDATE", 3: "MAIN_LOST", 2: "VOTING_ERROR",
+                                 1: "FIFO_OVERFLOW", 0: "FIFO_UNDERFLOW"}),
+    ("MAIN_LINK_INTR2", 0x22C8, {3: "BE_LINE_ERR", 2: "BS_LINE_ERR",
+                                 1: "BE_FRAME_ERR", 0: "BS_FRAME_ERR"}),
+    ("MAIN_LINK_STATUS_0", 0x22F0, {1: "VIDEO_MN_READY", 0: "VIDEO_UNMUTE"}),
+    ("DPIP_INTR", 0x3320, {3: "ALIGN_UNLOCK", 2: "TRAINING_FAIL", 1: "AUX_ERR",
+                           0: "VID_FORMAT_CHANGE"}),
+    ("VID_INT", 0x60C0, {5: "VSYNC_DET", 4: "V_RES_CHANGED", 3: "H_RES_CHANGED",
+                         2: "SYNC_POL_CHANGED", 1: "VID_TYPE_CHANGED", 0: "STREAM_STABLE"}),
+    ("PLL_INTR", 0x7090, {3: "VPLL_UNLOCK", 2: "APLL_UNLOCK", 1: "APLL_N_CHG", 0: "APLL_FS_CHG"}),
+    ("DP_TOP INTR", 0xA048, {7: "VIDEO_ON", 6: "HDCP1", 5: "SERDES", 4: "VIDEO", 3: "AUDIO",
+                             2: "DPCD", 1: "DP_IP", 0: "MAIN_LINK"}),
+)
 POLL_INTERVAL_SECONDS = 0.001
 POLL_ATTEMPTS = 200
 
@@ -167,6 +240,36 @@ def main() -> int:
         help="read DSI pixel-format and video-mode configuration",
     )
     parser.add_argument(
+        "--phy-config",
+        action="store_true",
+        help="read DSI D-PHY lane count, PHY timing, clock divider and chunking (read-only)",
+    )
+    parser.add_argument(
+        "--dphy-timers",
+        action="store_true",
+        help="read the bridge-side MIPI TX D-PHY timer bytes on slave 0x08 (read-only)",
+    )
+    parser.add_argument(
+        "--video-path",
+        action="store_true",
+        help="read bridge video-path reset, FIFO and timing registers (no interrupt latches)",
+    )
+    parser.add_argument(
+        "--sample-link-state",
+        type=int,
+        default=0,
+        metavar="N",
+        help="read LINK_LAYER_STATE_2 (0x2284) N times and count each value",
+    )
+    parser.add_argument(
+        "--fault-flags",
+        type=int,
+        default=0,
+        metavar="N",
+        help="read the bridge's interrupt/error flags N times and count each value "
+             "(reads may clear flags)",
+    )
+    parser.add_argument(
         "--panel-dcs-read",
         type=dcs_read_command,
         metavar="COMMAND",
@@ -256,6 +359,44 @@ def main() -> int:
             if arguments.video_config
             else None
         )
+        phy_config = (
+            {
+                name: read_anx_register(MIPI_PORT0_SLAVE, register, width=4)
+                for name, register in PHY_CONFIG_REGISTERS
+            }
+            if arguments.phy_config
+            else None
+        )
+        dphy_timers = (
+            {
+                name: read_anx_register(MIPI_CONTROL_SLAVE, register)
+                for name, register in DPHY_TIMER_REGISTERS
+            }
+            if arguments.dphy_timers
+            else None
+        )
+        video_path = (
+            {
+                name: read_anx_register(address >> 8, address & 0xFF)
+                for name, address in VIDEO_PATH_CONFIG + VIDEO_PATH_LIVE
+            }
+            if arguments.video_path
+            else None
+        )
+        link_samples = []
+        for _ in range(arguments.sample_link_state):
+            link_samples.append(
+                read_anx_register(LINK_LAYER_STATE_2 >> 8, LINK_LAYER_STATE_2 & 0xFF)
+            )
+            # Uneven spacing, so samples do not lock to the frame rate.
+            time.sleep(random.uniform(0.001, 0.02))
+        # Keep every reading in order: if a read clears a flag, only the first
+        # round will show it.
+        flag_rounds = []
+        for _ in range(arguments.fault_flags):
+            flag_rounds.append([read_anx_register(address >> 8, address & 0xFF)
+                                for _, address, _ in FAULT_FLAGS])
+            time.sleep(random.uniform(0.001, 0.02))
     except (OSError, TimeoutError) as error:
         print(f"Could not read MIPI TX state: {error}", file=sys.stderr)
         return 3
@@ -305,6 +446,39 @@ def main() -> int:
             f"{video_config['vid_vsa_lines']}/{video_config['vid_vbp_lines']}/"
             f"{video_config['vid_vfp_lines']}/{video_config['vid_vactive_lines']}"
         )
+    if phy_config is not None:
+        print("DSI D-PHY configuration (raw values; decode against the DesignWare databook):")
+        for name, register in PHY_CONFIG_REGISTERS:
+            print(f"  {name} (0xc0:0x{register:02x}): 0x{phy_config[name]:08x}")
+        # PHY_IF_CFG[1:0] is the number of active data lanes minus one.
+        print(f"  active data lanes (PHY_IF_CFG[1:0] + 1): {(phy_config['PHY_IF_CFG'] & 3) + 1}")
+    if dphy_timers is not None:
+        print("Bridge MIPI TX D-PHY timers (slave 0x08, raw bytes):")
+        for name, register in DPHY_TIMER_REGISTERS:
+            print(f"  {name:16} (0x08:0x{register:02x}): 0x{dphy_timers[name]:02x}")
+        # One line for diffing good vs bad captures.
+        print("  compact: " + " ".join(f"{dphy_timers[name]:02x}" for name, _ in DPHY_TIMER_REGISTERS))
+    if video_path is not None:
+        for title, registers in (("config", VIDEO_PATH_CONFIG), ("live", VIDEO_PATH_LIVE)):
+            print(f"Bridge video path, {title}:")
+            for name, address in registers:
+                print(f"  {name:24} (0x{address:04x}): 0x{video_path[name]:02x}")
+            print(f"  compact {title}: " + " ".join(f"{video_path[name]:02x}" for name, _ in registers))
+    if link_samples:
+        counts = {value: link_samples.count(value) for value in sorted(set(link_samples))}
+        print(f"LINK_LAYER_STATE_2 (0x2284), {len(link_samples)} samples: "
+              + ", ".join(f"0x{value:02x} x{count}" for value, count in counts.items()))
+    if flag_rounds:
+        print(f"Bridge interrupt/error flags, {len(flag_rounds)} rounds (first read | all reads):")
+        for index, (name, address, bits) in enumerate(FAULT_FLAGS):
+            values = [row[index] for row in flag_rounds]
+            counts = ", ".join(f"0x{value:02x} x{values.count(value)}" for value in sorted(set(values)))
+            seen = 0
+            for value in values:
+                seen |= value
+            names = [bits.get(bit, f"bit{bit}") for bit in range(7, -1, -1) if seen >> bit & 1]
+            print(f"  {name:18} (0x{address:04x}): 0x{values[0]:02x} | {counts}"
+                  + (f"  seen: {' '.join(names)}" if names else ""))
     return 0
 
 

@@ -274,3 +274,51 @@ general register-dump interface. Do not send guessed bridge writes.
 - [DeckSight discussion 34](https://github.com/ShadeTechnik/DeckSight-Public/discussions/34)
 - [DeckSight discussion 26](https://github.com/ShadeTechnik/DeckSight-Public/discussions/26)
 - [DeckSight discussion 60](https://github.com/ShadeTechnik/DeckSight-Public/discussions/60)
+
+## Complete r04 change inventory (verified 2026-11-28)
+
+`tools/bios/decksight_bios.py bios/F7A0133_sign.fd OUT.fd --signatures-from
+bios/F7A0133_DeckSight_signed_r04.fd` rebuilds r04 byte-identically (sha256
+`4c0b33f4…03ea`). All three spliced signatures verify against the rebuilt
+content. A byte-level diff of stock vs r04 BIOSIMG attributes every changed
+byte to one of the items below. Nothing else differs.
+
+| Where | Change | Source in the tool |
+|---|---|---|
+| EC copy 1 and 2, `0x68E5` | stock panel EDID replaced (first 128 bytes) | `R04_EDID` (`r04_edid.bin`) |
+| EC `0x7DCF` | full 256-byte EDID written into free space | `R04_EDID` |
+| EC `0x6965` | ANX DPCD table: 2 lanes x 2.7 Gbps | `R04_DPCD` |
+| EC `0x69AE` | OCM panel table: 1080x1920 timing, 80 Hz, 4 lanes, `0xB1 = 0x44` non-burst | `R04_SPI` |
+| EC `0x6E55` | panel DCS init (Chipone ICNA35xx sequence) | `R04_MIPI` (copy 2 byte-reversed, inherited bug) |
+| EC `0xF2D2` | display_id 2 → 1 (selects the `0x6E55` table) | `R04_CODE` |
+| EC `0xF37D` | EDID push pointer → `0x7DCF` | `R04_CODE` |
+| EC `0xF3AD` | EDID push length 128 → 256 | `R04_CODE` |
+| EC `0x1F7FE` | EC checksum | computed |
+| BIOSIMG `0x314088`-`0x5774DC`, `0xB14088`-`0xD774DC` | DXE volumes A/B recompressed for the boot splash (plus FFS size/checksum fields) | UEFIReplace 0.28 + `deck_01_png.png` |
+| BIOSIMG `0x6A8015`, `0xEA8015` | `" DS"` appended to `$BVDT$` | `tag_version` |
+
+The only parts that are not plain source data are the EDID blob, the splash
+(it needs the UEFIReplace 0.28 LZMA encoder to be byte-identical) and the
+signatures (Insyde QA key, not available).
+
+### Building from source (2026-11-28)
+
+The r04 data now lives in named form in `tools/bios/decksight_panel.py`:
+generated EDID, DPCD entries, OCM panel timing and mode fields, and the panel DCS
+sequence written as commands. `decksight_bios.py` generates every EC table from
+it. With no options it still produces the signed r04 `.fd` byte-for-byte, and
+`--audit` explains every byte that differs from stock.
+`tools/bios/test_decksight_bios.py` checks this
+(`DECKSIGHT_FULL_BUILD=1` adds the full signed-capsule rebuild).
+
+Firmware fixes are build options, and each one needs `--biosimg-only` because
+r04's signatures cannot cover a changed image:
+
+| Option | Change |
+|---|---|
+| `--fix-ec2-swap` | EC copy 2 DCS table written correctly |
+| `--burst` | `SW_PANEL_INFO_1` trans_mode 2 (`0x48`, as stock) |
+| `--rate-select V` | ICNA35xx DCS `0x48` value (r04 `0x03`) |
+| `--hdr-colorimetry` | CTA BT2020RGB colorimetry block in the generated EDID |
+| `--edid FILE` | any 256-byte EDID |
+| `--stock-splash` | keep Valve's splash, no UEFIReplace needed |
