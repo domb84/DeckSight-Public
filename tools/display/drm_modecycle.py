@@ -7,14 +7,14 @@ text console (KWin gives up the display while its VT is inactive), takes DRM
 master itself and does what gamescope does in Game Mode: full modesets with
 custom 1080x1920 timings (DeckSight.lua blanking) at different refresh rates.
 
-The screen shows colour bars (red, green, blue, white, grey), so a missing
-channel is obvious. After each modeset, label the result with a keyboard or
-controller; the eDP/amdgpu snapshot is logged in greencast_repro.py's format:
+The screen shows colour bars (red, green, blue, white, grey), so the
+cross-feed (red->yellow, green->cyan, blue->magenta) is obvious. After each
+modeset, label the result with a keyboard or controller; the eDP/amdgpu snapshot is logged in greencast_repro.py's format:
 
-  Enter / A        ok               G          green cast
-  C / Up / Y       other colour     S / Down / X   static or garbage
-  B                black            F          flicker
-  Esc / Q / B-btn  quit
+  Enter / A            ok
+  C / Up / Y           cross-feed (colour cast)
+  S / Down / X         static
+  Esc / Q / B / power  quit
 
 The test console (VT5, its login prompt stopped for the run) shows this legend
 and a status line per modeset on any other connected screen, e.g. an external
@@ -31,6 +31,7 @@ import argparse
 import ctypes
 import fcntl
 import glob
+import importlib.util
 import json
 import mmap
 import os
@@ -49,6 +50,7 @@ import greencast_repro as repro  # noqa: E402
 # Mode timings are taken from the gamescope DeckSight.lua that is actually
 # installed, so modesets match Game Mode exactly (see load_lua).
 H_ACTIVE, V_ACTIVE = 1080, 1920
+EDID_H_TIMINGS, EDID_V_TIMINGS = (32, 8, 100), (8, 2, 26)   # KWin's 143.18 MHz mode
 H_FP, H_SYNC, H_BP = 48, 32, 80
 V_FP, V_SYNC, V_BP = 3, 14, 61
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -243,14 +245,11 @@ EV_KEY, EV_ABS, ABS_HAT0Y = 1, 3, 17
 KEY_POWER = 116
 KEYMAP = {
     28: "ok", 96: "ok", 304: "ok",                                   # Enter, KP Enter, A
-    34: "green",                                                      # G
-    46: "other-colour", 103: "other-colour", 544: "other-colour", 307: "other-colour",  # C, Up, dpad up, Y
-    31: "static/garbage", 108: "static/garbage", 545: "static/garbage", 308: "static/garbage",  # S, Down, dpad down, X
-    48: "black", 33: "flicker",                                       # B, F
+    46: "cross-feed", 103: "cross-feed", 544: "cross-feed", 307: "cross-feed",  # C, Up, dpad up, Y
+    31: "static", 108: "static", 545: "static", 308: "static",       # S, Down, dpad down, X
     1: None, 16: None, 305: None, KEY_POWER: None,                    # Esc, Q, B button, power -> quit
 }
-STDIN_MAP = {"": "ok", "g": "green", "c": "other-colour", "s": "static/garbage",
-             "b": "black", "f": "flicker", "q": None}
+STDIN_MAP = {"": "ok", "c": "cross-feed", "s": "static", "q": None}
 EVENT = struct.Struct("llHHi")
 
 
@@ -294,8 +293,7 @@ class Console:
     monitor. Echo is off so keypresses don't clutter it."""
 
     LEGEND = ("DeckSight refresh-rate modeset test  (Deck panel shows colour bars)\r\n"
-              "  Enter/A = ok     C/Up/Y = colour cast     G = green\r\n"
-              "  S/Down/X = static/garbage   B = black   F = flicker\r\n"
+              "  Enter/A = ok     C/Up/Y = cross-feed     S/Down/X = static\r\n"
               "  QUIT: Esc / Q / B-button / POWER BUTTON / Ctrl+Alt+F1 (desktop is restored)\r\n\r\n")
 
     def __init__(self, vt):
@@ -373,7 +371,7 @@ def wait_label(inputs, timeout, vt=None, console=None):
                 if typ == EV_KEY and val == 1 and code in KEYMAP:
                     return KEYMAP[code]
                 if typ == EV_ABS and code == ABS_HAT0Y and val in (-1, 1):
-                    return "other-colour" if val < 0 else "static/garbage"
+                    return "cross-feed" if val < 0 else "static"
     return "timeout"
 
 
@@ -383,6 +381,59 @@ def wait_label(inputs, timeout, vt=None, console=None):
 
 def active_vt():
     return int(open("/sys/class/tty/tty0/active").read().strip().replace("tty", ""))
+
+
+BRIGHTNESS_SERVICE = "decksight-brightnessctrl.service"
+DESKTOP_SETTLE_SECONDS = 5
+
+
+def load_tool(name):
+    """A script from tools/ as a module (their names are not importable)."""
+    sys.dont_write_bytecode = True
+    path = os.path.join(REPO, "tools", name + ".py")
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def host_reset(anx, dsi, action="video"):
+    """Restart DSI video, or the panel too, with a host reset. Returns an error or None."""
+    try:
+        dsi.restart(action, anx.write_anx_register32,
+                    lambda slave, register: anx.read_anx_register(slave, register, width=4),
+                    time.sleep, None, True)
+        return None
+    except (dsi.RestartError, OSError, TimeoutError) as error:
+        return str(error)
+
+
+def read_bridge(anx):
+    """Bridge video-path and DSI timing registers for the mode now on screen."""
+    try:
+        values = {name: anx.read_anx_register(address >> 8, address & 0xFF)
+                  for name, address in anx.VIDEO_PATH_CONFIG + anx.VIDEO_PATH_LIVE}
+        for name, register in (("DSI_HLINE", anx.DSI_VID_HLINE_TIME),
+                               ("DSI_VFP", anx.DSI_VID_VFP_LINES),
+                               ("DSI_VID_MODE", anx.DSI_VID_MODE_CFG)):
+            values[name] = anx.read_anx_register(anx.MIPI_PORT0_SLAVE, register, width=4)
+        return values
+    except (OSError, TimeoutError) as error:
+        return {"error": str(error)}
+
+
+def bridge_report(captures):
+    """Which registers moved between modesets, and their values per capture."""
+    good = [c for c in captures if "error" not in c[2]]
+    print(f"bridge: {len(good)} of {len(captures)} captures read successfully")
+    if not good:
+        return
+    moved = [name for name in good[0][2] if len({c[2][name] for c in good}) > 1]
+    print("bridge registers that never changed: "
+          + ", ".join(name for name in good[0][2] if name not in moved))
+    print("bridge registers that changed: " + (", ".join(moved) or "none"))
+    for hz, label, values in good:
+        print(f"  {hz:3d} Hz {label:10} " + " ".join(f"{name}={values[name]:x}" for name in moved))
 
 
 def main():
@@ -409,11 +460,34 @@ def main():
                     help="spare VT to switch to (must be one fbcon draws on: 4-6 on SteamOS)")
     ap.add_argument("--label-timeout", type=float, default=120, help="seconds to wait for a label")
     ap.add_argument("--stop-on-bad", action="store_true")
+    ap.add_argument("--same-mode", action="store_true",
+                    help="keep one timing (the EDID's 60 Hz mode) and turn the eDP output off and "
+                         "on each time, to test restarts without a timing change")
+    ap.add_argument("--off-seconds", type=float, default=1.0,
+                    help="with --same-mode: how long the output stays off (default: 1.0)")
+    ap.add_argument("--host-reset", choices=("on-bad", "always"),
+                    help="EXPERIMENTAL: restart the bridge's DSI video with a host reset (see "
+                         "tools/decksight-dsi-restart.py). on-bad: after a bad label, then ask "
+                         "again; always: after every mode change, before you label it")
+    ap.add_argument("--restart", choices=("video", "panel"), default="video",
+                    help="with --host-reset: restart only DSI video (default), or also send the "
+                         "EC's panel-off and init commands (the OLED goes dark briefly)")
+    ap.add_argument("--bridge", action="store_true",
+                    help="after each label, read the bridge's video-path registers (pauses the "
+                         "brightness daemon) and report which ones follow the refresh rate")
     ap.add_argument("--dry-run", action="store_true", help="show connector, modes and plan only")
     ap.add_argument("--log")
     a = ap.parse_args()
 
+    if a.same_mode and (a.rates or a.h_timings or a.v_timings or a.max_rate_step):
+        ap.error("--same-mode sets its own timing; don't combine it with rate or timing options")
+    if a.restart != "video" and not a.host_reset:
+        ap.error("--restart panel needs --host-reset on-bad or always")
+    if a.off_seconds < 0:
+        ap.error("--off-seconds must not be negative")
     lua_rates = load_lua(a.lua)
+    if a.same_mode:
+        a.rates, a.h_timings, a.v_timings = [60], EDID_H_TIMINGS, EDID_V_TIMINGS
     if a.h_timings is not None:
         H_FP, H_SYNC, H_BP = a.h_timings
     if a.v_timings is not None:
@@ -429,7 +503,10 @@ def main():
     if a.seed is not None:
         random.seed(a.seed)
     reexec = os.environ.get("DECKSIGHT_INHIBITED")  # second pass under systemd-inhibit
-    if not reexec:
+    if not reexec and a.same_mode:
+        print(f"same mode: output off {a.off_seconds:g} s, then on again with identical timing "
+              f"H {H_FP}/{H_SYNC}/{H_BP}  V {V_FP}/{V_SYNC}/{V_BP} at 60 Hz")
+    elif not reexec:
         print(f"timings from {a.lua}: H {H_FP}/{H_SYNC}/{H_BP}  V {V_FP}/{V_SYNC}/{V_BP}; "
               f"rates {min(a.rates)}-{max(a.rates)} Hz ({len(a.rates)} modes)")
     for hz in sorted({min(a.rates), 60, max(a.rates)} & set(a.rates)) if not reexec else []:
@@ -463,8 +540,21 @@ def main():
     # Watchdog: if this process dies for any reason, go back to the desktop VT.
     gettys = [f"getty@tty{a.vt}.service", f"autovt@tty{a.vt}.service"]
     unmask = "systemctl unmask --runtime " + " ".join(gettys)
+    anx = load_tool("decksight-anx-status") if a.bridge or a.host_reset else None
+    dsi = load_tool("decksight-dsi-restart") if a.host_reset else None
+    resets = {}                      # "before -> after": count
+    captures = []
+    # The EC mailbox has one owner at a time. The watchdog restarts the daemon
+    # too, so it comes back even if this process is killed.
+    paused = bool(anx) and anx.brightness_controller_active()
+    resume = (f"; sleep {DESKTOP_SETTLE_SECONDS}; systemctl start {BRIGHTNESS_SERVICE}"
+              if paused else "")
     subprocess.Popen(["sh", "-c", f"while kill -0 {os.getpid()} 2>/dev/null; do sleep 1; done; "
-                                  f"{unmask} >/dev/null 2>&1; chvt {orig_vt}"], start_new_session=True)
+                                  f"{unmask} >/dev/null 2>&1; chvt {orig_vt}{resume}"],
+                     start_new_session=True)
+    if paused:
+        subprocess.run(["systemctl", "stop", BRIGHTNESS_SERVICE], check=True)
+        time.sleep(0.2)
     # Stop systemd-logind from starting a login prompt on the test VT (it grabbed the
     # keyboard last time). --runtime masks live in /run and vanish on reboot anyway.
     subprocess.run(["systemctl", "mask", "--runtime", *gettys], capture_output=True)
@@ -493,6 +583,12 @@ def main():
             before = repro.snapshot(dev)
             t0 = time.time()
             transition = transition_rates(current, hz, a.rates, a.max_rate_step)
+            if a.same_mode:
+                # Setting an identical mode again can be skipped by the kernel,
+                # so turn the output off first. Nothing else changes.
+                if drm.drmModeSetCrtc(fd, crtc_id, 0, 0, 0, None, 0, None):
+                    raise OSError(ctypes.get_errno(), "could not turn the eDP output off")
+                time.sleep(a.off_seconds)
             for rate_index, rate in enumerate(transition):
                 mode = make_mode(rate)
                 rc = drm.drmModeSetCrtc(
@@ -516,21 +612,56 @@ def main():
                 if len(transition) > 1:
                     status += "  via " + "->".join(map(str, transition)) + " Hz"
                 print(status)
+                reset_error = None
+                if a.host_reset == "always":
+                    reset_error = host_reset(anx, dsi, a.restart)
+                    time.sleep(0.3)
+                if reset_error:
+                    print(f"{a.restart} restart failed, stopping: {reset_error}")
+                    break
                 console.write(status + "\n   label? ")
                 label = wait_label(inputs, a.label_timeout, a.vt, console)
                 console.write(f"{label or 'quit'}\n")
                 if label is None:
                     break
                 counts[label] = counts.get(label, 0) + 1
-                log.write(json.dumps({"time": t0, "kind": "trigger", "trigger": "drm-refresh", "iteration": i,
+                after_reset = None
+                if a.host_reset == "on-bad" and label not in ("ok", "timeout"):
+                    reset_error = host_reset(anx, dsi, a.restart)
+                    if not reset_error:
+                        time.sleep(0.3)
+                        console.write(f"   {a.restart} restart done. Label it again? ")
+                        after_reset = wait_label(inputs, a.label_timeout, a.vt, console) or "quit"
+                        console.write(f"{after_reset}\n")
+                        print(f"   {a.restart} restart: {label} -> {after_reset}")
+                        key = f"{label} -> {after_reset}"
+                        resets[key] = resets.get(key, 0) + 1
+                # Read after labelling, so the reads cannot affect the result
+                # being judged; the mode under test is still active.
+                bridge = read_bridge(anx) if a.bridge else None
+                if a.bridge:
+                    captures.append((hz, label, bridge))
+                log.write(json.dumps({"time": t0, "kind": "trigger", "iteration": i,
+                                      "trigger": "drm-same-mode" if a.same_mode else "drm-refresh",
+                                      "off_seconds": a.off_seconds if a.same_mode else None,
                                       "requested_hz": hz, "previous_hz": previous, "clock_khz": mode.clock, "label": label,
                                       "transition_hz": transition, "step_settle_seconds": a.step_settle,
                                       "random_seed": a.seed,
                                       "timings": {"h": [H_FP, H_SYNC, H_BP], "v": [V_FP, V_SYNC, V_BP],
                                                   "lua": a.lua},
-                                      "before": before, "after": after, "kernel": kmsgs}) + "\n")
+                                      "host_reset": a.host_reset,
+                                      "restart": a.restart if a.host_reset else None, "after_reset": after_reset,
+                                      "reset_error": reset_error,
+                                      "before": before, "after": after, "bridge": bridge,
+                                      "kernel": kmsgs}) + "\n")
                 log.flush()
-                if label not in ("ok", "timeout") and a.stop_on_bad:
+                if reset_error:
+                    print(f"{a.restart} restart failed, stopping: {reset_error}")
+                    break
+                if after_reset == "quit":
+                    break
+                # With on-bad, only stop if the reset did not clear the fault.
+                if (after_reset or label) not in ("ok", "timeout") and a.stop_on_bad:
                     break
                 continue
     except VTChanged:
@@ -554,6 +685,18 @@ def main():
             subprocess.run(["chvt", str(a.vt)])
             time.sleep(0.5)
         subprocess.run(["chvt", str(orig_vt)])
+        if paused:
+            # On start the daemon can send the panel a DCS brightness command. Keep
+            # that clear of KWin's modeset (precaution: a display went black once, cause unknown).
+            time.sleep(DESKTOP_SETTLE_SECONDS)
+            subprocess.run(["systemctl", "start", BRIGHTNESS_SERVICE], check=False)
+    if captures:
+        bridge_report(captures)
+    if a.host_reset:
+        print(f"{a.restart} restart ({a.host_reset}): {resets or 'none needed or recorded'}"
+              if a.host_reset == "on-bad" else
+              f"{a.restart} restart (always): ran before each label; the results below are "
+              "after it")
     print(f"results: {counts}\nlogged to {path}\nsummary: ./greencast_repro.py summary {path}")
 
 

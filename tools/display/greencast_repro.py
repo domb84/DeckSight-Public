@@ -18,7 +18,7 @@ labelling is manual.
 Only reads DPCD over AUX (/dev/drm_dp_aux*); nothing is written to the sink.
 Must run as root on the host, from a terminal you can still see or reach over SSH:
 
-  sudo ./greencast_repro.py snapshot --label green      # record a natural occurrence
+  sudo ./greencast_repro.py snapshot --label cross-feed      # record a natural occurrence
   sudo ./greencast_repro.py run --trigger dpms -n 30    # provoke and log
   sudo ./greencast_repro.py summary LOGFILE
 """
@@ -40,8 +40,9 @@ OUTPUT = "eDP-1"
 NATIVE_MODE = "1080x1920@60"
 ALT_MODE = "1024x768@60"
 
-LABELS = {"": "ok", "g": "green", "c": "other-colour", "s": "static/garbage",
-          "b": "black", "f": "flicker"}
+LABELS = {"": "ok", "c": "cross-feed", "s": "static"}
+# Older logs used these names for the same two failure states.
+CROSS_FEED_LABELS = {"cross-feed", "green", "other-colour"}
 
 # DPCD ranges worth keeping raw (address, length)
 RAW_RANGES = [(0x000, 16), (0x070, 2), (0x100, 16), (0x200, 16), (0x210, 8),
@@ -448,8 +449,8 @@ def rate_breakdown(rows):
     from_bad = [b for a_, b in zip(seq, seq[1:]) if a_]
     print(f"   modesets from a good picture that broke it: {sum(from_ok)}/{len(from_ok)}")
     print(f"   modesets from a bad picture that cleared it: {sum(1 for b in from_bad if not b)}/{len(from_bad)}")
-    print("   sequence: " + " ".join(f"{r['requested_hz']}{'' if not bad(r) else ('C' if 'colour' in r['label'] or r['label'] == 'green' else 'S')}"
-                                     for r in rr) + "   (C = colour cast, S = static/other)")
+    print("   sequence: " + " ".join(f"{r['requested_hz']}{'' if not bad(r) else ('C' if r['label'] in CROSS_FEED_LABELS else 'S')}"
+                                     for r in rr) + "   (C = cross-feed, S = static)")
     low_bpc = sorted({r["requested_hz"] for r in rr
                       if "Current: 6" in (r["after"].get("amdgpu") or {}).get("crtc-0/amdgpu_current_bpc", "")})
     if low_bpc:
