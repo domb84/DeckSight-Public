@@ -20,7 +20,15 @@ eDP must be on. decksight-brightnessctrl uses the same mailbox, so it is stopped
 for the restart and then started again, which also restores the brightness.
 After three failed restarts in a row, the service stops.
 
-This is not installed and does not start by itself. Stop it with Ctrl+C.
+Options used by the installed service (see install-panel-service.sh):
+  --at-start    also restart the panel once after starting, because the
+                display came on before this did
+  --guard FILE  protect against a crash loop. FILE counts starts that never
+                reached 2 minutes or a clean stop, such as after a crash or a
+                forced power-off. After 2 of those in a row, it does nothing
+                until FILE is deleted.
+
+Run by hand, it does not start by itself at boot. Stop it with Ctrl+C.
 
   sudo python3 tools/decksight-panel-service.py watch
   sudo python3 tools/decksight-panel-service.py run
@@ -54,6 +62,8 @@ IDLE_STATES = (0x16, 0x19)
 READY_TIMEOUT = 15.0            # give up waiting for an idle EC after this long
 RETRY = 0.5
 MAX_FAILURES = 3
+GUARD_LIMIT = 2                 # unfinished starts in a row before refusing to run
+GUARD_HEALTHY = 120.0           # seconds of running that count as a good start
 
 
 def parse_event(line):
@@ -111,6 +121,58 @@ class Scheduler:
                 self.log("stopping after repeated failures")
                 return False
         return True
+
+
+class Guard:
+    """Stops the service from taking part in a crash or forced power-off loop."""
+
+    def __init__(self, path):
+        self.path, self.healthy_at = path, None
+
+    def count(self):
+        try:
+            with open(self.path) as f:
+                return max(0, int(f.read().strip() or 0))
+        except FileNotFoundError:
+            return 0
+        except (OSError, ValueError):
+            return GUARD_LIMIT      # unreadable: take the safe option
+
+    def _save(self, value):
+        # Must be on disk before anything risky happens, or a crash loses it.
+        temporary = self.path + ".new"
+        with open(temporary, "w") as f:
+            f.write(f"{value}\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, self.path)
+        directory = os.open(os.path.dirname(self.path) or ".", os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    def begin(self, now):
+        """Record a start. False means there were too many unfinished ones."""
+        count = self.count()
+        if count >= GUARD_LIMIT:
+            return False
+        self._save(count + 1)
+        self.healthy_at = now + GUARD_HEALTHY
+        return True
+
+    def timeout(self, now):
+        return None if self.healthy_at is None else max(0.0, self.healthy_at - now)
+
+    def tick(self, now):
+        if self.healthy_at is not None and now >= self.healthy_at:
+            self.finish()
+
+    def finish(self):
+        """This start was fine: it ran for long enough, or stopped cleanly."""
+        if self.healthy_at is not None:
+            self.healthy_at = None
+            self._save(0)
 
 
 class Probe:
@@ -232,11 +294,13 @@ def load(name):
     return module
 
 
-def serve(probe, scheduler):
+def serve(probe, scheduler, guard=None):
     """Read events and run the scheduler until it says to stop."""
     pending = ""
     while True:
-        wait = scheduler.timeout(time.monotonic()) if scheduler else None
+        now = time.monotonic()
+        waits = [item.timeout(now) for item in (scheduler, guard) if item]
+        wait = min((value for value in waits if value is not None), default=None)
         readable, _, _ = select.select([probe.fd], [], [], wait)
         if readable:
             try:
@@ -255,6 +319,8 @@ def serve(probe, scheduler):
                       + ("" if edp else ", ignored"), flush=True)
                 if edp and scheduler:
                     scheduler.event(time.monotonic())
+        if guard:
+            guard.tick(time.monotonic())
         if scheduler and not scheduler.tick(time.monotonic()):
             return 1
 
@@ -269,14 +335,26 @@ def main():
     parser.add_argument("mode", choices=("watch", "run"))
     parser.add_argument("--delay", type=float, default=1.5,
                         help="seconds to wait after the last display start (default 1.5)")
+    parser.add_argument("--at-start", action="store_true",
+                        help="with run: also restart the panel once after starting")
+    parser.add_argument("--guard", metavar="FILE", help="with run: crash-loop protection file")
     arguments = parser.parse_args()
+    if arguments.mode != "run" and (arguments.at_start or arguments.guard):
+        parser.error("--at-start and --guard only work with run")
     if arguments.delay < 0.5:
         parser.error("--delay must be at least 0.5")
     if os.geteuid() != 0:
         print("Run as root.", file=sys.stderr)
         return 1
     signal.signal(signal.SIGTERM, terminate)
+    guard = Guard(arguments.guard) if arguments.guard else None
     try:
+        # Before the probe, so that a crash while adding it is counted too.
+        if guard and not guard.begin(time.monotonic()):
+            print(f"not starting: the last {GUARD_LIMIT} starts ended in a crash or forced "
+                  f"power-off, or {arguments.guard} can't be read. Delete it to try again.",
+                  file=sys.stderr)
+            return 0
         with Probe() as probe:
             print(f"{arguments.mode}: waiting for display starts; "
                   + ("eDP only" if probe.filtered
@@ -291,8 +369,12 @@ def main():
                 try:
                     panel = Panel(page, load("decksight-anx-status"),
                                   load("decksight-dsi-restart"), cycle)
-                    return serve(probe, Scheduler(arguments.delay, panel.ready, panel.restart,
-                                                  lambda text: print(text, flush=True)))
+                    scheduler = Scheduler(arguments.delay, panel.ready, panel.restart,
+                                          lambda text: print(text, flush=True))
+                    if arguments.at_start:
+                        print("restarting the panel once after starting", flush=True)
+                        scheduler.event(time.monotonic())
+                    return serve(probe, scheduler, guard)
                 finally:
                     page.close()
     except KeyboardInterrupt:
@@ -301,6 +383,11 @@ def main():
     except (OSError, RuntimeError) as error:
         print(error, file=sys.stderr)
         return 2
+    finally:
+        # Any exit that gets this far is not a crash. A refused start changes
+        # nothing, so the guard keeps refusing.
+        if guard:
+            guard.finish()
 
 
 if __name__ == "__main__":

@@ -434,7 +434,7 @@ def rate_breakdown(rows):
     rr = [r for r in rows if r.get("requested_hz")]
     if not rr:
         return
-    bad = lambda r: r["label"] not in ("ok", "timeout", "unlabelled")
+    bad = lambda r: r["label"] not in ("ok", "timeout", "unlabelled", "cleared")
     print(f"\n== by target refresh rate ({len(rr)} modesets, {sum(map(bad, rr))} bad)")
     for lo in range(40, 90, 10):
         band = [r for r in rr if lo <= r["requested_hz"] < lo + 10]
