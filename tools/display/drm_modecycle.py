@@ -16,6 +16,9 @@ modeset, label the result with a keyboard or controller; the eDP/amdgpu snapshot
   S / Down / X         static
   Esc / Q / B / power  quit
 
+With --cleared, for use while decksight-panel-service.py is running:
+  F / Left             a fault appeared but cleared by itself (final picture ok)
+
 The test console (VT5, its login prompt stopped for the run) shows this legend
 and a status line per modeset on any other connected screen, e.g. an external
 monitor, and receives the keyboard.
@@ -241,7 +244,7 @@ class DumbFB:
 # Input (keyboard / controller via evdev, plus stdin if it is a terminal)
 # ---------------------------------------------------------------------------
 
-EV_KEY, EV_ABS, ABS_HAT0Y = 1, 3, 17
+EV_KEY, EV_ABS, ABS_HAT0X, ABS_HAT0Y = 1, 3, 16, 17
 KEY_POWER = 116
 KEYMAP = {
     28: "ok", 96: "ok", 304: "ok",                                   # Enter, KP Enter, A
@@ -249,6 +252,8 @@ KEYMAP = {
     31: "static", 108: "static", 545: "static", 308: "static",       # S, Down, dpad down, X
     1: None, 16: None, 305: None, KEY_POWER: None,                    # Esc, Q, B button, power -> quit
 }
+CLEARED_KEYS = (33, 105, 546)                                        # F, Left, dpad left
+GOOD_LABELS = ("ok", "timeout", "cleared")                           # final picture not bad
 STDIN_MAP = {"": "ok", "c": "cross-feed", "s": "static", "q": None}
 EVENT = struct.Struct("llHHi")
 
@@ -370,6 +375,9 @@ def wait_label(inputs, timeout, vt=None, console=None):
                 _, _, typ, code, val = EVENT.unpack_from(data, off)
                 if typ == EV_KEY and val == 1 and code in KEYMAP:
                     return KEYMAP[code]
+                if (typ == EV_ABS and code == ABS_HAT0X and val == -1
+                        and KEYMAP.get(CLEARED_KEYS[0]) == "cleared"):
+                    return "cleared"
                 if typ == EV_ABS and code == ABS_HAT0Y and val in (-1, 1):
                     return "cross-feed" if val < 0 else "static"
     return "timeout"
@@ -460,6 +468,9 @@ def main():
                     help="spare VT to switch to (must be one fbcon draws on: 4-6 on SteamOS)")
     ap.add_argument("--label-timeout", type=float, default=120, help="seconds to wait for a label")
     ap.add_argument("--stop-on-bad", action="store_true")
+    ap.add_argument("--cleared", action="store_true",
+                    help="add one input (F / Left) for a fault that cleared before you labelled it; "
+                         "it counts as a good final picture")
     ap.add_argument("--same-mode", action="store_true",
                     help="keep one timing (the EDID's 60 Hz mode) and turn the eDP output off and "
                          "on each time, to test restarts without a timing change")
@@ -479,6 +490,11 @@ def main():
     ap.add_argument("--log")
     a = ap.parse_args()
 
+    if a.cleared:
+        KEYMAP.update(dict.fromkeys(CLEARED_KEYS, "cleared"))
+        STDIN_MAP["f"] = "cleared"
+        Console.LEGEND = Console.LEGEND.replace(
+            "  QUIT:", "  F/Left = fault appeared but cleared\r\n  QUIT:")
     if a.same_mode and (a.rates or a.h_timings or a.v_timings or a.max_rate_step):
         ap.error("--same-mode sets its own timing; don't combine it with rate or timing options")
     if a.restart != "video" and not a.host_reset:
@@ -626,7 +642,7 @@ def main():
                     break
                 counts[label] = counts.get(label, 0) + 1
                 after_reset = None
-                if a.host_reset == "on-bad" and label not in ("ok", "timeout"):
+                if a.host_reset == "on-bad" and label not in GOOD_LABELS:
                     reset_error = host_reset(anx, dsi, a.restart)
                     if not reset_error:
                         time.sleep(0.3)
@@ -661,7 +677,7 @@ def main():
                 if after_reset == "quit":
                     break
                 # With on-bad, only stop if the reset did not clear the fault.
-                if (after_reset or label) not in ("ok", "timeout") and a.stop_on_bad:
+                if (after_reset or label) not in GOOD_LABELS and a.stop_on_bad:
                     break
                 continue
     except VTChanged:

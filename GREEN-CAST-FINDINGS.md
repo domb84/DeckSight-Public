@@ -1784,3 +1784,297 @@ probe reads the signal type, and that 128 is eDP and 32 the external display
 on this setup. The user said the OLED looked fine. Each step was only done
 once, and `run` (which restarts the panel) has not been used yet. Game Mode
 and boot have not been tested.
+
+### First service run in Desktop mode (2026-11-28)
+
+`decksight-panel-service.py run`, with r04 settings. First an eDP off/on, then
+`drm_modecycle.py -n 60 --stop-on-bad --settle 5` with no restart option, so
+only the service restarted the panel.
+
+- **Detection:** 25 of 25 eDP starts (1 off/on, 23 mode changes, 1 return to
+  the desktop) each led to one panel restart, 2-3 s after the start by the
+  printed times. All reported success. External-display starts were ignored.
+- **Time per restart:** 0.61-0.62 s (including pausing the brightness daemon),
+  except the last, which took 1.39 s. The cause of that is unknown.
+- **Pictures:** 22 ok, then `static` on change 23 (`40 -> 65 Hz`), where
+  `--stop-on-bad` ended the run. The user said the static appeared "for a
+  moment but was fixed, same as the colour shifts". The number of brief colour
+  faults, the brightness results and the planned sleep/wakes were not reported.
+
+**When the static cleared is not known:**
+
+| Time | Event |
+|---|---|
+| 23:20:22.6 | change 23 began; the service saw the start at 23:20:22 |
+| 23:20:24 | service restart finished |
+| about 23:20:28 | labels accepted (presses before this are dropped) |
+| 23:20:33.6 | log file last written (it is flushed straight after a label) |
+| 23:20:33 | eDP start, probably the return to the desktop's mode |
+| 23:20:36 | second service restart finished |
+
+The service rounds its times down to whole seconds, so the 23:20:33 start fits
+after the label.
+
+- If the static cleared at the **first** restart, the service fixed it, and the
+  label was for a fault that had already gone.
+- If it was still there when X was pressed, **the first restart did not fix
+  it**: that would be the first known failure of the panel restart. The mode
+  change, the second restart, or both could then have cleared it.
+
+It is not counted either way until the user says which. `drm_modecycle.py
+--cleared` now adds an optional input (F or Left) for a fault that cleared
+before it was labelled. It counts as a good final picture, and the four default
+inputs are unchanged. It was checked with simulated input only.
+
+### Service run, 60 mode changes: 60 good pictures, 4 faults cleared (2026-11-28)
+
+`decksight-panel-service.py run` with `drm_modecycle.py -n 60 --stop-on-bad
+--settle 5 --cleared` (r04 settings, Lua timings at 40-80 Hz, no restart option
+in the tool): **56 ok, 4 `cleared`, none bad.** The cleared faults were on
+changes 8 (`64 -> 68`), 42 (`50 -> 73`), 43 (`73 -> 71`) and 46 (`77 -> 42`).
+`cleared` means the user saw a fault that had gone by the time they labelled
+it. The type of each fault and the service's output for this run were not
+supplied, so "cleared by one restart" relies on the service doing one restart
+per start, as it did in the previous run. The user said "all good".
+
+| Measure | Result |
+|---|---|
+| Good picture after a panel restart (all tests) | 201 / 201 (95% upper limit on bad: 1.5%) |
+| Against normal mode changes (8 / 162) | one-sided p = 0.0014 |
+| Faults cleared by the first restart | 8 / 8 (4 bad labels, 4 `cleared`; 95% lower limit 69%) |
+| Against video restart + host reset (2 / 8 per try) | one-sided p = 0.0035 |
+| Faults seen before the service's restart in this run | 4 / 60 (6.7%) |
+
+These leave out the unresolved static, and count the last change of the
+earlier `always` run as good, on the user's account. If the static was still
+there when labelled: 1 bad in 202 (p = 0.008) and 8 of 9 cleared (p = 0.013).
+If the `always` label is also counted as bad: 2 bad in 202 (p = 0.024). These
+combine different tests, are not randomised, and assume independent trials.
+
+The 6.7% is in line with the normal rate (4.9%): **the service corrects faults
+but does not prevent them.** A fault can be visible for about 2-3 s.
+
+Still to test: brightness (not specifically reported), sleep/wake (the kernel
+log shows no wake after 23:26), Game Mode, boot and long-term use. The service
+was still running at this point, and the brightness daemon was active with no
+automatic restarts recorded.
+
+### Sleep/wake and brightness with the service running (2026-11-28)
+
+The kernel log shows **7 wakes** between 23:34:28 and 23:36:26. The service
+kept the same process (PID 141190) throughout, the brightness daemon was active
+with no automatic restarts, and a search of the kernel log found no amdgpu
+errors, timeouts, hangs or resets. The user reported:
+- Multiple sleep/wakes, with **grey static once, which "resolved itself"**. No
+  other faults or bad final pictures were reported.
+- Brightness "seems to work too".
+
+Limits:
+- The service's output was not supplied. It is not confirmed that each wake
+  led to a restart, or that a restart cleared the static. The user did not say
+  whether it cleared with the dark flash, so it is **not added** to the 8 of 8
+  cleared faults, and these wakes are not added to the 201 good pictures.
+- 7 wakes is too few. At the earlier rate without the service (3 bad in 20),
+  7 good wakes would happen by chance about 32% of the time.
+- The planned brightness check (set about 30%, restart, compare) was not
+  reported in detail.
+
+Next: Game Mode, using a transient `systemd-run` unit (not installed).
+
+### Boot service and installer (2026-11-28; not installed or run yet)
+
+The user reported that switching to Game Mode "reboots the deck". When checked
+at 23:38, the Deck had been up for 10 h 29 min, so it had not rebooted since
+this testing began. `/var/lib/systemd/pstore` was empty and no core dumps were
+listed; `/sys/fs/pstore` could not be read. This is treated as how this setup
+normally switches, not as a crash. A transient unit would not survive that
+reboot, so Game Mode needs a real boot service.
+
+**How the brightness service does it:** `install.sh` copies a root-owned
+binary to `/var/local/bin`, puts a unit in `/etc/systemd/system`, and runs
+`systemctl enable --now`, which starts it at boot (`WantedBy=multi-user.target`).
+It turns SteamOS's read-only protection off and on around this, which should
+not be needed here: `/etc` is an overlay and `/var` is a writable partition.
+SteamOS's default keep list includes `/etc/systemd/system/*.service` and
+`*.wants/**`. How updates treat `/var/local` was not confirmed; the brightness
+binary there is dated June, and its unit October.
+
+**The panel service** uses the same layout (`tools/install-panel-service.sh`,
+`tools/decksight-panel.service`), with these differences:
+- Root-owned copies of only the five scripts it needs, in
+  `/var/local/lib/decksight-panel`. It runs with `python3 -I -B`, and the folder
+  is emptied before each install.
+- `install` starts it but does not enable it at boot; `enable` is separate.
+- `--at-start` schedules one restart, because the display is already on.
+- `Restart=no`, so it stays stopped after three failed restarts in a row.
+- **Crash-loop protection** (`--guard`): each start is counted on disk (with
+  fsync) before the kernel probe is added. Two minutes of running, or a clean
+  exit, clears the count. After two unfinished starts in a row (a crash or
+  forced power-off), it does nothing until `reset`. It does not protect against
+  crashes after the first two minutes.
+- It can also be turned off with `/var/lib/decksight-panel/disabled`.
+
+**Startup order:** the brightness service starts after `multi-user.target`, so
+the panel service must list that target too. `systemd-analyze verify
+multi-user.target` found no ordering cycle with both units. With that line
+removed as a test, it found one, and systemd would have dropped the panel
+service's start job to break it.
+
+25 service tests pass, including the guard, installing into a temporary folder
+(files, permissions, removal of a planted module, no boot enable), loading the
+installed copy on its own, and uninstalling without touching the brightness
+unit. Real installation, root ownership, boot, Game Mode and a real crash have
+not been tested.
+
+## The bridge's own firmware, and the likely root cause (2026-11-28)
+
+**Found with REA.** REA's UEFI extractor unpacked the stock BIOS
+(`ev_a8b6539c647b…`, partial coverage). `ANX7580OCMflash` (FFS `ed63405e-…`)
+contains the ID of FFS file `9043a177-a4d0-448d-95fc-b79481b57e55`: 32 KB of
+unencrypted 8051 code, with the second half mostly empty. Both copies in the
+stock BIOS are the same, and the r04 BIOS has the same file (SHA-256
+`ee18a7cee281ffc3…`) and the same updater. REA has no 8051 disassembler set up
+here, so the code was read with Rizin and run in `tools/bios/ec8051.py`
+(scripts in `~/Dev/rea-work`).
+
+**It is the bridge's program (OCM).** It contains `AUX RST`, `HDCP FW`,
+`NEW HBP=%d` and `NEW HFP=%d`, and uses addresses from `chicago_registers.h`.
+Running its set-up routines (`0x0666`, `0x3712`, `0x213F`, `0x0103`) with r04's
+panel table gives the DSI values read on the Deck: `VID_MODE_CFG 0x3f01`,
+HSA/HBP/HLINE 1/18/931, `CLKMGR 0x107`, `PHY_TMR 0x00180026`, `PHY_TMR_LPCLK
+0x0039002f`, `CMD_MODE_CFG 0x010f7f00` and others. 23 of 25 D-PHY timer bytes
+also match; these routines don't write the other two. The flash copy on this
+Deck has not been read, so it could still be another version. The bytes that
+seem to be printed as the version are `01 06 04`.
+
+**What it does when video starts** (`0x1115` onwards):
+1. On `VID_INT` bit 0 (`VID_STRM_STABLE_INT`), it calls **`0x2AF3`**.
+2. When the M/N values become ready again and internal flag `0x55` is 1, it
+   calls `0x2AF3` again, sets bit 2 of `0x0190`, and raises a software
+   interrupt. The header calls that register `INT_NOTIFY_MCU0` and the bit
+   `VIDEO_RE_CACULATE`. Bit 1, `VIDEO_STABLE`, is set by a separate path
+   (`0x3C1F`).
+
+**`0x2AF3` resets the DSI host**: `PWR_UP = 0`, `PWR_UP = 1`, `PHY_RSTZ` (low
+byte `0x0f`), `LPCLK_CTRL = 1`. In emulation it sent no panel commands and
+never wrote a PHY reset value. Our `--host-reset` uses the same `PWR_UP` pulse,
+but also switches through command mode. So **the bridge is programmed to do
+nearly the same reset that reproduced the fault in our tests** (2 in 54 from
+good), which fits its similar rate to mode changes (8 in 162).
+
+**What the EC does about it.** It uses `INT_NOTIFY_MCU0` at start-up: state
+`0B` polls for `VIDEO_STABLE`, then the later states switch to command mode,
+initialise the panel and return to video mode. That is the only use of `0x90`
+as an immediate value in the display code searched. In emulation, with the EC
+idle (`0x16` and `0x19`), GPF4 low and both flags set for 3 s, its display and
+mailbox routines did not read or write the bridge. That GPF4 is the bridge's
+interrupt line is an inference. Other EC code was not run.
+
+### Likely root cause
+
+**When the incoming video restarts, the bridge resets its DSI output and
+appears to notify the EC. Once the panel is running, the EC's display code
+does not act on that, so the panel is left on and is not initialised again.
+Sometimes it then shows the fault. Sending the EC's panel sequence again
+clears it.**
+
+| Evidence | Status |
+|---|---|
+| The bridge firmware resets the DSI host on these video events | Strong: code read and routine run; the event handler has not been traced on the Deck |
+| The same reset pulse can trigger the fault without an eDP restart | Shown on hardware (2 in 54), but it also switches through command mode |
+| The EC's idle display code ignores the notification | Strong in static search and emulation; not seen on hardware |
+| The panel off/init sequence clears the fault | 8 of 8 recorded faults; good after 201 of 201 known results |
+| **Why** the panel ends up in that state | **Unknown.** Incorrect lane or byte alignment in the panel's receiver fits best, but the bridge's transmitter or D-PHY, or added delays, are not ruled out. That needs the panel's datasheet or a DSI analyser |
+
+This fits: faults after mode changes and same-timing restarts; no refresh-rate
+or timing lock being able to fully prevent them; burst and 60 Hz not preventing
+them; and DPCY usually clearing them. Faults after wake don't follow so
+directly, because the EC does initialise the panel on that path. The order of
+the bridge's resets and the EC's initialisation there needs checking.
+
+**On blaming the bridge:** the bridge's reset is part of the trigger, but it
+looks deliberate: the firmware even has a message for the MCU. The stock EC has
+the same display code, so this gap may not be new. The stock LCD may simply
+cope with it. DeckSight's OLED and its r04 configuration (panel, sequence and
+non-burst mode) are what changed. Missing documentation did hide this, but the
+BIOS contains readable bridge firmware.
+
+**A proper firmware fix (not built):** when the EC is idle and the bridge
+reports recalculated or stable video, re-run the EC's own steps from `0x11` to
+`0x15` (command mode, panel init, video mode), probably with the panel-off
+commands first. It needs a signed image, so the service does the equivalent
+from Linux. Also worth studying: bit 2 of `0x0192` makes the bridge recalculate
+the panel porches for the incoming video and redo the full DSI set-up
+(`0x289C`). Its current value is unknown. Don't write it without more analysis.
+
+### The bridge's event order, and why wake is different (2026-11-28)
+
+REA can now run Rizin on the OCM file (`ev_c557fd64df46…`,
+`ev_6229a5419a20…`). The OCM's event handler (entry `0x0FDC`) and timer routine
+(`0x3057`) were run in the emulator. Assumptions: `0x60C0` and `0x22F0` are
+write-1-to-clear; the events and timer expiry are simulated; and interrupts,
+the OCM's main loop and real timing are not.
+
+| Event | What the bridge does |
+|---|---|
+| First start: M/N ready | starts a timer from `0x0193`/`0x0194` (header name `VIDEO_STABLE_DELAY`) |
+| First start: stream stable | **DSI host reset** |
+| First start: timer ends (with the stream stable) | notifies `VIDEO_STABLE`, raises the interrupt |
+| **Restart:** M/N ready again | **DSI host reset**, notifies `VIDEO_RE_CACULATE`, raises the interrupt |
+| **Restart:** stream stable | **DSI host reset** again |
+| **Restart:** timer ends | notifies `VIDEO_STABLE`, raises the interrupt |
+| An extra "stream stable" event alone | **DSI host reset with no notification** |
+
+If the timer ends before the stream is stable, the first start's reset and
+`VIDEO_STABLE` happen together, in that order. So on these simulated paths
+`VIDEO_STABLE` always follows the reset. A mode change that raises both events
+gives two resets and two notifications. Which events real mode changes raise
+has not been observed. `VIDEO_STABLE` works as the point at which the EC can
+set up the panel, which is how the EC uses it at start-up (state `0B`). An extra
+stable event would reset DSI without telling the EC, so a fix that relied
+only on the notifications could miss it. The service uses Linux's eDP start
+instead, so it would also miss an extra event with no eDP start.
+
+**Wake.** In the kernel log from 23:34 to 23:36, the wakes checked show one
+display message about 0.8 s after wake. A second, 5-10 s later, comes about
+0.8 s before the next sleep, so it belongs to going to sleep. (These messages
+don't say which display.) Together with the single eDP start seen when waking
+in `watch`, this suggests **one eDP start per wake**, but the number of eDP
+starts for these wakes was not recorded. On that path, the bridge's reset and
+`VIDEO_STABLE` should come before the EC's panel init (`11`-`15`). So wake
+faults (3 in 20) **are probably not caused by a missing panel init**. A later
+stray stable event is still possible.
+
+**Refined explanation.** Three ways of starting the panel's video differ in two
+ways:
+
+| Start | Fresh panel init | Host reset at the final video start | Bad |
+|---|---|---|---|
+| Bridge's reset after a mode change | no | yes | 8 / 162 |
+| `video --host-reset` from good | no | yes | 2 / 54 |
+| EC start-up after wake | yes | **no** (`34 = 1`, init, `34 = 0`) | 3 / 20 |
+| `panel --host-reset` and the service | **yes** | **yes** | 0 / 201 (known results) |
+
+The EC switches the host to command mode and back without a host reset. Plain
+DSI restarts did the same from a running state, and caused casts and a growing
+shift. **Best explanation so far: a reliable start needs both a fresh panel
+init and a host reset as video starts.** For EC wakes against the restart, p =
+0.0006, but the conditions and power history differ and the wakes were not
+controlled, so this is not proof. The delays in our sequence have not been
+tested separately. Why the panel ends up in the bad state is still unknown.
+
+**This changes the proposed firmware fix.** Re-running the EC's states `11`-`15`
+would repeat the same start without a host reset. It should also hold
+`PWR_UP = 0` while `MODE_CFG` returns to 0, then set `PWR_UP = 1`, at start-up
+and wake as well as after the bridge's notifications.
+
+**The service's 1.5 s delay** looks reasonable. It starts counting after the
+last eDP start and also waits for the EC to be idle, so on wake it should run
+after the EC's init. If the bridge raised another stable event later than that,
+it could reset DSI after our restart, unless a new eDP start also occurred. The
+known results so far (201 of 201) don't show this. The value of
+`VIDEO_STABLE_DELAY` on the Deck is unknown.
+
+At the time of checking, the installed service was active, enabled at boot and
+had 0 unfinished starts. There had been no reboot or wake since it was
+installed. Scripts: `~/Dev/rea-work/ocm_emu.py` and `ocm_events.py`.

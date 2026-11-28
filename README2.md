@@ -22,16 +22,50 @@ BIOS change.**
   still happened.
 - With normal settings, 8 of 162 mode changes went bad (about 5%).
 - Re-sending the EC's own panel-off and init commands, with a reset of the
-  bridge's DSI host, **cleared all 4 labelled faults on the first try** (3 from
-  mode changes, 1 from a test that looks like the same fault). On the tester's
-  account, the picture was good after all 119 of these restarts.
-- This corrects the fault after it happens; it doesn't prevent it. The OLED
-  goes dark for a moment. **Sleep/wake, boot and Game Mode have not been
-  tested**, and the cause is not proven.
-- `tools/decksight-panel-service.py` is a prototype that runs this after each
-  display start. Its watch-only mode detected eDP starts correctly on hardware
-  (display off/on and wake) and ignored an external monitor. The mode that
-  restarts the panel has only been tested in simulation. **Don't install it yet.**
+  bridge's DSI host, **cleared 8 of 8 clearly recorded faults on the first
+  restart**. The picture was good after all 201 of these restarts where the
+  result is known, counting one that was labelled bad but that the tester says
+  had already cleared. One more result is left out: a static fault that did
+  clear, but it isn't known whether the first restart did it.
+- `tools/decksight-panel-service.py` does this automatically after each display
+  start. In Desktop mode it handled 60 test mode changes in a row with a good
+  picture after each, clearing 4 faults on the way.
+- **It corrects the fault; it doesn't prevent it.** A fault can be visible for
+  2-3 seconds before a short dark flash clears it. The cause is not proven.
+- **Sleep/wake has only had a short test:** 7 wakes with the service running. The
+  tester saw static once, which cleared, and no bad final picture.
+- **Not tested yet:** Game Mode, starting at boot, and long-term use. All
+  testing so far is on one Deck.
+- `tools/install-panel-service.sh` installs the service. It has been installed
+  and started on one Deck and is set to start at boot, but the Deck has not been
+  rebooted with it yet. **Treat it as a test version.**
+
+### Likely root cause
+
+The BIOS contains a readable copy of the bridge's own firmware, which REA found
+and extracted. That firmware, our hardware tests and the EC's code all fit this
+explanation:
+
+1. When the incoming video restarts (for example, on a mode change), the
+   bridge **resets its video output to the panel**.
+2. It appears to notify the EC. But once the panel is running, the EC's display
+   code **doesn't act on that**, so the panel isn't initialised again.
+3. Sometimes the panel is then left showing wrong colours or static. Repeating
+   the EC's own panel off and init sequence, with a reset of the bridge's video
+   output, clears it.
+
+Waking from sleep is different. The bridge's reset comes **before** the EC sets
+the panel up, so the panel isn't skipped, yet wakes still sometimes go bad. But
+when the EC starts the panel's video again, it doesn't reset the bridge's video
+output first. Our fix does both. So the best explanation so far is that a
+reliable start needs **both a fresh panel setup and a clean start of the
+bridge's video output**. In our tests, each one alone sometimes went wrong, and
+the two together haven't so far. This hasn't been proven.
+
+The bridge and EC details come from reading the code and running parts of it in
+an emulator. They have not been traced on a Deck. **Why** the panel goes wrong
+is still unknown; incorrect alignment in its receiver is the best fit so far.
+Details are in [GREEN-CAST-FINDINGS.md](GREEN-CAST-FINDINGS.md).
 
 To clear the fault by hand (Desktop mode, tested on one Deck only):
 
