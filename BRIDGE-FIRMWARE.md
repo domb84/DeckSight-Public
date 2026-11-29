@@ -160,38 +160,33 @@ Live read-only results (2026-11-29): bridge flash `0x0000–0x0FFF` is all
 `0x01:0x4B = 0x18`, `0x01:0x89 = 0x00`, `0x31:0x40 = 0x3C` (bit 5 set, the one the
 BIOS clears; confirms page `0x31` works through the mailbox), `0x01:0x38 = 0x00`.
 
-## Fallback transport: I2EC (the BIOS driver's own path)
+## Recovery path: force the EC idle, then use the mailbox
 
-`--transport i2ec` reaches the bridge without the EC firmware: SuperIO
-`0x2E/0x2F` → D2 registers `0x10/0x11` (EC address) and `0x12` (data) → an EC
-hardware I2C engine at `0xCE00` that the EC firmware never references.
-Decoded from `ANX7580OCMflash`:
+If the bridge firmware is broken, the EC loops in display states 4/5 waiting
+for the ready byte, and the mailbox (serviced only in `0x16`/`0x19`) stops
+working. `--recovery` writes `0x16` to EC `0x0FD2` (state 4/5 only, refused
+otherwise). The idle handler is a bare `ret`, so the EC stays there and services
+the mailbox again. Checked against the real r04 EC code in the emulator: a
+never-ready bridge loops 4↔5 indefinitely; after the override, READ8/WRITE8
+complete, reach the bridge, and the EC stays idle (`tools/test_bridge_flash.py`,
+class `Recovery`). The bridge is powered and answering I2C in state 5 (the EC
+reads it there). This is the planned recovery for a failed write; the BIOS's
+CMOS-flag path remains a second fallback.
 
-- acquire: `EC[0x1060] = 0x10`, `0x80`; `EC[0xCE00] = 0x01`; `EC[0xCC00] = 0x80`.
-  Release: `0xCC00`, `0xCE00`, `0x1060` = 0 (always run; also `i2ec-release`).
-- transfer: `CE01` must read 0; data at `CE80`; `CE00 = 1`; read length
-  `CE04/05`; write length `CE02/03`; buffer pointers `CE06/07 = 0xCE80`,
-  `CE08/09 = 0xCEB0`; `CE0A = 0`; write the 8-bit I2C address to `CE01`; wait
-  for `CE01 = 0`; `CE0B = 1` means success; read data at `CEB0`. Three tries.
-- bridge registers: I2C `0x47` ← `[0x00, page]`, then I2C `0x43` ← `[reg, value]`
-  or `[reg]` + read.
+### Rejected: the BIOS driver's I2EC transport
 
-It works whatever state the EC's display code is in, so with `--recovery` it
-can restore a bridge whose firmware doesn't boot (EC stuck in state 4/5),
-without relying on the BIOS's CMOS-flag path. I2EC can address all of EC
-memory, so the tool allowlists exactly the BIOS's addresses. `i2ec-status`
-reads the engine registers and EC `0x0FD2` without acquiring anything.
-Simulator-tested; not yet run on hardware.
-
-**Live finding (2026-11-29, `i2ec-status`, pure reads):** I2EC reads real EC
-memory (`0x0FD2 = 0x19`, matching the mailbox side). But before any acquire the
-engine locations are not zero: `0x1060 = 0x00`, `0xCC00 = 0x19`, `0xCE00 = 0xF4`,
-`CE00–CE0B = f4 7c 52 01 01 01 00 00 0a 4d cc ff` (so `CE01` reads non-zero,
-which the BIOS treats as busy). The EC firmware never addresses this block.
-So either the engine only maps in once `0x1060` enables it, or this is unused
-RAM. The BIOS's release (zeros) is therefore its end state, not a restore.
-`i2ec-release` now only acts when `0x1060 = 0x80`. Nothing acquires the engine
-until `i2ec-survey` (pure reads, two passes) shows what this memory is.
+The BIOS driver reaches the bridge through SuperIO `0x2E/0x2F` → D2 → an EC I2C
+engine at `0xCE00` (acquire `0x1060 = 0x10/0x80`, `0xCE00 = 1`, `0xCC00 = 0x80`;
+transfer registers `CE01–CE0B`, buffers `CE80`/`CEB0`; bridge behind I2C `0x47`
+page select and `0x43` registers). Live pure reads (2026-11-29) showed I2EC does
+read EC memory (`0x0FD2 = 0x19`), but the engine block is **live at runtime**:
+`i2ec-survey` saw 38 bytes in `0xCC00`/`0xCE00–0xCEFF` change within one second,
+in patterns that look like battery/charger data, and the "busy" byte non-zero.
+It is very likely the EC's own SMBus engine (reached indirectly by the EC
+firmware). Taking it over at runtime could disrupt battery/charger traffic,
+and the BIOS's release (zeros) would leave it misconfigured until the EC
+resets, which a reboot doesn't do. The tool keeps `i2ec-status` and
+`i2ec-survey` as read-only diagnostics and never acquires the engine.
 
 ## Open questions before writing anything to the bridge
 
