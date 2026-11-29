@@ -44,6 +44,16 @@ Experiments (D-PHY settings where r04 differs from the Linux driver):
                       control) instead of 1 (continuous HS clock). Both
                       writers change: the set-up (immediate at 0x0651) and
                       the DSI reset routine 0x2AF3 (immediate at 0x2BB9).
+  --burst             DSI burst video mode (Valve's setting on the LCD and OLED
+                      Decks) instead of r04's non-burst: the panel-table byte
+                      SW_PANEL_INFO_1 (0x01:0xB1, from the EC) gets trans_mode
+                      2 when the OCM reads it at 0x06A3 (f_0666), and the value
+                      is written back so video_init's later read sees it too.
+  --clean-reset       a gentler dsi_host_reset (needs --panel-restart for the
+                      tick wait): hold the core in reset for CLEAN_HOLD_TICKS
+                      between PWR_UP 0 and 1, and only request the HS clock
+                      once PHY_STATUS shows the clock lane and all four data
+                      lanes in stop state (bounded wait). Use with --stop-wait.
 """
 
 import argparse
@@ -535,20 +545,95 @@ def patch_clock_noncontinuous(image: Image):
         image.put(address, b"\x01", b"\x03", f"LPCLK_CTRL 1 -> 3 (non-continuous clock) at {address:#06x}")
 
 
+PANEL_INFO_1_READ = 0x06A3        # mov dptr,#0x01b1 (3 bytes), then movx a,@dptr at 0x06A6
+PANEL_INFO_1 = 0x01B1
+TRANS_MODE_MASK, TRANS_MODE_BURST = 0x0C, 2 << 2
+WRITE32 = 0x384C                  # f_384c: 32-bit register write used by dsi_host_reset
+RESET_RELEASE_CALL = 0x2B86       # lcall f_384c writing PWR_UP = 1
+CLOCK_REQUEST_CALL = 0x2BDD       # lcall f_384c writing LPCLK_CTRL
+DSI_BASE_HI = 0x33                # IRAM: high byte of the port's DSI base address (0xC0 for port 0)
+PHY_STATUS_OFFSET = 0xB0
+STOP_STATE_LO, STOP_STATE_HI = 0x94, 0x0A   # bits 2 (clock lane), 4, 7 (lanes 0, 1) | 9, 11 (lanes 2, 3)
+CLEAN_HOLD_TICKS = 2
+CLEAN_WAIT_TICKS = 20
+
+
+def patch_burst(image: Image):
+    labels = image.place(f"""
+    burst:      mov   dptr, #{PANEL_INFO_1:#06x}
+                movx  a, @dptr
+                anl   a, #{~TRANS_MODE_MASK & 0xFF:#04x}
+                orl   a, #{TRANS_MODE_BURST:#04x}
+                movx  @dptr, a                  ; written back: video_init reads it again later
+                ljmp  {PANEL_INFO_1_READ + 3:#06x}   ; the original movx a,@dptr re-reads it
+    """, "burst: force SW_PANEL_INFO_1 trans_mode = 2")
+    image.put(PANEL_INFO_1_READ, bytes([0x90, 0x01, 0xB1]),
+              bytes([0x02, labels["burst"] >> 8, labels["burst"] & 0xFF]),
+              "f_0666: SW_PANEL_INFO_1 read -> burst stub")
+
+
+def patch_clean_reset(image: Image, wait_tick):
+    labels = image.place(f"""
+    ; between PWR_UP = 0 and PWR_UP = 1: hold the core in reset, then do the write
+    hold:       mov   r0, #{CLEAN_HOLD_TICKS}
+    hold_loop:  lcall {wait_tick:#06x}
+                djnz  r0, hold_loop
+                mov   r7, 0x34                  ; reload the DSI base for f_384c (wait_tick uses R6/R7)
+                mov   r6, 0x33
+                mov   r5, 0x32
+                mov   r4, 0x31
+                ljmp  {WRITE32:#06x}            ; tail call: f_384c runs at its stock depth
+
+    ; before LPCLK_CTRL: wait (bounded) until clock lane and data lanes are in stop state
+    clock_req:  mov   r0, #{CLEAN_WAIT_TICKS}
+    clk_poll:   mov   dph, {DSI_BASE_HI:#04x}
+                mov   dpl, #{PHY_STATUS_OFFSET:#04x}
+                movx  a, @dptr
+                anl   a, #{STOP_STATE_LO:#04x}
+                xrl   a, #{STOP_STATE_LO:#04x}
+                jnz   clk_wait
+                inc   dptr
+                movx  a, @dptr
+                anl   a, #{STOP_STATE_HI:#04x}
+                xrl   a, #{STOP_STATE_HI:#04x}
+                jz    clk_go
+    clk_wait:   lcall {wait_tick:#06x}
+                djnz  r0, clk_poll
+    clk_go:     mov   r7, 0x34
+                mov   r6, 0x33
+                mov   r5, 0x32
+                mov   r4, 0x31
+                ljmp  {WRITE32:#06x}
+    """, "clean reset: reset hold time and stop-state wait before the HS clock")
+    _redirect(image, RESET_RELEASE_CALL, WRITE32, labels["hold"], 0x12,
+              "dsi_host_reset: PWR_UP = 1 write -> hold time first")
+    _redirect(image, CLOCK_REQUEST_CALL, WRITE32, labels["clock_req"], 0x12,
+              "dsi_host_reset: LPCLK_CTRL write -> wait for stop state first")
+    return labels
+
+
 def build(base: bytes, version_build=None, probe_counters=False, panel_restart=False,
-          stop_wait=None, clock_noncontinuous=False, allow_other_base=False) -> Image:
+          stop_wait=None, clock_noncontinuous=False, burst=False, clean_reset=False,
+          allow_other_base=False) -> Image:
     check_base(base, allow_other_base)
     image = Image(base)
     if version_build is not None:
         patch_version_build(image, version_build)
+    restart_labels = None
     if panel_restart:
-        patch_panel_restart(image)          # includes the counters
+        restart_labels = patch_panel_restart(image)          # includes the counters
     elif probe_counters:
         patch_probe_counters(image)
     if stop_wait is not None:
         patch_stop_wait(image, stop_wait)
     if clock_noncontinuous:
         patch_clock_noncontinuous(image)
+    if burst:
+        patch_burst(image)
+    if clean_reset:
+        if restart_labels is None:
+            raise PatchError("--clean-reset needs --panel-restart (it uses the tick wait)")
+        patch_clean_reset(image, restart_labels["wait_tick"])
     image.finish()
     return image
 
@@ -571,6 +656,8 @@ def main(argv=None):
     parser.add_argument("--panel-restart", action="store_true", help="the fix (includes the counters)")
     parser.add_argument("--stop-wait", type=lambda t: int(t, 0), help="experiment: PHY_STOP_WAIT_TIME")
     parser.add_argument("--clock-noncontinuous", action="store_true", help="experiment: LPCLK_CTRL = 3")
+    parser.add_argument("--burst", action="store_true", help="experiment: DSI burst video mode")
+    parser.add_argument("--clean-reset", action="store_true", help="experiment: gentler dsi_host_reset")
     parser.add_argument("--audit", action="store_true", help="list every changed byte range")
     args = parser.parse_args(argv)
     with open(args.base, "rb") as f:
@@ -578,7 +665,8 @@ def main(argv=None):
     try:
         image = build(base, version_build=args.version_build, probe_counters=args.probe_counters,
                       panel_restart=args.panel_restart, stop_wait=args.stop_wait,
-                      clock_noncontinuous=args.clock_noncontinuous)
+                      clock_noncontinuous=args.clock_noncontinuous, burst=args.burst,
+                      clean_reset=args.clean_reset)
     except PatchError as error:
         sys.exit(f"error: {error}")
     data = bytes(image.data)

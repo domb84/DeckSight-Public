@@ -456,5 +456,94 @@ class DphyExperiments(unittest.TestCase):
         self.assertEqual(self.writes(data, 0x0103)[0xA4] >> 8 & 0xFF, 0x20)
 
 
+
+@unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
+class BurstAndCleanReset(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with open(STOCK, "rb") as f:
+            cls.stock = f.read()
+
+    def cpu(self, data, ticks_every=40, phy_status=None):
+        import decksight_panel as panel
+        cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+        cpu.sfr[0x81] = 0xC0
+        t = panel.ocm_table(panel.BASELINE_R04.ocm)[:-2]
+        for r, v in zip(t[::2], t[1::2]):
+            cpu.xdata[0x100 + r] = v
+        cpu.hooks[0x3DAB] = lambda c: None
+        cpu.hooks[0x1BB5] = lambda c: None
+        state = {"n": 0, "ticks": 0, "max_sp": cpu.sfr[0x81]}
+
+        def on(c):
+            state["n"] += 1
+            state["max_sp"] = max(state["max_sp"], c.sfr[0x81])
+            if ticks_every and state["n"] % ticks_every == 0:
+                state["ticks"] += 1
+                c.iram[ocm_patch.TICK_RAW] = state["ticks"] & 0xFF
+        cpu.on_instruction = on
+        log = []
+
+        class L(bytearray):
+            def __setitem__(s, a, v):
+                if isinstance(a, int) and 0xC000 <= a <= 0xC0FF and (a & 3) == 3:
+                    base = a & ~3
+                    log.append((state["ticks"], base & 0xFF,
+                                bytes(s[base:base + 3]) + bytes([v])))
+                super().__setitem__(a, v)
+        x = L(0x10000)
+        x[:] = cpu.xdata
+        cpu.xdata = x
+        if phy_status is not None:
+            cpu.xdata[0xC0B0], cpu.xdata[0xC0B1] = phy_status & 0xFF, phy_status >> 8
+        return cpu, state, log
+
+    @staticmethod
+    def regs(log):
+        return [(t, reg, int.from_bytes(raw, "little")) for t, reg, raw in log]
+
+    def test_burst(self):
+        data = bytes(ocm_patch.build(self.stock, burst=True).data)
+        for image, mode, b1 in ((self.stock, 1, 0x44), (data, 2, 0x48)):
+            cpu, _, log = self.cpu(image, ticks_every=0)
+            cpu.call(0x0666, 3_000_000)
+            cpu.call(0x0103, 3_000_000)
+            vid = [v for _, r, v in self.regs(log) if r == 0x38][-1]
+            self.assertEqual(vid & 3, mode)                    # hardware: 0x3f01 -> 0x3f02
+            self.assertEqual(cpu.xdata[0x01B1], b1)
+        diffs = [i for i in range(len(data)) if data[i] != self.stock[i] and i < ocm_patch.FREE_START]
+        self.assertEqual(diffs, [0x06A3, 0x06A4, 0x06A5])
+
+    def combo(self):
+        return bytes(ocm_patch.build(self.stock, panel_restart=True, clock_noncontinuous=True,
+                                     stop_wait=0x20, burst=True, clean_reset=True).data)
+
+    def test_clean_reset_order_and_hold(self):
+        cpu, state, log = self.cpu(self.combo(), phy_status=0x1FBC)   # live value with lanes stopped
+        cpu.call(0x2AF3, 3_000_000)
+        seq = self.regs(log)
+        self.assertEqual([(r, v) for _, r, v in seq],
+                         [(0x04, 0), (0x04, 1), (0xA0, 0x0010C00F), (0x94, 3)])
+        self.assertGreaterEqual(seq[1][0] - seq[0][0], ocm_patch.CLEAN_HOLD_TICKS)
+
+    def test_clean_reset_waits_for_stop_state_but_is_bounded(self):
+        cpu, state, log = self.cpu(self.combo(), phy_status=0x0000)   # lanes never report stopped
+        cpu.call(0x2AF3, 20_000_000)
+        seq = self.regs(log)
+        self.assertEqual(seq[-1][1:], (0x94, 3))                      # the clock is still requested
+        self.assertGreaterEqual(seq[-1][0] - seq[-2][0], ocm_patch.CLEAN_WAIT_TICKS - 1)
+
+    def test_clean_reset_adds_no_stack(self):
+        c1, s1, _ = self.cpu(self.stock)
+        c1.call(0x2AF3, 3_000_000)
+        c2, s2, _ = self.cpu(self.combo(), phy_status=0x1FBC)
+        c2.call(0x2AF3, 3_000_000)
+        self.assertLessEqual(s2["max_sp"], s1["max_sp"])
+
+    def test_clean_reset_needs_the_restart(self):
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, clean_reset=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -375,6 +375,33 @@ starts only when bridge reg `0x01:0x92` bit 2 is set (`porch_recalc`,
 written by `dsi_host_reset` on every video start, which `--clock-noncontinuous`
 patches too.
 
+## Combined prevention image: B2 + C (`ocm-v1.06.DC-b2c.bin`)
+
+Built to give the best single chance of preventing the fault (fix3's restart
+is still inside; switch it off with `fix-off` to measure):
+
+- **Burst** (`--burst`): the OCM reads `SW_PANEL_INFO_1` (`0x01:0xB1`, from the
+  EC's table) at `0x06A3` in `f_0666`; a zero-stack stub forces trans_mode 2
+  and writes it back, so `video_init`'s later read sees it too and it survives
+  sleep (the EC re-sends the table, the stub runs again). Emulator: running
+  `f_0666` + `dsi_setup` gives `VID_MODE_CFG = 0x3F02`, matching the earlier
+  hardware burst test (`0x3F01` without).
+- **Non-continuous clock** (`--clock-noncontinuous`), which burst makes room
+  for: estimated blanking per line ≈ 121 byte clocks in non-burst vs ≈ 308 in
+  burst, against ≈ 166 for the clock- and data-lane LP/HS transitions.
+- **Stop-wait `0x20`** (`--stop-wait`).
+- **Clean reset** (`--clean-reset`): `dsi_host_reset` holds the core in reset for
+  2 ticks between `PWR_UP` 0 and 1, and requests the HS clock only once
+  `PHY_STATUS` shows the clock lane and all four data lanes stopped (bits 2, 4,
+  7, 9, 11; bounded at 20 ticks). Earlier captures showed the stock reset
+  already stops all lanes and a 5 ms hold didn't prevent faults, so this part
+  adds little beyond stop-wait; non-continuous clock is the main bet.
+
+Checks: no interrupt handler can reach `dsi_host_reset` (instruction-level
+reachability), so the tick waits always run with the timer ticking; the
+patched reset never goes deeper on the stack than the stock one; write order,
+hold time and bounded wait are emulator-tested.
+
 ## Open questions before writing anything to the bridge
 
 1. Does the EC mailbox keep working while `0x03F9` bit 2 is set and the
