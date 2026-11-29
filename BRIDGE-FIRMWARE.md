@@ -343,6 +343,38 @@ included (switch it off with `fix-off` to measure the natural fault rate):
 Plan: 150 refresh switches each with the fix off; baseline ≈ 5% bad, so 0 in
 150 would be strong evidence (≈ 1 in 2000 by chance).
 
+## Rebuilding the firmware from source
+
+`tools/bios/ocm_source.py generate BASE OUT.asm` turns the stock v1.06.04
+image into labelled assembly that `ocm_source.py build` (our `asm8051.py`)
+assembles back **byte-identical**. The source is derived from Analogix's
+firmware, so it is generated locally (e.g. into `~/decksight-bridge/source/`)
+and not committed; our names and comments are in
+`tools/bios/ocm_annotations.py`, which is.
+
+- `dis8051.py`: table-driven disassembler for all 255 defined opcodes, in the
+  syntax `asm8051.py` reads (every opcode round-trips; matches Rizin's
+  decoding across all 9,191 instructions of the image apart from naming).
+- Discovery: recursive traversal from the reset/interrupt vectors; Keil
+  `?C?CCASE` (`0x1B2D`) and `?C?ICASE` (`0x1A98`) inline switch tables, a Keil
+  `ljmp` switch table and the Keil `?C?COPY` table of 16 `sjmp` (`0x17E5`) are
+  decoded. Anything not proven to be code is kept as data, so the rebuild is
+  exact either way.
+- Current result: 8,855 instructions, **96.9 % of the 15,890 used bytes are
+  code**, 104 functions (24 named so far), no traversal conflicts. The rest
+  is data: debug strings, a bit-mask table, a register table at `0x3936`,
+  switch tables.
+- `ocm_patch.py` on the source-built image produces the same fix3
+  (`fc2896e3…`) as on the original; `tools/bios/test_ocm_source.py` checks all
+  of this.
+
+Found on the way: `dsi_setup` (`0x0103`) runs at start-up, and on later video
+starts only when bridge reg `0x01:0x92` bit 2 is set (`porch_recalc`,
+`0x289C`, called from `video_stable_notify`). Stop-wait is only written by
+`dsi_setup` and nothing overwrites it, so it holds; the clock lane is also
+written by `dsi_host_reset` on every video start, which `--clock-noncontinuous`
+patches too.
+
 ## Open questions before writing anything to the bridge
 
 1. Does the EC mailbox keep working while `0x03F9` bit 2 is set and the
