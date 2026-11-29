@@ -235,28 +235,35 @@ class PanelRestart(unittest.TestCase):
                 out.append((ticks, base, b[0] | b[1] << 8 | b[2] << 16 | b[3] << 24))
         return out
 
-    def test_table_is_the_proven_sequence(self):
+    def test_table_is_the_proven_sequence_with_display_on_moved(self):
         tool = ocm_patch._load_restart_tool()
-        expected = [(s[1], s[2]) if s[0] == "write" else (0xAA, round(s[1] * 1000))
-                    for s in tool.steps("panel", host_reset=True)]
-        self.assertEqual(ocm_patch.restart_records(), expected)
+        proven = [(s[1], s[2]) if s[0] == "write" else (0xAA, round(s[1] * 1000))
+                  for s in tool.steps("panel", host_reset=True)]
+        self.assertEqual(ocm_patch.proven_records(), proven)
+        records = ocm_patch.restart_records()
+        on = ocm_patch.DISPLAY_ON
+        # the only change: display-on removed from inside the init, appended after video + a delay
+        self.assertEqual(records[:-2], [r for r in proven if r != on])
+        self.assertEqual(records[-2:], [(0xAA, ocm_patch.DISPLAY_ON_DELAY_MS), on])
+        video = records.index((0x34, 0))
+        self.assertLess(video, records.index(on))       # display-on only after video mode
+        self.assertLess(records.index((0x04, 1)), records.index(on))
 
     def test_restart_writes_exactly_the_proven_sequence(self):
         cpu, state = self.machine()
         cpu.call(self.labels["restart"], 20_000_000)
         writes = self.registers(cpu.xdata.log)
-        tool = ocm_patch._load_restart_tool()
-        steps = tool.steps("panel", host_reset=True)
-        expected = [(s[1], s[2]) for s in steps if s[0] == "write"] + [(0x34, 0), (0x04, 1)]
+        records = ocm_patch.restart_records()
+        expected = [r for r in records if r[0] != 0xAA] + [(0x34, 0), (0x04, 1)]
         self.assertEqual([(r, v) for _, r, v in writes], expected)
         # every stated delay lasted at least DELAY_SCALE ticks per ms
         i = 0
-        for step in steps:
-            if step[0] == "write":
+        for register, value in records:
+            if register != 0xAA:
                 i += 1
-            elif step[0] == "wait":
+            else:
                 gap = writes[i][0] - writes[i - 1][0]
-                self.assertGreaterEqual(gap, round(step[1] * 1000) * ocm_patch.DELAY_SCALE)
+                self.assertGreaterEqual(gap, value * ocm_patch.DELAY_SCALE)
         self.assertEqual(cpu.xdata[ocm_patch.RESTARTS], 1)
         self.assertLessEqual(state["max_sp"], 0xEF + 4)       # restart + wait_tick, fold is a tail jump
 
@@ -300,19 +307,25 @@ class PanelRestart(unittest.TestCase):
     def arm(self, cpu):
         cpu.call(self.labels["vs_hook"], 10_000)
 
+    STEP = 5                                                        # ticks per simulated loop pass
+
+    @classmethod
+    def passes(cls, ms):
+        return ms * ocm_patch.DELAY_SCALE // cls.STEP + 2
+
     def test_mode_change_restarts_after_settle(self):
         cpu, state = self.machine()
         self.run_loop(cpu, state, 2)                                # start the counters
         armed_at = state["ticks"]
         self.arm(cpu)
-        restarts = self.run_loop(cpu, state, 400)
+        restarts = self.run_loop(cpu, state, self.passes(ocm_patch.SETTLE_MS))
         self.assertEqual(len(restarts), 1)
         at, reason = restarts[0]
         settle = ocm_patch.SETTLE_MS * ocm_patch.DELAY_SCALE
-        self.assertTrue(settle <= at - armed_at <= settle + 10)
+        self.assertTrue(settle <= at - armed_at <= settle + 2 * self.STEP)
         self.assertEqual(reason, 0x01)
         self.assertEqual(cpu.xdata[ocm_patch.STATE], 0xA4)          # cooling down
-        self.run_loop(cpu, state, 450)
+        self.run_loop(cpu, state, self.passes(ocm_patch.COOLDOWN_MS))
         self.assertEqual(cpu.xdata[ocm_patch.STATE], 0x00)          # then idle
 
     def test_waits_for_the_ecs_own_init(self):
@@ -322,7 +335,7 @@ class PanelRestart(unittest.TestCase):
         ec_cmd = lambda c: c.xdata.__setitem__(0xC034, 1)
         ec_video = lambda c: c.xdata.__setitem__(0xC034, 0)
         events = {6: ec_cmd, 24: ec_video}                          # +30 and +120 ticks, like the emulated EC
-        restarts = self.run_loop(cpu, state, 300, events=events)
+        restarts = self.run_loop(cpu, state, 24 + self.passes(ocm_patch.POST_EC_MS) + 5, events=events)
         self.assertEqual(len(restarts), 1)
         at, reason = restarts[0]
         self.assertEqual(reason, 0x02)
@@ -333,7 +346,8 @@ class PanelRestart(unittest.TestCase):
         cpu, state = self.machine()
         self.run_loop(cpu, state, 2)
         self.arm(cpu)
-        restarts = self.run_loop(cpu, state, 1000, events={3: lambda c: c.xdata.__setitem__(0xC034, 1)})
+        restarts = self.run_loop(cpu, state, self.passes(ocm_patch.EC_TIMEOUT_MS) + 5,
+                                 events={3: lambda c: c.xdata.__setitem__(0xC034, 1)})
         self.assertEqual(restarts, [])
         self.assertEqual(cpu.xdata[ocm_patch.STATE], 0x00)
 
@@ -347,11 +361,13 @@ class PanelRestart(unittest.TestCase):
         cpu, state = self.machine()
         self.run_loop(cpu, state, 2)
         self.arm(cpu)
-        restarts = self.run_loop(cpu, state, 250)
+        restarts = self.run_loop(cpu, state, self.passes(ocm_patch.SETTLE_MS))
         self.assertEqual(len(restarts), 1)
         self.arm(cpu)                                               # e.g. caused by the restart itself
         self.assertEqual(cpu.xdata[ocm_patch.STATE], 0xA4)
-        self.assertEqual(len(self.run_loop(cpu, state, 400, restarts=restarts)), 1)
+        self.run_loop(cpu, state, self.passes(ocm_patch.COOLDOWN_MS) + self.passes(ocm_patch.SETTLE_MS),
+                      restarts=restarts)
+        self.assertEqual(len(restarts), 1)                          # the arm during cooldown was ignored
 
     def test_fail_safe_if_registers_are_not_storage(self):
         regs = range(ocm_patch.ENABLE, ocm_patch.REASON + 1)
