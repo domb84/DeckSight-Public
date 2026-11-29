@@ -32,6 +32,18 @@ Patches:
                       (boot, wake) it waits until the EC is done. Delays are
                       DELAY_SCALE ticks per stated ms (1 tick = 1.13 ms). State/diagnostics in bridge regs 0x01:0xBE-0xC2;
                       write 0xD1 to 0x01:0xB9 to switch it off until reboot.
+
+Experiments (D-PHY settings where r04 differs from the Linux driver):
+  --stop-wait N       PHY_STOP_WAIT_TIME (DSI 0xA4 bits 8-15) = N instead of
+                      0 (Linux dw-mipi-dsi: 0x20). The DSI set-up (0x0103)
+                      builds 0xA4 from the lane count with the other bytes
+                      zero and writes it via 0x3832 at 0x03E8; that call is
+                      redirected to set byte 1 first.
+  --clock-noncontinuous
+                      LPCLK_CTRL (DSI 0x94) = 3 (automatic clock-lane
+                      control) instead of 1 (continuous HS clock). Both
+                      writers change: the set-up (immediate at 0x0651) and
+                      the DSI reset routine 0x2AF3 (immediate at 0x2BB9).
 """
 
 import argparse
@@ -501,8 +513,30 @@ def patch_panel_restart(image: Image):
     return labels
 
 
+PHY_IF_CFG_CALL = 0x03E8          # lcall 0x3832 writing PHY_IF_CFG (value in IRAM 0x36..0x39, MSB first)
+PHY_IF_CFG_WRITE = 0x3832
+PHY_IF_CFG_BYTE1 = 0x38           # bits 8-15: PHY_STOP_WAIT_TIME
+LPCLK_IMMEDIATES = (0x0651, 0x2BB9)   # immediates of "mov 0x45, #0x01" at 0x064F (set-up) and "mov 0x38, #0x01" at 0x2BB7 (DSI reset)
+
+
+def patch_stop_wait(image: Image, value: int):
+    if not 0 < value <= 0xFF:
+        raise PatchError("--stop-wait must be 1..255")
+    labels = image.place(f"""
+    stop_wait:  mov   {PHY_IF_CFG_BYTE1:#04x}, #{value:#04x}
+                ljmp  {PHY_IF_CFG_WRITE:#06x}
+    """, f"PHY_STOP_WAIT_TIME = {value:#04x} before PHY_IF_CFG is written")
+    _redirect(image, PHY_IF_CFG_CALL, PHY_IF_CFG_WRITE, labels["stop_wait"], 0x12,
+              "DSI set-up: PHY_IF_CFG write -> stop-wait stub")
+
+
+def patch_clock_noncontinuous(image: Image):
+    for address in LPCLK_IMMEDIATES:
+        image.put(address, b"\x01", b"\x03", f"LPCLK_CTRL 1 -> 3 (non-continuous clock) at {address:#06x}")
+
+
 def build(base: bytes, version_build=None, probe_counters=False, panel_restart=False,
-          allow_other_base=False) -> Image:
+          stop_wait=None, clock_noncontinuous=False, allow_other_base=False) -> Image:
     check_base(base, allow_other_base)
     image = Image(base)
     if version_build is not None:
@@ -511,6 +545,10 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
         patch_panel_restart(image)          # includes the counters
     elif probe_counters:
         patch_probe_counters(image)
+    if stop_wait is not None:
+        patch_stop_wait(image, stop_wait)
+    if clock_noncontinuous:
+        patch_clock_noncontinuous(image)
     image.finish()
     return image
 
@@ -531,13 +569,16 @@ def main(argv=None):
     parser.add_argument("--version-build", type=lambda t: int(t, 0), help="header byte 0x102")
     parser.add_argument("--probe-counters", action="store_true", help="diagnostic tick/loop counters")
     parser.add_argument("--panel-restart", action="store_true", help="the fix (includes the counters)")
+    parser.add_argument("--stop-wait", type=lambda t: int(t, 0), help="experiment: PHY_STOP_WAIT_TIME")
+    parser.add_argument("--clock-noncontinuous", action="store_true", help="experiment: LPCLK_CTRL = 3")
     parser.add_argument("--audit", action="store_true", help="list every changed byte range")
     args = parser.parse_args(argv)
     with open(args.base, "rb") as f:
         base = f.read()
     try:
         image = build(base, version_build=args.version_build, probe_counters=args.probe_counters,
-                      panel_restart=args.panel_restart)
+                      panel_restart=args.panel_restart, stop_wait=args.stop_wait,
+                      clock_noncontinuous=args.clock_noncontinuous)
     except PatchError as error:
         sys.exit(f"error: {error}")
     data = bytes(image.data)
