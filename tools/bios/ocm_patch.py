@@ -49,7 +49,7 @@ _spec = importlib.util.spec_from_file_location(
 bridge_flash = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(bridge_flash)
 
-STOCK_SHA256 = "ee18a7cee281ffc31587f989445ad49b16579b64a6519a5c625a39b293aba9cf"
+STOCK_SHA256 = bridge_flash.STOCK_SHA256
 OCM_SIZE = bridge_flash.OCM_SIZE
 CRC_OFFSET = bridge_flash.CRC_OFFSET
 VERSION_BUILD = 0x102

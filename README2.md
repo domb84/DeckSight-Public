@@ -12,33 +12,23 @@ Detailed working notes: [GREEN-CAST-FINDINGS.md](GREEN-CAST-FINDINGS.md) and
 
 ## Current status of the colour fault
 
-**There is no finished fix yet, but there is a strong candidate that needs no
-BIOS change.**
+**There is now a fix in the display bridge's own firmware: see
+[BRIDGE-FIX.md](BRIDGE-FIX.md)** for what it changes and how to flash it.
 
-- The fault appears when video to the panel **starts**. Restarting eDP with
-  identical timing can trigger it, and so can restarting only the bridge's DSI
-  video with a host reset. A refresh-rate or timing lock can't fully prevent it.
-  Burst mode and the bridge's 60 Hz setting were both tried, and the fault
-  still happened.
-- With normal settings, 8 of 162 mode changes went bad (about 5%).
-- Re-sending the EC's own panel-off and init commands, with a reset of the
-  bridge's DSI host, **cleared 8 of 8 clearly recorded faults on the first
-  restart**. The picture was good after all 201 of these restarts where the
-  result is known, counting one that was labelled bad but that the tester says
-  had already cleared. One more result is left out: a static fault that did
-  clear, but it isn't known whether the first restart did it.
-- `tools/decksight-panel-service.py` does this automatically after each display
-  start. In Desktop mode it handled 60 test mode changes in a row with a good
-  picture after each, clearing 4 faults on the way.
-- **It corrects the fault; it doesn't prevent it.** A fault can be visible for
-  2-3 seconds before a short dark flash clears it. The cause is not proven.
-- **Sleep/wake has only had a short test:** 7 wakes with the service running. The
-  tester saw static once, which cleared, and no bad final picture.
-- **Not tested yet:** Game Mode, starting at boot, and long-term use. All
-  testing so far is on one Deck.
-- `tools/install-panel-service.sh` installs the service. It has been installed
-  and started on one Deck and is set to start at boot, but the Deck has not been
-  rebooted with it yet. **Treat it as a test version.**
+- On one Deck, 40 out of 40 refresh-rate switches ended with a clean picture
+  (3 showed the fault for a moment before it cleared), and sleep/wake was fine.
+  Without a fix, about 5% of mode changes (8 of 162) stayed bad.
+- It needs no BIOS change and no background service: after every video start
+  the bridge itself runs the panel restart that `tools/decksight-panel-service.py`
+  used to run from Linux, waiting for the EC's own init at boot and wake.
+- It corrects a bad start rather than preventing it, with a short (about half a
+  second) black blink after each refresh-rate change, wake or boot.
+- Tested on one Deck only; long Game Mode use is not tested yet.
+- Full technical record: [BRIDGE-FIRMWARE.md](BRIDGE-FIRMWARE.md).
+
+The earlier software fix, `tools/decksight-panel-service.py` (installed with
+`tools/install-panel-service.sh`), still works for anyone who doesn't want to
+flash the bridge. Don't run both.
 
 ### Likely root cause
 
