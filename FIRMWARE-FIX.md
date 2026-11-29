@@ -145,6 +145,39 @@ flashable image with someone watching the OLED:
 | compression `01` then `00` | PPS programmed, DSC on | DeckSight disables DSC |
 | `9F 02` / `ED 00 30`, `9F 01` / `B4 10 00 00 03 10` | not present | DeckSight-specific vendor writes |
 
+## Reference design: the stock OLED Steam Deck (Galileo)
+
+Valve's OLED Deck drives its MIPI OLED through the same ANX bridge family, and
+it doesn't show this fault. Its BIOS (F7G0112, signed, from Valve's evlaV GitLab
+`jupiter-hw-support`) contains its own bridge OCM firmware (FFS
+`7bddef2b-2c80-4413-9497-1b98f6d63233`, 32 KB, a newer production build of the
+same Analogix code). Static analysis plus emulation shows a different split of
+responsibilities:
+
+| | DeckSight (LCD-board firmware) | Galileo |
+|---|---|---|
+| Who sends the panel DCS init | the EC (states `0x11`–`0x15`), at start-up/wake only | **the bridge OCM itself** |
+| DSI host reset | OCM, on video stable/recalculate | OCM, when the host powers the sink up (`5F8B`) |
+| Init order | EC: command mode → init → video (no reset) | reset → DSI set-up → *10 ticks later*: command mode → sleep-out → init → **video mode → brightness → display-on (`0x29`)** |
+| Power-down | not handled by the OCM | display-off (`0x28`) → sleep-in (`0x10`) → command mode (`5802`) |
+| Panel variants | one | two (Samsung `F0 5A 5A` init `42E2`; BOE `FE`-page init `318B`), picked by reading panel ID (`3C14`) |
+
+Key routines in the Galileo OCM: `4C9A` deferred-event scheduler (flag plus
+16-bit countdown); `2673` periodic monitor reading XDATA `0x1600 & 7` (probably
+DPCD `0x600` SET_POWER; unverified); `5FBE` schedules the init event `0x96`;
+`5F1C` `PWR_UP` 0→1; notifications to the EC still go through `0x0190/0x0191`.
+
+**What this suggests for DeckSight:** in Valve's design the panel init and the
+start of video are one sequence run by the bridge, always after a DSI reset,
+and display-on comes *after* video mode starts. DeckSight splits that sequence
+between two processors and only re-runs the EC half at start-up or wake. That
+matches our finding that a reliable start needs both a fresh init and a reset.
+The software service already performs both. A closer imitation of Galileo
+would also send display-off/sleep-in before the restart and display-on last.
+
+This is static analysis and emulation, not hardware testing. The `0x1600` =
+SET_POWER mapping and the exact event that reaches `5FBE` are inferred.
+
 ## Status
 
 - Part 1 built and emulator-verified (`--fix-video-reset`), 9 BIOS tests pass.

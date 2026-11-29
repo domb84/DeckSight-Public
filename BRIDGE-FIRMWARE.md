@@ -1,0 +1,149 @@
+# Updating the ANX bridge firmware ourselves — feasibility
+
+Static reverse engineering of the stock LCD BIOS (F7A0133), DeckSight r04, the
+OLED Deck's BIOS (Galileo F7G0112) and their EC firmware. **Nothing here has
+been run on hardware.** Addresses are in the files named; helper scripts live
+in `~/Dev/rea-work/` (not in the repo).
+
+## Summary
+
+- The bridge (ANX7580 family) runs its own 32 KB 8051 firmware ("OCM") from
+  its own SPI flash. The BIOS carries a copy (FFS `9043a177-…`, identical in
+  stock and r04) and a DXE driver (`ANX7580OCMflash`) that can write it.
+- **No signature anywhere in that chain.** The image has a CRC-32 that we can
+  generate. UEFI Secure Boot and the Insyde capsule signature cover the BIOS
+  image, not the bridge's flash. Writing the bridge never touches the BIOS.
+- The BIOS **does not re-flash the bridge on its own.** It only does so when
+  CMOS byte `0xF9` is 1 **and** the EC is stuck waiting for the bridge to
+  report ready. A custom image that reports ready survives reboots and BIOS
+  updates.
+- Linux already reaches the bridge through the EC's ANX mailbox (our tools use
+  it), and that mailbox has the 8-bit read/write the flash protocol needs.
+- The OLED Deck's bridge firmware is the same code base as ours **plus a
+  panel driver** (it sends the panel's DCS commands itself). That's the
+  template for what we'd add.
+
+## How the BIOS flashes the bridge (`ANX7580OCMflash`, ED63405E-…)
+
+Gate (all must hold):
+
+1. Extended CMOS (`0x72/0x73`) byte `0xF9` == 1. The driver clears it at once.
+   Nothing else in the BIOS or ACPI sets it (searched all modules; ACPI only
+   reads it as `IUA3`/`CMF9`).
+2. EC display state `0x0FD2` is 4 or 5 (read through `0xFE700FD2`), i.e. the
+   EC is looping "wait for bridge ready".
+
+Then:
+
+1. Set EC `0x03F9` bit 2 (the EC's bridge code checks it and stays off the bus).
+2. Halt the bridge MCU: page `0x01` reg `0x89 |= 0x40`; page `0x31` reg `0x40 &= ~0x20`.
+3. Erase 4 KB sectors `0x1000`–`0x8FFF` (the OCM's 32 KB; flash `0x0000–0x0FFF`
+   is never touched).
+4. Program in 32-byte chunks, reading each back and comparing.
+5. Restore page `0x31` reg `0x40`, clear `0x03F9` bit 2, reset the machine (`0xCF9 = 0x0E`).
+
+Bridge flash controller (page `0x01`): `0x36 = 0x06` write enable, `0x33` command
+(`0x40` set-up, `0x01` program, `0x02` read, `0x20` sector erase), `0x0F/0x10`
+address high/low, `0x32 = 0x1F` length 32, data buffer `0x00–0x1F`, `0x37 = 0x20`
+erase size. Register addressing: page = block | (register >> 8), then the low
+byte. That's the same scheme the EC mailbox uses (page `0xC0` = DSI).
+
+Transport: the driver talks to the bridge through I2EC (`0x2E/0x2F`, SuperIO
+regs `0x10/0x11/0x12`) into an EC hardware block at `0xCE00` (command at
+`CE01`, status `CE0B`, buffers `CE80`/`CEB0`), which the EC firmware never
+references. Most likely an IT5570 I2C engine; not identified.
+
+## The EC side
+
+- EC state 5 (`F31B`) reads bridge block 1 and continues only if the first
+  byte is `0xF0` or `0xF2`; otherwise state 4 and retry. That loop is the
+  BIOS's "re-flash allowed" condition.
+- EC mailbox `0x0BA4` (physical `0xFE700BA4`), serviced only in display states
+  `0x16`/`0x19`: command low nibble 1 = READ8, 2 = WRITE8, 3 = READ32,
+  4 = WRITE32; bit 7 = busy. Slave = page, offset = register.
+
+## The image
+
+- Header at code `0x100`: version. Stock `01 06 04`, Galileo `04 02 02`. The
+  OCM copies it into page `0x01` regs `0x98/0x99`.
+- **CRC-32** (poly `0x04C11DB7`, reflected input, init `0xFFFFFFFF`, output not
+  reflected, no final XOR) over `0x0000–0x7FFB`, stored big-endian at `0x7FFC`.
+  Verified on both stock and Galileo images. Neither OCM contains CRC code, so
+  the bridge's mask ROM is presumably the checker (inferred).
+- Stock OCM uses `0x0000–0x3E11`; about 16 KB is free for additions.
+
+## Is the bridge the only thing we'd have to change?
+
+It depends on which BIOS stays on the Deck.
+
+**Keep DeckSight r04, add a better bridge firmware (smallest change).** r04
+already supplies DeckSight's EDID, DPCD, panel timing table and panel DCS
+init through the EC. A custom OCM only needs to add what Galileo's does: on
+host power-up (DPCD `SET_POWER` = 1): DSI reset → full panel init → video →
+display-on; on power-down: display-off → sleep-in. That's the firmware form
+of our boot service. Nothing else changes.
+
+**Go back to the stock Valve BIOS.** Then the stock EC pushes the LCD's EDID
+(800×1280), the LCD's DPCD and timing tables, and **an LCD init sequence to
+the OLED** (`display_id` from a GPIO picks table `0x6E55` or `0x6CC5`; both
+contain `0x36` address mode, `0x39` idle-on and `0x3A` pixel format writes
+that would upset the OLED). A custom OCM would have to override the EDID,
+DPCD, timing table and re-initialise the panel after the EC's LCD sequence,
+while the EC is also driving the same DSI host. Possible in principle, but a
+much bigger and more fragile 8051 project. The payoff would be normal Valve
+BIOS updates.
+
+## Secure boot and checksums
+
+| Check | Covers | Affects a bridge flash? |
+|---|---|---|
+| Insyde capsule RSA-SHA256 + Authenticode | the BIOS image | no (BIOS not modified) |
+| UEFI Secure Boot | OS boot loaders | no |
+| EC firmware checksum (`0x1F7FE`) | EC image | no (EC not modified) |
+| Bridge read-back compare | each 32-byte chunk | yes, our tool must do it |
+| OCM CRC-32 at `0x7FFC` | bridge image | yes, we can generate it |
+| EC "ready" byte | bridge running | yes, keep the stock handshake code |
+
+## Recovery if a flash goes wrong
+
+- Image doesn't boot or never reports ready → EC loops in 4/5 → set CMOS
+  `0xF9 = 1` from Linux and reboot → the BIOS restores the stock OCM. Needs
+  Linux access without the internal display (USB-C display or SSH).
+- Image boots and reports ready but the picture is wrong → the BIOS won't
+  help; re-flash stock with our tool (same access requirement).
+
+## Read path: proven on hardware (2026-11-29)
+
+`tools/decksight-bridge-flash.py dump` reads the bridge flash through the EC
+mailbox with the BIOS's read sequence (address `0x0F/0x10/0x31`, length `0x32`,
+`0x33 = 0x02`, wait for `0x05` bit 7, data `0x60–0x7F`). 8-bit and 32-bit reads
+agree. The full OCM (`0x1000–0x8FFF`) read in 77.5 s (423 B/s); CRC valid and
+**byte-identical to the BIOS copy** (v1.06.04). The OLED was unaffected and the
+controller status stayed `0xF2`, consistent with the OCM running from RAM.
+
+## Open questions before writing anything to the bridge
+
+1. Does the EC mailbox keep working while `0x03F9` bit 2 is set and the
+   bridge MCU is halted? If not, the tool must use the BIOS's I2EC path.
+2. Does the OCM execute from flash (XIP)? If so, even reading the flash while
+   it runs could crash it (recoverable by reboot). The BIOS halts it first.
+3. Mask ROM CRC behaviour (inferred, not observable statically).
+4. What lives in bridge flash `0x0000–0x0FFF` (must never be written).
+
+## Inferences checked
+
+- XDATA `0x1600` = DPCD `0x600` (`SET_POWER`): page↔XDATA mapping holds for
+  three independent anchors (page `0x01` notify/version, page `0xC0` DSI, page
+  `0x10+` DPCD writes from the EC); Galileo writes eDP rev `0x03` to
+  `0x1700` = DPCD `0x700`. **Confirmed live** (`tools/decksight-bridge-check.py`,
+  2026-11-29): internal panel AUX (`/dev/drm_dp_aux0`) DPCD_REV `0x12`,
+  SET_POWER `0x01`, eDP rev `0x01` = bridge `0x10:00`, `0x16:00`, `0x17:00`.
+- Running bridge firmware reports version `0x16 0x04` (regs `0x01:0x98/99`),
+  matching the BIOS copy's header `01 06 04` (version only, not a byte compare).
+- The EC's ready check reads bridge `0x01:0x05`; live value `0xF2`. Live
+  `0x01:0x01..0x05` = `00 00 03 00 f2`. A custom image must keep setting it.
+- What schedules Galileo's panel init: its **start-up path** (`2A31` →
+  wait for `0x0A3C` bit 4 → `5FBE`), not every video restart. On host
+  power-down it sends `0x28`; on power-up it resets the DSI host and notifies
+  the EC. Our stock OCM has the same `SET_POWER` monitor but sends the panel
+  nothing (zero DSI packet-register references vs 124 in Galileo's).
