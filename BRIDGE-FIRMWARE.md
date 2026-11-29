@@ -188,6 +188,21 @@ and the BIOS's release (zeros) would leave it misconfigured until the EC
 resets, which a reboot doesn't do. The tool keeps `i2ec-status` and
 `i2ec-survey` as read-only diagnostics and never acquires the engine.
 
+## Building our own images
+
+`tools/bios/ocm_patch.py BASE OUT [patches] --audit` starts from the stock
+v1.06.04 image (checked by SHA-256 `ee18a7ce…`; the BIOS copy and a dump of the
+bridge are identical), applies named patches, recomputes the CRC and lists
+every changed byte. With no patches it reproduces stock exactly.
+`tools/bios/asm8051.py` is a small 8051 assembler for writing patches in
+assembly; its encodings match Rizin's disassembly for 84 instruction forms.
+Stock uses `0x0000–0x3E11`, so `0x3E20–0x7FFB` (about 16.5 KB) is free.
+
+First image: `--version-build 0xD5` changes only header byte `0x102` (reported
+as bridge `0x01:0x99`; `0x100/0x101` are also published as DPCD `0x50A/0x50B`, so
+they stay stock) plus the CRC. If the bridge runs it, `decksight-bridge-check.py`
+shows `0x16 0xD5`, which proves the bridge accepts images we build.
+
 ## Open questions before writing anything to the bridge
 
 1. Does the EC mailbox keep working while `0x03F9` bit 2 is set and the
