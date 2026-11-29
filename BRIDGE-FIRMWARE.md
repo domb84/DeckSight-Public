@@ -183,6 +183,16 @@ memory, so the tool allowlists exactly the BIOS's addresses. `i2ec-status`
 reads the engine registers and EC `0x0FD2` without acquiring anything.
 Simulator-tested; not yet run on hardware.
 
+**Live finding (2026-11-29, `i2ec-status`, pure reads):** I2EC reads real EC
+memory (`0x0FD2 = 0x19`, matching the mailbox side). But before any acquire the
+engine locations are not zero: `0x1060 = 0x00`, `0xCC00 = 0x19`, `0xCE00 = 0xF4`,
+`CE00–CE0B = f4 7c 52 01 01 01 00 00 0a 4d cc ff` (so `CE01` reads non-zero,
+which the BIOS treats as busy). The EC firmware never addresses this block.
+So either the engine only maps in once `0x1060` enables it, or this is unused
+RAM. The BIOS's release (zeros) is therefore its end state, not a restore.
+`i2ec-release` now only acts when `0x1060 = 0x80`. Nothing acquires the engine
+until `i2ec-survey` (pure reads, two passes) shows what this memory is.
+
 ## Open questions before writing anything to the bridge
 
 1. Does the EC mailbox keep working while `0x03F9` bit 2 is set and the

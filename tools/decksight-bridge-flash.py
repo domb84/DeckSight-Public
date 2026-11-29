@@ -25,7 +25,10 @@ Transports (--transport, default mailbox):
            Works whatever state the EC's display code is in, so it is the
            recovery path if the bridge firmware is ever broken (--recovery).
   i2ec-status          read the engine's registers (pure reads, no acquire)
-  i2ec-release         put the engine back as the BIOS leaves it (safe any time)
+  i2ec-survey          read 0x1050-0x106F, 0xCC00-0xCC0F, 0xCE00-0xCEFF twice
+                       (pure reads) to see what that EC memory really is
+  i2ec-release         release the engine, ONLY if it is currently acquired
+                       (0x1060 = 0x80); otherwise does nothing
 
 Before any bridge access:
   sudo systemctl stop decksight-brightnessctrl decksight-panel
@@ -375,8 +378,22 @@ class I2ec:
         self._d2_write(D2_DATA, value)
 
 
+SURVEY_RANGES = ((0x1050, 0x1070), (0xCC00, 0xCC10), (0xCE00, 0xCF00))
+
+
+def i2ec_survey_read(ec, address):
+    """Pure read for the survey only; writes stay restricted to EC_WRITABLE."""
+    if not any(lo <= address < hi for lo, hi in SURVEY_RANGES):
+        raise PermissionError(f"refusing EC read at {address:#06x}")
+    ec._address(address)
+    ec._d2_select(D2_DATA)
+    return ec.port.inb(SIO_DATA)
+
+
 def i2ec_release(ec):
-    """The BIOS's release, in its order. Idempotent."""
+    """The BIOS's release, in its order. NOTE: these locations are not zero
+    before an acquire (seen live: 0xCC00 = 0x19, 0xCE00 = 0xF4), so this is
+    the BIOS's end state, not a restore. Only call it after our own acquire."""
     ec.write(ENG_PORT, 0x00)
     ec.write(ENG_ENABLE, 0x00)
     ec.write(ENG_CTRL, 0x00)
@@ -977,11 +994,38 @@ def cmd_i2ec_status(args):
     return 0
 
 
+def cmd_i2ec_survey(args):
+    require_root()
+    port = DevPort()
+    try:
+        ec = I2ec(port)
+        passes = []
+        for n in range(2):
+            passes.append({a: i2ec_survey_read(ec, a) for lo, hi in SURVEY_RANGES for a in range(lo, hi)})
+            if n == 0:
+                time.sleep(1.0)
+        first, second = passes
+        print("EC memory survey (pure reads, two passes 1 s apart; '*' = changed between passes):")
+        for lo, hi in SURVEY_RANGES:
+            for row in range(lo, hi, 16):
+                cells = " ".join(f"{first[a]:02x}{'*' if second[a] != first[a] else ' '}" for a in range(row, min(row + 16, hi)))
+                print(f"  {row:#06x}: {cells}")
+        changed = [a for a in first if first[a] != second[a]]
+        print(f"{len(changed)} bytes changed between passes" + (f": {', '.join(hex(a) for a in changed[:16])}" if changed else ""))
+    finally:
+        port.close()
+    return 0
+
+
 def cmd_i2ec_release(args):
     require_root()
     port = DevPort()
     try:
         ec = I2ec(port)
+        control = ec.read(ENG_CTRL)
+        if control != 0x80:
+            print(f"0x1060 = {control:#04x}: the engine is not acquired, nothing to release.")
+            return 0
         i2ec_release(ec)
         print("Released: 0xCC00, 0xCE00, 0x1060 =",
               " ".join(f"{ec.read(a):#04x}" for a in (ENG_PORT, ENG_ENABLE, ENG_CTRL)))
@@ -1060,7 +1104,9 @@ def main(argv=None):
 
     status = sub.add_parser("i2ec-status", help="read the EC host I2C engine registers (pure reads)")
     status.set_defaults(func=cmd_i2ec_status)
-    release = sub.add_parser("i2ec-release", help="release the EC host I2C engine (safe any time)")
+    survey = sub.add_parser("i2ec-survey", help="read the EC memory around the engine (pure reads)")
+    survey.set_defaults(func=cmd_i2ec_survey)
+    release = sub.add_parser("i2ec-release", help="release the engine, only if it is acquired")
     release.set_defaults(func=cmd_i2ec_release)
 
     args = parser.parse_args(argv)
