@@ -224,7 +224,7 @@ class CommandLine(unittest.TestCase):
 
     def test_help_for_every_command(self):
         for argv in ([], ["dump"], ["verify"], ["write"], ["restore"], ["bios-restore-request"],
-                     ["i2ec-status"], ["i2ec-survey"], ["check"]):
+                     ["i2ec-status"], ["i2ec-survey"], ["check"], ["counters"]):
             with self.subTest(argv=argv):
                 with self.assertRaises(SystemExit) as raised:
                     with open(os.devnull, "w") as null:

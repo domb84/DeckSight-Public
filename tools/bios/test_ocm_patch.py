@@ -124,6 +124,49 @@ class Builder(unittest.TestCase):
         with self.assertRaises(ocm_patch.PatchError):
             image.place("db " + ",".join(["0"] * 0x5000), "too big")
 
+    def _cpu(self, data):
+        cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+        cpu.sfr[0x81] = 0xEF                     # the firmware's own stack pointer
+        return cpu
+
+    def test_probe_counters_layout(self):
+        image = ocm_patch.build(self.stock, probe_counters=True)
+        data = bytes(image.data)
+        diffs = {i for i in range(len(data)) if data[i] != self.stock[i]}
+        hook = ocm_patch.FREE_START
+        allowed = {0x0C, 0x0D, 0x382E, 0x382F} | set(range(hook, image.free)) | set(range(0x7FFC, 0x8000))
+        self.assertLessEqual(diffs, allowed)
+        self.assertEqual(data[0x0B:0x0E], bytes([0x02, hook >> 8, hook & 0xFF]))
+        self.assertEqual(ocm_patch.bridge_flash.check_image(data), [])
+
+    def test_t0_hook_adds_no_stack_and_keeps_registers(self):
+        data = bytes(ocm_patch.build(self.stock, probe_counters=True).data)
+        cpu = self._cpu(data)
+        seen = {}
+        cpu.hooks[ocm_patch.T0_ISR] = lambda c: seen.setdefault("sp", c.sfr[0x81])
+        cpu.iram[ocm_patch.TICK_RAW] = 0xFF
+        cpu.a, cpu.sfr[0xD0], cpu.dptr = 0x5A, 0x81, 0x1234
+        sp = cpu.sfr[0x81]
+        cpu.call(ocm_patch.T0_VECTOR)
+        self.assertEqual(seen["sp"], sp + 2)                    # only the call frame itself
+        self.assertEqual(cpu.iram[ocm_patch.TICK_RAW], 0x00)   # wrapped
+        self.assertEqual((cpu.a, cpu.sfr[0xD0], cpu.dptr), (0x5A, 0x81, 0x1234))
+
+    def test_loop_hook_counts_ticks_and_passes(self):
+        image = ocm_patch.Image(self.stock)
+        labels = ocm_patch.patch_probe_counters(image)
+        data = image.finish()
+        cpu = self._cpu(data)
+        calls = []
+        cpu.hooks[ocm_patch.MAIN_LOOP_TARGET] = lambda c: calls.append(c.sfr[0x81])
+        cpu.xdata[0x01E0:0x01E4] = bytes([0xF8, 0x00, 0xFF, 0x00])
+        cpu.iram[ocm_patch.TICK_SEEN], cpu.iram[ocm_patch.TICK_RAW] = 250, 5     # 11 ticks, wrapped
+        cpu.call(labels["loop_hook"])
+        self.assertEqual(calls, [0xEF + 2])        # original still called, at its stock stack depth
+        self.assertEqual(cpu.xdata[0x01E0] | cpu.xdata[0x01E1] << 8, 0xF8 + 11)
+        self.assertEqual(cpu.xdata[0x01E2] | cpu.xdata[0x01E3] << 8, 0x100)    # carry into high byte
+        self.assertEqual(cpu.iram[ocm_patch.TICK_SEEN], 5)
+
     def test_rejects_other_base(self):
         other = bytearray(self.stock)
         other[0x200] ^= 1
