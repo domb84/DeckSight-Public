@@ -10,6 +10,8 @@ Read-only commands:
   dump [--probe]       read bridge flash and save a backup (default: the OCM)
   verify IMAGE         compare bridge flash with an image, write nothing
   check IMAGE          validate an image file offline (size, CRC, reset vector)
+  counters             read the --probe-counters registers twice (tick length,
+                       main-loop rate); on stock firmware they just stay still
 
 Writing commands (each asks you to type FLASH first):
   write IMAGE          erase and program the OCM region with IMAGE
@@ -884,6 +886,38 @@ def cmd_bios_restore_request(args):
     return 0 if value == 1 else 1
 
 
+PROBE_REGISTERS = (0xE0, 0xE1, 0xE2, 0xE3)
+
+
+def read_probe(mailbox):
+    v = [mailbox.read8(PAGE, r) for r in PROBE_REGISTERS]
+    return time.monotonic(), v[0] | v[1] << 8, v[2] | v[3] << 8
+
+
+def cmd_counters(args):
+    require_root()
+    mailbox = Mailbox()
+    try:
+        preflight(mailbox)
+        t0, ticks0, loops0 = read_probe(mailbox)
+        time.sleep(args.seconds)
+        t1, ticks1, loops1 = read_probe(mailbox)
+    finally:
+        mailbox.close()
+    elapsed = t1 - t0
+    ticks, loops = (ticks1 - ticks0) & 0xFFFF, (loops1 - loops0) & 0xFFFF
+    print(f"0x01:0xE0-0xE3 first read : ticks {ticks0:#06x}, loops {loops0:#06x}")
+    print(f"               after {elapsed:.2f} s: ticks {ticks1:#06x}, loops {loops1:#06x}")
+    if not ticks and not loops:
+        print("Not counting: this firmware has no probe counters (stock), or the registers are not storage.")
+        return 1
+    print(f"Timer 0: {ticks / elapsed:.1f} ticks/s -> {1000 * elapsed / ticks:.3f} ms per tick" if ticks
+          else "Timer 0: no ticks counted")
+    print(f"Main loop: {loops / elapsed:.0f} passes/s" + ("  (16-bit counter may have wrapped: use a shorter --seconds)"
+                                                         if loops / elapsed > 0xFFFF / max(args.seconds, 1e-3) * 0.9 else ""))
+    return 0
+
+
 def cmd_check(args):
     data = read_file(args.file)
     problems = check_image(data)
@@ -938,6 +972,10 @@ def main(argv=None):
 
     status = sub.add_parser("i2ec-status", help="read the EC host I2C engine registers (pure reads)")
     status.set_defaults(func=cmd_i2ec_status)
+    counters = sub.add_parser("counters", help="read the probe counters twice (read-only)")
+    counters.add_argument("--seconds", type=float, default=1.0)
+    counters.set_defaults(func=cmd_counters)
+
     survey = sub.add_parser("i2ec-survey", help="read the EC memory around the engine (pure reads)")
     survey.set_defaults(func=cmd_i2ec_survey)
 

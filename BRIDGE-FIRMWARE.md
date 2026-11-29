@@ -220,6 +220,31 @@ was written with `write`; after a full power cycle the bridge reports
 So the bridge's boot ROM accepts images we build, and the full chain
 (build → flash from Linux → boot → roll back) works on hardware.
 
+## Stock OCM map for patches (v1.06.04)
+
+| What | Where | Notes |
+|---|---|---|
+| reset → `main` | `0x3414` → `0x37D7` | Keil C; `SP = 0xEF`, so the stack is only `0xF0–0xFF` |
+| main loop | `0x382A: lcall 0x3057; lcall 0x3779; sjmp 0x382A` | hook: redirect the `lcall 0x3779` at `0x382D` and tail-jump to `0x3779` (no extra stack). `0x3779` takes no register arguments |
+| scheduler / timers | `0x3057`; video-event handler `0x1101` (via `0x0FDC` from `0x30FC`) | |
+| Timer 0 ISR | vector `0x000B` → `0x29F9` | reloads `TH0:TL0 = 0xE5A2` (6750 counts; 1.000 ms if 27 MHz / 4, unverified) and counts down 16-bit soft timers in IRAM (`0x18:19`, `0x12:13`, `0x10:11`, `0x14:15`, …) |
+| busy delay | `0x3DAB` (R7 × 9 × 256 `djnz`) | uncalibrated; use the timer tick instead |
+| DSI host reset | `0x2AF3` (`PWR_UP` 0→1 …) | called on stream-stable (`0x60C0` bit 0, at `0x112B`) and recalculate (`0x22F0` bit 1, at `0x116B`), plus `0x209C`, `0x29F6`, `0x3A53` |
+| EC notifications | `0x0190` (`INT_NOTIFY_MCU0`) + soft interrupt `0xA044 \|= 1` | recalculate sets bit 2 at `0x1171` |
+| free code | `0x3E20–0x7FFB` | |
+| free IRAM | `0x1E`, `0x1F` | the firmware never switches register banks (only PSW write is bank 0 in the T0 ISR) |
+| free page-1 regs | e.g. `0x01:0xC0–0xEF` | unreferenced by the OCM and the EC table (avoid `0x00–0x8F`: flash controller, `0x89` MCU control) |
+
+Valve's Galileo firmware waits only a short busy loop (`0x001E`, 25 × `djnz`)
+after each DCS packet instead of polling the DSI command FIFO.
+
+Diagnostic image `--probe-counters` (`ocm-v1.06.D6-probe.bin`): the Timer 0
+vector points to `inc 0x1e; ljmp 0x29f9` (no stack, no flags); the main-loop
+hook folds that into 16-bit counters at `0x01:0xE0/E1` (ticks) and `0xE2/E3`
+(loop passes) and tail-jumps to `0x3779`. `decksight-bridge-flash.py counters`
+reads them twice. It measures the real tick length and proves injected code
+runs.
+
 ## Open questions before writing anything to the bridge
 
 1. Does the EC mailbox keep working while `0x03F9` bit 2 is set and the
