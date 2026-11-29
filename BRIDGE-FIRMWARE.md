@@ -193,9 +193,9 @@ resets, which a reboot doesn't do. The tool keeps `i2ec-status` and
 `restore` (stock image over the stock image) completed on the Deck; after a
 full power-off and power-on the bridge reports `0x16 0x04`, ready `0xF2`, and
 `verify` shows the flash byte-identical to stock. The only register that
-differs from before: `0x01:0x4B` went from `0x18` to `0x10` (bit 3). The tool
-only changes bit 0, so bit 3 probably reflects the flash now being
-write-protected (status `0xFC`), the state the BIOS's flasher also leaves.
+differs from before: `0x01:0x4B`, which has read `0x18`, `0x10` and `0x08` on
+three boots. The tool only writes bit 0, so bits 3/4 are status bits that vary
+between boots (not the flash protection, which stayed the same).
 
 ## Building our own images
 
@@ -211,6 +211,14 @@ First image: `--version-build 0xD5` changes only header byte `0x102` (reported
 as bridge `0x01:0x99`; `0x100/0x101` are also published as DPCD `0x50A/0x50B`, so
 they stay stock) plus the CRC. If the bridge runs it, `decksight-bridge-check.py`
 shows `0x16 0xD5`, which proves the bridge accepts images we build.
+
+## First custom image: runs on hardware (2026-11-29)
+
+`ocm-v1.06.D5-test.bin` (stock with header byte `0x102 = 0xD5`, CRC recomputed)
+was written with `write`; after a full power cycle the bridge reports
+`0x16 0xD5`, ready `0xF2`, `verify` is byte-identical, and the display works.
+So the bridge's boot ROM accepts images we build, and the full chain
+(build → flash from Linux → boot → roll back) works on hardware.
 
 ## Open questions before writing anything to the bridge
 
