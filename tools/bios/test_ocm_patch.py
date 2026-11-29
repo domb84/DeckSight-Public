@@ -391,5 +391,70 @@ class PanelRestart(unittest.TestCase):
         self.assertLessEqual(state["max_sp"], 0xEF + 6)             # hook + restart + wait_tick
 
 
+
+@unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
+class DphyExperiments(unittest.TestCase):
+    """--stop-wait / --clock-noncontinuous: run the real DSI set-up (0x0103)
+    and DSI reset (0x2AF3) on the emulator and check what they write."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(STOCK, "rb") as f:
+            cls.stock = f.read()
+
+    def writes(self, data, entry):
+        import decksight_panel as panel
+        cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+        cpu.sfr[0x81] = 0xC0
+        t = panel.ocm_table(panel.BASELINE_R04.ocm)[:-2]
+        for r, v in zip(t[::2], t[1::2]):
+            cpu.xdata[0x100 + r] = v
+        cpu.hooks[0x3DAB] = lambda c: None          # busy delay
+        cpu.hooks[0x1BB5] = lambda c: None          # debug print
+        log = {}
+
+        class L(bytearray):
+            def __setitem__(s, a, v):
+                if isinstance(a, int) and 0xC000 <= a <= 0xC0FF:
+                    log.setdefault(a & ~3, [0, 0, 0, 0])[a & 3] = v
+                super().__setitem__(a, v)
+        x = L(0x10000)
+        x[:] = cpu.xdata
+        cpu.xdata = x
+        cpu.call(entry, 3_000_000)
+        return {reg & 0xFF: b[0] | b[1] << 8 | b[2] << 16 | b[3] << 24 for reg, b in log.items()}
+
+    def build(self, **options):
+        return bytes(ocm_patch.build(self.stock, **options).data)
+
+    def test_stock_values(self):
+        regs = self.writes(self.stock, 0x0103)
+        self.assertEqual(regs[0x94], 0x1)
+        self.assertEqual(regs[0xA4] >> 8 & 0xFF, 0)
+        self.assertEqual(self.writes(self.stock, 0x2AF3)[0x94], 0x1)
+
+    def test_stop_wait(self):
+        data = self.build(stop_wait=0x20)
+        stock_if = self.writes(self.stock, 0x0103)[0xA4]
+        regs = self.writes(data, 0x0103)
+        self.assertEqual(regs[0xA4], stock_if | 0x20 << 8)          # lanes kept, stop-wait added
+        self.assertEqual(regs[0x94], 0x1)                           # clock untouched
+        diffs = [i for i in range(len(data)) if data[i] != self.stock[i]]
+        self.assertTrue(all(i in (0x03E9, 0x03EA) or i >= ocm_patch.FREE_START for i in diffs))
+
+    def test_clock_noncontinuous(self):
+        data = self.build(clock_noncontinuous=True)
+        self.assertEqual(self.writes(data, 0x0103)[0x94], 0x3)
+        self.assertEqual(self.writes(data, 0x2AF3)[0x94], 0x3)
+        self.assertEqual(self.writes(data, 0x0103)[0xA4], self.writes(self.stock, 0x0103)[0xA4])
+        diffs = [i for i in range(len(data)) if data[i] != self.stock[i]]
+        self.assertEqual([i for i in diffs if i < ocm_patch.CRC_OFFSET], list(ocm_patch.LPCLK_IMMEDIATES))
+
+    def test_combines_with_the_fix(self):
+        data = self.build(panel_restart=True, stop_wait=0x20, version_build=0xDA)
+        self.assertEqual(ocm_patch.bridge_flash.check_image(data), [])
+        self.assertEqual(self.writes(data, 0x0103)[0xA4] >> 8 & 0xFF, 0x20)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -318,6 +318,31 @@ Waits ≈ 360 ms per restart instead of ≈ 1.4 s.
 the restart blink is much shorter. Sleep/wake fine. The boot service is not
 needed with this firmware (it was disabled for all fix tests).
 
+## Preventing the fault instead of correcting it: D-PHY experiments
+
+The restart can't be invisible (sleep-in/out needs ≥ 120 ms), and no readable
+register distinguishes a good from a bad panel state, so avoiding the blink
+means preventing the bad state when the DSI link restarts. Two never-tested
+settings differ from the Linux driver for this panel family:
+
+| | r04 (stock OCM) | Linux | Where the OCM sets it |
+|---|---|---|---|
+| `PHY_STOP_WAIT_TIME` (DSI `0xA4` bits 8–15) | 0 | `0x20` | DSI set-up `0x0103`: built from the lane count with other bytes 0, written via `0x3832` at `0x03E8` (only writer) |
+| `LPCLK_CTRL` (`0x94`) | 1 (continuous HS clock) | 3 (automatic clock lane) | set-up `0x0103` (`mov 0x45,#0x01` at `0x064F`) **and** DSI reset `0x2AF3` (`mov 0x38,#0x01` at `0x2BB7`) |
+
+Found by tracing the emulated set-up (`0x0103`: the DSI/D-PHY set-up, called
+at start-up and after the timing recalculation `0x213F` on mode changes) for
+writes to `0xC094`/`0xC0A4`, then reading the call sites with REA's Rizin.
+The emulated set-up writes `PHY_TMR_LPCLK_CFG = 0x0039002F` (non-zero clock
+lane timers) and `PHY_TMR_CFG = 0x00180026`.
+
+`ocm_patch.py --stop-wait N` / `--clock-noncontinuous` (emulator-tested
+against the real set-up and reset routines). Test images, each with the fix
+included (switch it off with `fix-off` to measure the natural fault rate):
+`ocm-v1.06.DA-stopwait.bin` (stop-wait `0x20`), `ocm-v1.06.DB-noncontinuous.bin`.
+Plan: 150 refresh switches each with the fix off; baseline ≈ 5% bad, so 0 in
+150 would be strong evidence (≈ 1 in 2000 by chance).
+
 ## Open questions before writing anything to the bridge
 
 1. Does the EC mailbox keep working while `0x03F9` bit 2 is set and the
