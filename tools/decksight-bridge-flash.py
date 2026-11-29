@@ -15,9 +15,9 @@ Read-only commands:
   fix-status           read the --panel-restart state (0x01:0xE4-0xE9)
   fix-off / fix-on     switch the bridge's panel restart off/on until reboot
                        (writes only 0x01:0xE9)
-  regtest              find page-1 offsets that hold a value: writes 0x5A/0xA5
-                       to offsets unused by the OCM and the EC, reads back,
-                       restores the original
+  regtest              check whether page-1 0xB9-0xC2 hold a value: writes
+                       0x5A/0xA5, reads back, restores the original (only
+                       offsets Valve's firmware uses; never 0x80-0x8F)
 
 Writing commands (each asks you to type FLASH first):
   write IMAGE          erase and program the OCM region with IMAGE
@@ -965,14 +965,12 @@ def set_fix(value):
     return 0 if now == value else 1
 
 
-# Page-1 offsets that neither the stock OCM (including runs it walks with
-# inc dptr) nor the EC table touches; 0x89 (the BIOS's MCU-halt control) and
-# 0xB2-0xB8 (read by the stock OCM) are excluded. Valve's Galileo firmware
-# writes/reads 0xB9-0xC2, so those exist on this chip family; the rest probe
-# where the register file ends.
-REGTEST_OFFSETS = (0x80, 0x82, 0x83, 0x84, 0x85, 0x86, 0x88, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x9A,
-                   0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7,
-                   0xD0, 0xD8, 0xE0, 0xE4, 0xE9, 0xF0)
+# Only offsets that Valve's Galileo firmware itself writes or reads (0xB9-0xC2),
+# i.e. known to exist as registers on this chip family and unused by our stock
+# OCM and EC. NOT the 0x80-0x8F block: on 2026-11-29 writing 0x5A to 0x01:0x80
+# made the bridge stop answering I2C until a power cycle (0x89 in that block
+# is the BIOS's MCU-halt control, so it is a system-control block).
+REGTEST_OFFSETS = (0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xC1, 0xC2)
 
 
 def cmd_regtest(args):
