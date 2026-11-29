@@ -155,6 +155,11 @@ Findings that shaped it:
 - If a write fails part-way, the old firmware keeps running from RAM: don't
   reboot, run the command again (tested in the simulator).
 
+Live read-only results (2026-11-29): bridge flash `0x0000–0x0FFF` is all
+`0xFF` (empty). Registers before any write: `0x01:0x05 = 0xF2`,
+`0x01:0x4B = 0x18`, `0x01:0x89 = 0x00`, `0x31:0x40 = 0x3C` (bit 5 set, the one the
+BIOS clears; confirms page `0x31` works through the mailbox), `0x01:0x38 = 0x00`.
+
 ## Open questions before writing anything to the bridge
 
 1. Does the EC mailbox keep working while `0x03F9` bit 2 is set and the
