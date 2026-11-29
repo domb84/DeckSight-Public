@@ -159,12 +159,13 @@ class Builder(unittest.TestCase):
         cpu = self._cpu(data)
         calls = []
         cpu.hooks[ocm_patch.MAIN_LOOP_TARGET] = lambda c: calls.append(c.sfr[0x81])
-        cpu.xdata[0x01E0:0x01E4] = bytes([0xF8, 0x00, 0xFF, 0x00])
+        cpu.xdata[ocm_patch.TICK_COUNTER:ocm_patch.TICK_COUNTER + 2] = bytes([0xF8, 0x00])
+        cpu.xdata[ocm_patch.LOOP_COUNTER:ocm_patch.LOOP_COUNTER + 2] = bytes([0xFF, 0x00])
         cpu.iram[ocm_patch.TICK_SEEN], cpu.iram[ocm_patch.TICK_RAW] = 250, 5     # 11 ticks, wrapped
         cpu.call(labels["loop_hook"])
         self.assertEqual(calls, [0xEF + 2])        # original still called, at its stock stack depth
-        self.assertEqual(cpu.xdata[0x01E0] | cpu.xdata[0x01E1] << 8, 0xF8 + 11)
-        self.assertEqual(cpu.xdata[0x01E2] | cpu.xdata[0x01E3] << 8, 0x100)    # carry into high byte
+        self.assertEqual(cpu.xdata[ocm_patch.TICK_COUNTER] | cpu.xdata[ocm_patch.TICK_COUNTER + 1] << 8, 0xF8 + 11)
+        self.assertEqual(cpu.xdata[ocm_patch.LOOP_COUNTER] | cpu.xdata[ocm_patch.LOOP_COUNTER + 1] << 8, 0x100)    # carry into high byte
         self.assertEqual(cpu.iram[ocm_patch.TICK_SEEN], 5)
 
     def test_rejects_other_base(self):
@@ -353,7 +354,7 @@ class PanelRestart(unittest.TestCase):
         self.assertEqual(len(self.run_loop(cpu, state, 400, restarts=restarts)), 1)
 
     def test_fail_safe_if_registers_are_not_storage(self):
-        regs = range(ocm_patch.STATE, ocm_patch.ENABLE + 1)
+        regs = range(ocm_patch.ENABLE, ocm_patch.REASON + 1)
         cpu, state = self.machine(ignore=regs)
         self.run_loop(cpu, state, 2)
         self.arm(cpu)
@@ -366,7 +367,7 @@ class PanelRestart(unittest.TestCase):
         # pass can only fold up to 255 ticks) and run one pass for real
         self.arm(cpu)
         later = ocm_patch.SETTLE_MS * ocm_patch.DELAY_SCALE + 1
-        cpu.xdata[0x01E0], cpu.xdata[0x01E1] = later & 0xFF, later >> 8
+        cpu.xdata[ocm_patch.TICK_COUNTER], cpu.xdata[ocm_patch.TICK_COUNTER + 1] = later & 0xFF, later >> 8
         cpu.iram[ocm_patch.TICK_SEEN] = cpu.iram[ocm_patch.TICK_RAW]
         cpu.xdata.log.clear()
         cpu.call(self.labels["loop_hook"], 20_000_000)
