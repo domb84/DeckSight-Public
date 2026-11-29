@@ -121,6 +121,40 @@ agree. The full OCM (`0x1000–0x8FFF`) read in 77.5 s (423 B/s); CRC valid and
 **byte-identical to the BIOS copy** (v1.06.04). The OLED was unaffected and the
 controller status stayed `0xF2`, consistent with the OCM running from RAM.
 
+## Write path (built, simulator-tested, not yet run on hardware)
+
+`tools/decksight-bridge-flash.py write IMAGE` / `restore` follows the BIOS
+sequence exactly: halt MCU (`0x01:0x89 |= 0x40`, `0x31:0x40 &= ~0x20`), unprotect
+(`0x4B |= 1`, WREN, WRSR `0x00`), erase the eight 4 KB sectors `0x1000–0x8FFF`,
+protect, unprotect, program each 32-byte chunk (WREN, address, length, data
+`0x11–0x30`, wait, `0x33 = 0x01`) with an immediate read-back compare, protect
+(WRSR `0xFC`, `0x4B &= ~1`), full read-back compare, restore `0x31:0x40`. It
+takes a fresh backup first, needs a typed `FLASH`, and blocks sleep/shutdown
+with `systemd-inhibit`. Writes are allowlisted per register and value, and
+erase/program addresses are confined to `0x1000–0x8FFF`. About 62,000 mailbox
+operations, roughly 6 minutes. `--simulate` runs the whole sequence on a model
+that enforces write-enable, protection and erase-before-program.
+
+Findings that shaped it:
+
+- EC `0x03F9` bit 2 (set by the BIOS while flashing) is a power-side flag the
+  EC derives from its own GPIOs; no display or mailbox code reads it. The tool
+  leaves it alone.
+- In idle state `0x16` the EC's display handler does nothing (a bare `ret`);
+  in idle the EC only touches the bridge for mailbox commands.
+- A failed mailbox transfer is retried by the EC on every tick until it
+  succeeds (the busy bit stays set). So a command is never abandoned: on a
+  timeout the tool waits for the EC to drain, then stops.
+- ACPI's panel methods (`WDBV`, `CABC`, `GAMA`, … on `VFCD`) use the same
+  mailbox, but nothing in ACPI calls them and this kernel's `steamdeck` driver
+  exposes no attributes for them. The only other mailbox users are
+  `decksight-brightnessctrl` and `decksight-panel`, which must be stopped.
+- The OCM's own flash routines run only on ISP commands written to DPCD
+  `0x52D` over AUX. That's a second, Analogix-native update path (not used),
+  and it means the OCM runs from RAM, not from the flash.
+- If a write fails part-way, the old firmware keeps running from RAM: don't
+  reboot, run the command again (tested in the simulator).
+
 ## Open questions before writing anything to the bridge
 
 1. Does the EC mailbox keep working while `0x03F9` bit 2 is set and the
