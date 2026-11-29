@@ -2078,3 +2078,66 @@ known results so far (201 of 201) don't show this. The value of
 At the time of checking, the installed service was active, enabled at boot and
 had 0 unfinished starts. There had been no reboot or wake since it was
 installed. Scripts: `~/Dev/rea-work/ocm_emu.py` and `ocm_events.py`.
+
+## Panel datasheet research and the firmware fix (2026-11-29)
+
+Web research (sources below) and REA/Rizin + emulator analysis of the bridge
+(OCM) firmware, done while the service was being tested. No hardware writes.
+
+### Panel identity (firmed up)
+
+- **DDIC: Chipone ICNA3512 — confirmed.** The mainline Linux
+  `panel-chipone-icna35xx` driver and the `chipone,icna3512.yaml` binding target
+  this chip; the DeckSight init prologue (`9C A5 A5`, `FD 5A 5A`, `9F` page
+  select) matches it 1:1. Register `0x48` is confirmed as a refresh/mode select
+  (Linux: `0x20`=165 Hz, `0x00`=120 Hz on the sibling), `0x53` as
+  write_control_display, `0x9F` as page select, and `0xC6`-`0xC9` as the vendor
+  PPS path.
+- **Same panel as the AYN Odin 2 Portal and Ayaneo Pocket DS top screen** (both
+  `chipone,icna3512`, 160×89 mm ≈ 7.2", matching DeckSight's "7.2 inch").
+- **Maker: probably Tianma** — only the kernel author's attribution ("some
+  Tianma panels"); no part number, datasheet, teardown or FCC filing found. No
+  public Chipone ICNA35xx datasheet exists; the Linux driver is the best spec.
+- Near-equivalent off-the-shelf 7" 1080×1920 165 Hz AMOLEDs (possible rebadges,
+  unconfirmed): Panox PO070FMTO / YC070AMSHA01, Gesight PO700FH101GG, Tailor
+  Pixels TOQ070XVT-01C. Their datasheets don't expose MIPI timing.
+
+### Timing comparison
+
+The Linux ICNA3512 native mode and the DeckSight bridge output share **identical
+vertical timing** (VFP/VSA/VBP = 20/1/15, vtotal 1956): strong corroboration of
+the same panel with native vertical porches copied. Horizontal differs
+(DeckSight 136/1/24 htotal 1241 vs Linux 98/1/23 htotal 1202). Both are 4-lane
+RGB888 non-burst video. Differences from the known-good Linux config: DeckSight
+uses a **continuous** clock (Linux non-continuous) and **DSC off** (Linux DSC
+on, 2×540). Full table and candidate init-content differences in FIRMWARE-FIX.md.
+
+### Bridge (OCM) firmware confirmed via REA + Rizin
+
+REA's `execute_rizin_command` now runs (REA_RIZIN_COMMAND set) and agrees with
+the local Rizin and the emulator. The OCM's set-up routines reproduce the Deck's
+live DSI registers and 23/25 D-PHY timers. Its video-event handler (`0x0FDC`)
+and timer (`0x3057`): first start = DSI reset then `VIDEO_STABLE` after
+`VIDEO_STABLE_DELAY` (`0x193`/`0x194`); a restart = reset + `VIDEO_RE_CACULATE`,
+reset again when stable, then `VIDEO_STABLE`; an extra stable event = a DSI
+reset with no notification. The porch-recalculation path (`0x289C`, prints
+`NEW HBP=%d`/`NEW HFP=%d`) recomputes the panel-side horizontal timing from the
+incoming video when `0x0192` bit 2 is set.
+
+### Firmware fix
+
+`decksight_bios.py --fix-video-reset` makes EC state `0x15` pulse `PWR_UP`
+(0→1) around the `MODE_CFG`→video write, i.e. a DSI host reset as video resumes
+— the firmware equivalent of the working `panel --host-reset`. Built and
+emulator-verified on both EC copies (audit clean; 9 BIOS tests pass); it covers
+the boot/wake path. The mode-change half (idle EC re-running init on the
+bridge's notification) is designed but not built. Neither is flashable without
+signing, and neither has run on hardware. Details and the datasheet sources are
+in FIRMWARE-FIX.md.
+
+Sources: Linux binding
+`Documentation/devicetree/bindings/display/panel/chipone,icna3512.yaml`;
+driver v4 series (patchew `20260607-icna35xx-v4-0-64de514add34@gmail.com`) and
+the PPS-fix follow-up; Ayaneo Pocket DS specs (ayaneo.com/article/892,
+notebookcheck 1072035); AYN Odin 2 Portal (liliputing); Panox PO070FMTO
+datasheet. "Tianma" is inferred from the kernel Kconfig only.

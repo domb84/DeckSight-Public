@@ -90,6 +90,21 @@ class AgainstR04(unittest.TestCase):
             self.assertLessEqual(changed, allowed)
             self.assertEqual(built[info1], 0x48)
 
+    def test_video_reset_changes_only_state_15_and_checksum(self):
+        base = self.patched()                                   # r04, no video reset
+        fixed = [bios.patch_ec(ec, i, panel.BASELINE_R04, True, video_reset=True)
+                 for i, ec in enumerate(ec_copies(self.stock))]
+        for b0, f0 in zip(base, fixed):
+            changed = {i for start, end in bios.changed_ranges(b0, f0, gap=1)
+                       for i in range(start, end)}
+            allowed = set(range(0xF873, 0xF876)) | set(range(0xFB60, 0xFB60 + len(bios.video_reset_stub())))
+            allowed |= {bios.EC_CHECKSUM_OFFSET, bios.EC_CHECKSUM_OFFSET + 1}
+            self.assertLessEqual(changed, allowed)
+            self.assertEqual(f0[0xF873:0xF876], bytes([0x02, 0xFB, 0x60]))   # ljmp stub
+            stub = bios.video_reset_stub()
+            self.assertEqual(f0[0xFB60:0xFB60 + len(stub)], stub)   # whole stub placed
+            self.assertEqual(stub[-3:], bytes([0x02, 0xF8, 0x94]))  # ends: ljmp 0xf894
+
     def test_ec2_fix_makes_copies_agree(self):
         ec1, ec2 = self.patched(swap_bug=False)
         table = slice(bios.MIPI_OFFSET, bios.MIPI_OFFSET + 0x80)

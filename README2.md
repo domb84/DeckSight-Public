@@ -186,9 +186,12 @@ MIPI bandwidth. It lists 144 Hz as a panel capability that is unsupported or
 not yet working on the Deck. Other coverage of the launch listed 60 Hz and
 in-cell touch.
 
-The 144 Hz figure does not match the 165 Hz mode in the Linux driver's
-ICNA3512 entry. That does not rule out the same driver chip, but it is a reason
-to treat "the same panel as the Odin 2 Portal" as unproven.
+Research (2026-11-29) firmed this up: the DDIC is confirmed Chipone ICNA3512,
+and the panel's vertical timing (VFP/VSA/VBP 20/1/15, vtotal 1956) is an exact
+match to the Linux ICNA3512 mode used by the AYN Odin 2 Portal and Ayaneo
+Pocket DS top screen (160x89 mm = 7.2"). The glass maker is probably Tianma
+(kernel attribution only; no part number or datasheet is public). See
+FIRMWARE-FIX.md and GREEN-CAST-FINDINGS.md.
 
 **From the DeckSight EDID (confirmed):**
 
