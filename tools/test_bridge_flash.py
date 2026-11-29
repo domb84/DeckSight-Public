@@ -219,5 +219,90 @@ class Writer(unittest.TestCase):
         self.assertEqual(tool.run_write(self.image, simulate_from=self.before[tool.OCM_BASE:tool.OCM_END]), 0)
 
 
+class I2ecPath(unittest.TestCase):
+    """The BIOS driver's transport, through a simulated SuperIO/D2/EC engine."""
+
+    def setUp(self):
+        self.bridge = tool.SimulatedBridge(random_flash(11))
+        self.port = tool.SimulatedPort(self.bridge)
+        self.before = bytes(self.bridge.flash)
+
+    def test_dump(self):
+        transport = tool.I2ecTransport(self.port)
+        try:
+            data = tool.FlashReader(transport).read(tool.OCM_BASE, 0x800)
+        finally:
+            transport.close()
+        self.assertEqual(data, self.before[tool.OCM_BASE:tool.OCM_BASE + 0x800])
+        self.assertFalse(self.port.acquired())
+
+    def test_acquire_and_release_match_the_bios(self):
+        tool.I2ecTransport(self.port).close()
+        self.assertEqual(self.port.ec_writes, [(0x1060, 0x10), (0x1060, 0x80), (0xCE00, 0x01), (0xCC00, 0x80),
+                                               (0xCC00, 0x00), (0xCE00, 0x00), (0x1060, 0x00)])
+
+    def test_write_image(self):
+        image = image_with_crc(5)
+        transport = tool.I2ecTransport(self.port)
+        try:
+            tool.FlashWriter(transport).write_image(image)
+        finally:
+            transport.close()
+        flash = bytes(self.bridge.flash)
+        self.assertEqual(flash[tool.OCM_BASE:tool.OCM_END], image)
+        self.assertEqual(flash[:tool.OCM_BASE], self.before[:tool.OCM_BASE])
+        self.assertFalse(self.port.acquired())
+        self.assertTrue(all(a in tool.EC_WRITABLE for a, _ in self.port.ec_writes))
+
+    def test_ec_address_allowlist(self):
+        ec = tool.I2ec(self.port)
+        for address in (0x1063, 0x0FD2, 0x1600, 0x2000, 0xCEB0, 0xCE0C, 0x0000):
+            with self.subTest(address=hex(address)):
+                with self.assertRaises(PermissionError):
+                    ec.write(address, 0)
+        with self.assertRaises(PermissionError):
+            ec.read(0x1600)
+        self.assertEqual(self.port.ec_writes, [])
+
+    def test_released_after_failure(self):
+        self.port.fail_every = 1          # every transfer fails
+        transport = tool.I2ecTransport(self.port)
+        with self.assertRaises(tool.FlashError):
+            try:
+                tool.FlashReader(transport).read_chunk(0x1000)
+            finally:
+                transport.close()
+        self.assertFalse(self.port.acquired())
+
+    def test_retries_transient_failures(self):
+        self.port.fail_every = 7
+        transport = tool.I2ecTransport(self.port)
+        try:
+            data = tool.FlashReader(transport).read(tool.OCM_BASE, 0x400)
+        finally:
+            transport.close()
+        self.assertEqual(data, self.before[tool.OCM_BASE:tool.OCM_BASE + 0x400])
+
+    def test_recovery_gate(self):
+        saved = tool.service_active
+        tool.service_active = lambda name: False
+        try:
+            broken = tool.I2ecTransport(tool.SimulatedPort(self.bridge, display_state=0x05))
+            try:
+                with self.assertRaises(SystemExit):
+                    tool.preflight(broken, "i2ec", recovery=False)
+                tool.preflight(broken, "i2ec", recovery=True)      # allowed
+                with self.assertRaises(SystemExit):
+                    tool.preflight(broken, "mailbox")              # mailbox can't work there
+            finally:
+                broken.close()
+        finally:
+            tool.service_active = saved
+
+    def test_simulate_command(self):
+        self.assertEqual(tool.run_write(image_with_crc(6), simulate_from=self.before[tool.OCM_BASE:tool.OCM_END],
+                                        kind="i2ec"), 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

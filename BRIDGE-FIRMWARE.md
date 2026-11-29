@@ -160,6 +160,29 @@ Live read-only results (2026-11-29): bridge flash `0x0000–0x0FFF` is all
 `0x01:0x4B = 0x18`, `0x01:0x89 = 0x00`, `0x31:0x40 = 0x3C` (bit 5 set, the one the
 BIOS clears; confirms page `0x31` works through the mailbox), `0x01:0x38 = 0x00`.
 
+## Fallback transport: I2EC (the BIOS driver's own path)
+
+`--transport i2ec` reaches the bridge without the EC firmware: SuperIO
+`0x2E/0x2F` → D2 registers `0x10/0x11` (EC address) and `0x12` (data) → an EC
+hardware I2C engine at `0xCE00` that the EC firmware never references.
+Decoded from `ANX7580OCMflash`:
+
+- acquire: `EC[0x1060] = 0x10`, `0x80`; `EC[0xCE00] = 0x01`; `EC[0xCC00] = 0x80`.
+  Release: `0xCC00`, `0xCE00`, `0x1060` = 0 (always run; also `i2ec-release`).
+- transfer: `CE01` must read 0; data at `CE80`; `CE00 = 1`; read length
+  `CE04/05`; write length `CE02/03`; buffer pointers `CE06/07 = 0xCE80`,
+  `CE08/09 = 0xCEB0`; `CE0A = 0`; write the 8-bit I2C address to `CE01`; wait
+  for `CE01 = 0`; `CE0B = 1` means success; read data at `CEB0`. Three tries.
+- bridge registers: I2C `0x47` ← `[0x00, page]`, then I2C `0x43` ← `[reg, value]`
+  or `[reg]` + read.
+
+It works whatever state the EC's display code is in, so with `--recovery` it
+can restore a bridge whose firmware doesn't boot (EC stuck in state 4/5),
+without relying on the BIOS's CMOS-flag path. I2EC can address all of EC
+memory, so the tool allowlists exactly the BIOS's addresses. `i2ec-status`
+reads the engine registers and EC `0x0FD2` without acquiring anything.
+Simulator-tested; not yet run on hardware.
+
 ## Open questions before writing anything to the bridge
 
 1. Does the EC mailbox keep working while `0x03F9` bit 2 is set and the
