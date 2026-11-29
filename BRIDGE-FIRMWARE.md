@@ -282,6 +282,21 @@ service), and each restart sets the table's brightness until the daemon
 reapplies it. Running the boot service at the same time would restart twice:
 disable it while testing the firmware fix.
 
+## fix2 on hardware (2026-11-29)
+
+`ocm-v1.06.D8-fix2.bin` (fix registers at `0x01:0xB9–0xC2`; fix1's `0xE0–0xE9` do
+not hold values) runs: counters advance, **Timer 0 tick = 1.13 ms** (885
+ticks/s; consistent with 24 MHz / 4 = 1.125 ms, not 27 MHz), main loop
+≈ 1586 passes/s. After boot: 4 restarts, last reason "mode change", state
+idle, so the boot's several video starts each triggered one restart with the
+cooldown in between. With `DELAY_SCALE = 4` the delays are ~4.5x the stated
+ms; a tick is longer than 1 ms, so `DELAY_SCALE = 1` already honours every
+stated delay.
+
+Never write page 1 `0x80–0x8F`: writing `0x5A` to `0x01:0x80` stopped the bridge
+answering I2C until a power cycle (system-control block; `0x89` is the MCU-halt
+control).
+
 ## Open questions before writing anything to the bridge
 
 1. Does the EC mailbox keep working while `0x03F9` bit 2 is set and the
