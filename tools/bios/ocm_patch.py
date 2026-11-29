@@ -22,6 +22,16 @@ Patches:
                       0x01:0xE2/0xE3 (16-bit, little-endian). Reading them
                       twice (decksight-bridge-flash.py counters) gives the
                       real tick length and proves injected code runs.
+  --panel-restart     THE FIX (includes the counters). After every "video
+                      stable" the bridge itself runs the boot service's proven
+                      sequence (decksight-dsi-restart.py steps("panel",
+                      host_reset=True)): display off, sleep in, command mode,
+                      r04 panel init, DSI reset around the switch to video. If
+                      the EC is doing its own init (boot, wake) it waits until
+                      the EC is done. Delays are DELAY_SCALE x the stated ms in
+                      Timer 0 ticks (a safety margin until the tick is
+                      measured). State/diagnostics in bridge regs 0x01:0xE4-0xE9;
+                      write 0xD1 to 0x01:0xE9 to switch it off until reboot.
 """
 
 import argparse
@@ -127,21 +137,42 @@ def _redirect(image: Image, at, target, new_target, opcode, why):
 
 TICK_RAW, TICK_SEEN = 0x1E, 0x1F   # internal RAM, bank 3 R6/R7: the firmware never uses bank 3
 
+# --panel-restart state, page 0x01 registers next to the counters
+STATE, DEADLINE, RESTARTS, REASON, ENABLE = 0x01E4, 0x01E5, 0x01E7, 0x01E8, 0x01E9
+DISABLED = 0xD1
+VIDEO_STABLE_TAIL = 0x3C43        # "mov dptr,#0xa044; movx a,@dptr; orl a,#1; movx @dptr,a; ret"
+DSI_PAGE = 0xC0
+MODE_CFG, PWR_UP, CMD_PKT_STATUS, GEN_HDR = 0x34, 0x04, 0x74, 0x6C
+DELAY_RECORD, END_RECORD = 0xAA, 0xFF
+DELAY_SCALE = 4                   # ticks per stated ms (1 tick is probably 1 ms; unverified)
+SETTLE_MS, EC_TIMEOUT_MS, POST_EC_MS, COOLDOWN_MS = 250, 1000, 100, 500
+FIFO_TICKS = 20
 
-def patch_probe_counters(image: Image):
-    """Adds no stack anywhere: the Timer 0 hook only does `inc 0x1e` (no
-    flags, no registers) and the main-loop hook ends in a tail jump, so the
-    stock routines run at their original depth (the stack is only 0xF0-0xFF).
-    The main loop folds the 8-bit count into 16-bit counters in bridge regs
-    0x01:0xE0..0xE3."""
-    labels = image.place(f"""
+
+def _counters_asm(tail):
+    """Timer 0 hook + main-loop hook. `tail` is assembled after the counting
+    and must end the hook (a jump). Adds no stack in the interrupt; the loop
+    hook is entered from main's lcall and must leave with a jump to 0x3779."""
+    return f"""
     t0_hook:    inc   {TICK_RAW:#04x}
                 ljmp  {T0_ISR:#06x}
 
-    loop_hook:  mov   a, {TICK_RAW:#04x}
-                mov   r6, a                 ; ticks now (8-bit)
+    loop_hook:  lcall fold
+                mov   dptr, #{LOOP_COUNTER:#06x}
+                movx  a, @dptr
+                add   a, #1
+                movx  @dptr, a
+                inc   dptr
+                movx  a, @dptr
+                addc  a, #0
+                movx  @dptr, a
+    {tail}
+
+    ; fold the ISR's 8-bit tick count into the 16-bit counter (uses A, R6, R7, DPTR)
+    fold:       mov   a, {TICK_RAW:#04x}
+                mov   r6, a
                 clr   c
-                subb  a, {TICK_SEEN:#04x}   ; ticks since the last pass, mod 256
+                subb  a, {TICK_SEEN:#04x}
                 mov   {TICK_SEEN:#04x}, r6
                 mov   r7, a
                 mov   dptr, #{TICK_COUNTER:#06x}
@@ -152,28 +183,313 @@ def patch_probe_counters(image: Image):
                 movx  a, @dptr
                 addc  a, #0
                 movx  @dptr, a
-                mov   dptr, #{LOOP_COUNTER:#06x}
-                movx  a, @dptr
-                add   a, #1
-                movx  @dptr, a
-                inc   dptr
-                movx  a, @dptr
-                addc  a, #0
-                movx  @dptr, a
-                ljmp  {MAIN_LOOP_TARGET:#06x}       ; tail call: 0x3779 runs at its stock stack depth
-    """, "probe counters: Timer 0 tick and main-loop counters")
+                ret
+    """
+
+
+def patch_probe_counters(image: Image):
+    """Adds no stack anywhere: the Timer 0 hook only does `inc 0x1e` (no
+    flags, no registers) and the main-loop hook ends in a tail jump, so the
+    stock routines run at their original depth (the stack is only 0xF0-0xFF).
+    The main loop folds the 8-bit count into 16-bit counters in bridge regs
+    0x01:0xE0..0xE3."""
+    labels = image.place(_counters_asm(f"ljmp  {MAIN_LOOP_TARGET:#06x}"),
+                         "probe counters: Timer 0 tick and main-loop counters")
     _redirect(image, T0_VECTOR, T0_ISR, labels["t0_hook"], 0x02, "Timer 0 vector -> tick counter hook")
     _redirect(image, MAIN_LOOP_CALL, MAIN_LOOP_TARGET, labels["loop_hook"], 0x12,
               "main loop call -> loop counter hook")
     return labels
 
 
-def build(base: bytes, version_build=None, probe_counters=False, allow_other_base=False) -> Image:
+def _load_restart_tool():
+    spec = importlib.util.spec_from_file_location(
+        "dsi_restart", os.path.join(os.path.dirname(HERE), "decksight-dsi-restart.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def restart_records():
+    """The boot service's proven 'panel --host-reset' sequence, as
+    (register, value) / (DELAY_RECORD, ms) records for page 0xC0."""
+    tool = _load_restart_tool()
+    records = []
+    for step in tool.steps("panel", host_reset=True):
+        if step[0] == "wait":
+            records.append((DELAY_RECORD, round(step[1] * 1000)))
+        elif step[0] == "write":
+            register, value = step[1], step[2]
+            if register not in (GEN_HDR, 0x70, MODE_CFG, PWR_UP):
+                raise PatchError(f"unexpected register {register:#x} in the restart sequence")
+            records.append((register, value))
+        else:
+            raise PatchError(f"unexpected step {step}")
+    return records
+
+
+def _table_asm(records):
+    lines = ["restart_table:"]
+    for register, value in records:
+        lines.append(f"    db {register:#04x}, " + ", ".join(f"{(value >> (8 * i)) & 0xFF:#04x}" for i in range(4)))
+    lines.append(f"    db {END_RECORD:#04x}, 0, 0, 0, 0")
+    return "\n".join(lines)
+
+
+def _ticks(ms):
+    value = ms * DELAY_SCALE
+    if not 0 < value < 0x8000:
+        raise PatchError("delay out of range")
+    return value
+
+
+def patch_panel_restart(image: Image):
+    settle, ec_timeout, post_ec, cooldown = (_ticks(m) for m in (SETTLE_MS, EC_TIMEOUT_MS, POST_EC_MS, COOLDOWN_MS))
+    state_machine = f"""
+    sm:         mov   dptr, #{STATE:#06x}
+                movx  a, @dptr
+                cjne  a, #0xa1, sm_a2
+                mov   dptr, #{DSI_PAGE << 8 | MODE_CFG:#06x}   ; A1: is the EC starting its own init?
+                movx  a, @dptr
+                jnb   acc.0, sm_a1_wait
+                mov   r7, #0xa2
+                mov   r6, #{ec_timeout >> 8:#04x}
+                mov   r5, #{ec_timeout & 0xFF:#04x}
+                lcall set_state
+                ljmp  sm_done
+    sm_a1_wait: lcall expired
+                jb    acc.7, sm_done_s1
+                mov   r7, #0x01                  ; reason 1: no EC init (mode change)
+                ljmp  sm_restart
+    sm_done_s1: ljmp  sm_done
+    sm_a2:      cjne  a, #0xa2, sm_a3
+                mov   dptr, #{DSI_PAGE << 8 | MODE_CFG:#06x}   ; A2: wait for the EC to return to video
+                movx  a, @dptr
+                jb    acc.0, sm_a2_wait
+                mov   r7, #0xa3
+                mov   r6, #{post_ec >> 8:#04x}
+                mov   r5, #{post_ec & 0xFF:#04x}
+                lcall set_state
+                ljmp  sm_done
+    sm_a2_wait: lcall expired
+                jb    acc.7, sm_done_s2
+                mov   dptr, #{STATE:#06x}        ; the EC never finished: leave it alone
+                clr   a
+                movx  @dptr, a
+    sm_done_s2: ljmp  sm_done
+    sm_a3:      cjne  a, #0xa3, sm_a4
+                lcall expired                    ; A3: short pause after the EC's init
+                jb    acc.7, sm_done
+                mov   r7, #0x02                  ; reason 2: after the EC's own init
+                sjmp  sm_restart
+    sm_a4:      cjne  a, #0xa4, sm_done
+                lcall expired                    ; A4: cooldown after a restart
+                jb    acc.7, sm_done
+                mov   dptr, #{STATE:#06x}
+                clr   a
+                movx  @dptr, a
+                sjmp  sm_done
+    sm_restart: mov   dptr, #{REASON:#06x}
+                mov   a, r7
+                movx  @dptr, a
+                lcall restart
+                mov   r7, #0xa4
+                mov   r6, #{cooldown >> 8:#04x}
+                mov   r5, #{cooldown & 0xFF:#04x}
+                lcall set_state
+    sm_done:    ljmp  {MAIN_LOOP_TARGET:#06x}
+
+    ; state = R7, deadline = now + R6:R5 ticks
+    set_state:  mov   dptr, #{STATE:#06x}
+                mov   a, r7
+                movx  @dptr, a
+                mov   dptr, #{TICK_COUNTER:#06x}
+                movx  a, @dptr
+                add   a, r5
+                mov   r5, a
+                inc   dptr
+                movx  a, @dptr
+                addc  a, r6
+                mov   dptr, #{DEADLINE + 1:#06x}
+                movx  @dptr, a
+                mov   dptr, #{DEADLINE:#06x}
+                mov   a, r5
+                movx  @dptr, a
+                ret
+
+    ; A = high byte of (now - deadline): acc.7 set means not expired yet
+    expired:    mov   dptr, #{DEADLINE:#06x}
+                movx  a, @dptr
+                mov   r5, a
+                inc   dptr
+                movx  a, @dptr
+                mov   r6, a
+                mov   dptr, #{TICK_COUNTER:#06x}
+                movx  a, @dptr
+                clr   c
+                subb  a, r5
+                inc   dptr
+                movx  a, @dptr
+                subb  a, r6
+                ret
+
+    ; one Timer 0 tick (bounded, so a stopped timer cannot hang the main loop)
+    wait_tick:  mov   a, {TICK_RAW:#04x}
+                mov   r1, #0
+                mov   b, #0
+    wt_loop:    cjne  a, {TICK_RAW:#04x}, wt_done
+                djnz  b, wt_loop
+                djnz  r1, wt_loop
+    wt_done:    ljmp  fold
+
+    ; the proven sequence, then always video mode + host running (restore_video)
+    restart:    mov   dptr, #{DSI_PAGE << 8 | MODE_CFG:#06x}
+                movx  a, @dptr
+                jb    acc.0, rs_skip                ; not in video mode: send nothing
+                mov   dptr, #{DSI_PAGE << 8 | PWR_UP:#06x}
+                movx  a, @dptr
+                jb    acc.0, rs_go                  ; host must be running
+    rs_skip:    mov   dptr, #{REASON:#06x}
+                movx  a, @dptr
+                orl   a, #0x80
+                movx  @dptr, a
+                ret
+    rs_go:      mov   r4, #high(restart_table)
+                mov   r5, #low(restart_table)
+    rs_next:    mov   dph, r4
+                mov   dpl, r5
+                clr   a
+                movc  a, @a+dptr
+                mov   r1, a
+                mov   a, #1
+                movc  a, @a+dptr
+                mov   r2, a
+                mov   a, #2
+                movc  a, @a+dptr
+                mov   r3, a
+                mov   a, #3
+                movc  a, @a+dptr
+                mov   r6, a
+                mov   a, #4
+                movc  a, @a+dptr
+                mov   r7, a
+                mov   a, r5
+                add   a, #5
+                mov   r5, a
+                mov   a, r4
+                addc  a, #0
+                mov   r4, a
+                cjne  r1, #{END_RECORD:#04x}, rs_notend
+                ljmp  rs_end
+    rs_notend:  cjne  r1, #{DELAY_RECORD:#04x}, rs_write
+    rs_delay:   mov   a, r2                         ; R3:R2 ms, DELAY_SCALE ticks each
+                orl   a, r3
+                jz    rs_next
+                mov   r0, #{DELAY_SCALE}
+    rs_ms:      lcall wait_tick
+                djnz  r0, rs_ms
+                mov   a, r2
+                jnz   rs_nb
+                dec   r3
+    rs_nb:      dec   r2
+                sjmp  rs_delay
+    rs_write:   mov   dph, #{DSI_PAGE:#04x}         ; 32-bit DSI register, low byte first
+                mov   dpl, r1
+                mov   a, r2
+                movx  @dptr, a
+                inc   dptr
+                mov   a, r3
+                movx  @dptr, a
+                inc   dptr
+                mov   a, r6
+                movx  @dptr, a
+                inc   dptr
+                mov   a, r7
+                movx  @dptr, a
+                cjne  r1, #{GEN_HDR:#04x}, rs_next
+                mov   r0, #{FIFO_TICKS}             ; packet sent: wait (bounded) for empty FIFOs
+    rs_fifo:    mov   dptr, #{DSI_PAGE << 8 | CMD_PKT_STATUS:#06x}
+                movx  a, @dptr
+                anl   a, #0x05
+                xrl   a, #0x05
+                jz    rs_sent
+                lcall wait_tick
+                djnz  r0, rs_fifo
+    rs_sent:    lcall wait_tick                     ; and a tick of pacing, like the EC
+                ljmp  rs_next
+    rs_end:     mov   dptr, #{DSI_PAGE << 8 | MODE_CFG:#06x}
+                clr   a
+                movx  @dptr, a
+                inc   dptr
+                movx  @dptr, a
+                inc   dptr
+                movx  @dptr, a
+                inc   dptr
+                movx  @dptr, a
+                mov   dptr, #{DSI_PAGE << 8 | PWR_UP:#06x}
+                mov   a, #1
+                movx  @dptr, a
+                clr   a
+                inc   dptr
+                movx  @dptr, a
+                inc   dptr
+                movx  @dptr, a
+                inc   dptr
+                movx  @dptr, a
+                mov   dptr, #{RESTARTS:#06x}
+                movx  a, @dptr
+                inc   a
+                movx  @dptr, a
+                ret
+
+    ; replaces the end of the stock "video stable" routine (0x3c43): same EC
+    ; interrupt, then arm the fix. Uses only A, DPTR and PSW, like the original.
+    vs_hook:    mov   dptr, #0xa044
+                movx  a, @dptr
+                orl   a, #0x01
+                movx  @dptr, a
+                mov   dptr, #{ENABLE:#06x}
+                movx  a, @dptr
+                xrl   a, #{DISABLED:#04x}
+                jz    vs_done
+                mov   dptr, #{STATE:#06x}
+                movx  a, @dptr
+                xrl   a, #0xa4                      ; cooling down after a restart
+                jz    vs_done
+                mov   dptr, #{STATE:#06x}
+                mov   a, #0xa1
+                movx  @dptr, a
+                mov   dptr, #{TICK_COUNTER:#06x}
+                movx  a, @dptr
+                add   a, #{settle & 0xFF:#04x}
+                mov   dptr, #{DEADLINE:#06x}
+                movx  @dptr, a
+                mov   dptr, #{TICK_COUNTER + 1:#06x}
+                movx  a, @dptr
+                addc  a, #{settle >> 8:#04x}
+                mov   dptr, #{DEADLINE + 1:#06x}
+                movx  @dptr, a
+    vs_done:    ret
+    """
+    source = _counters_asm(state_machine) + "\n" + _table_asm(restart_records())
+    labels = image.place(source, "panel restart: counters, state machine, restart routine and table")
+    _redirect(image, T0_VECTOR, T0_ISR, labels["t0_hook"], 0x02, "Timer 0 vector -> tick counter hook")
+    _redirect(image, MAIN_LOOP_CALL, MAIN_LOOP_TARGET, labels["loop_hook"], 0x12,
+              "main loop call -> counters + panel restart state machine")
+    image.put(VIDEO_STABLE_TAIL, bytes([0x90, 0xA0, 0x44]),
+              bytes([0x02, labels["vs_hook"] >> 8, labels["vs_hook"] & 0xFF]),
+              "video stable notify -> arm the panel restart")
+    return labels
+
+
+def build(base: bytes, version_build=None, probe_counters=False, panel_restart=False,
+          allow_other_base=False) -> Image:
     check_base(base, allow_other_base)
     image = Image(base)
     if version_build is not None:
         patch_version_build(image, version_build)
-    if probe_counters:
+    if panel_restart:
+        patch_panel_restart(image)          # includes the counters
+    elif probe_counters:
         patch_probe_counters(image)
     image.finish()
     return image
@@ -194,12 +510,14 @@ def main(argv=None):
     parser.add_argument("output")
     parser.add_argument("--version-build", type=lambda t: int(t, 0), help="header byte 0x102")
     parser.add_argument("--probe-counters", action="store_true", help="diagnostic tick/loop counters")
+    parser.add_argument("--panel-restart", action="store_true", help="the fix (includes the counters)")
     parser.add_argument("--audit", action="store_true", help="list every changed byte range")
     args = parser.parse_args(argv)
     with open(args.base, "rb") as f:
         base = f.read()
     try:
-        image = build(base, version_build=args.version_build, probe_counters=args.probe_counters)
+        image = build(base, version_build=args.version_build, probe_counters=args.probe_counters,
+                      panel_restart=args.panel_restart)
     except PatchError as error:
         sys.exit(f"error: {error}")
     data = bytes(image.data)

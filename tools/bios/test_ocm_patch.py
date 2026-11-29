@@ -174,5 +174,205 @@ class Builder(unittest.TestCase):
             ocm_patch.build(bytes(other))
 
 
+class _LoggedXdata(bytearray):
+    """XDATA that records DSI page writes (with the tick count) and can
+    pretend page-1 fix registers are not storage."""
+
+    def __init__(self, size, clock, ignore=()):
+        super().__init__(size)
+        self.clock, self.ignore, self.log = clock, set(ignore), []
+
+    def __setitem__(self, address, value):
+        if isinstance(address, int):
+            if address in self.ignore:
+                return
+            if 0xC000 <= address <= 0xC0FF:
+                self.log.append((self.clock(), address & 0xFF, value))
+        super().__setitem__(address, value)
+
+
+@unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
+class PanelRestart(unittest.TestCase):
+    """--panel-restart on the emulator, with a simulated Timer 0 interrupt."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(STOCK, "rb") as f:
+            stock = f.read()
+        image = ocm_patch.Image(stock)
+        cls.labels = ocm_patch.patch_panel_restart(image)
+        cls.data = image.finish()
+
+    def machine(self, instructions_per_tick=40, ignore=()):
+        cpu = Cpu(self.data + b"\xff" * (0x10000 - len(self.data)))
+        cpu.sfr[0x81] = 0xEF
+        state = {"ticks": 0, "n": 0, "max_sp": 0xEF}
+
+        def tick(c):
+            state["n"] += 1
+            state["max_sp"] = max(state["max_sp"], c.sfr[0x81])
+            if state["n"] % instructions_per_tick == 0:
+                state["ticks"] += 1
+                c.iram[ocm_patch.TICK_RAW] = state["ticks"] & 0xFF   # what the T0 hook does
+        cpu.on_instruction = tick
+        cpu.xdata = _LoggedXdata(0x10000, lambda: state["ticks"], ignore)
+        cpu.xdata[0xC034] = 0x00          # video mode
+        cpu.xdata[0xC004] = 0x01          # DSI host running
+        cpu.xdata[0xC074] = 0x05          # generic FIFOs empty
+        cpu.xdata.log.clear()
+        return cpu, state
+
+    @staticmethod
+    def registers(log):
+        """Group byte writes into 32-bit DSI register writes (low byte first)."""
+        out, pending = [], {}
+        for ticks, address, value in log:
+            base, offset = address & ~3, address & 3
+            pending.setdefault(base, [None] * 4)[offset] = value
+            if offset == 3:
+                b = pending.pop(base)
+                out.append((ticks, base, b[0] | b[1] << 8 | b[2] << 16 | b[3] << 24))
+        return out
+
+    def test_table_is_the_proven_sequence(self):
+        tool = ocm_patch._load_restart_tool()
+        expected = [(s[1], s[2]) if s[0] == "write" else (0xAA, round(s[1] * 1000))
+                    for s in tool.steps("panel", host_reset=True)]
+        self.assertEqual(ocm_patch.restart_records(), expected)
+
+    def test_restart_writes_exactly_the_proven_sequence(self):
+        cpu, state = self.machine()
+        cpu.call(self.labels["restart"], 20_000_000)
+        writes = self.registers(cpu.xdata.log)
+        tool = ocm_patch._load_restart_tool()
+        steps = tool.steps("panel", host_reset=True)
+        expected = [(s[1], s[2]) for s in steps if s[0] == "write"] + [(0x34, 0), (0x04, 1)]
+        self.assertEqual([(r, v) for _, r, v in writes], expected)
+        # every stated delay lasted at least DELAY_SCALE ticks per ms
+        i = 0
+        for step in steps:
+            if step[0] == "write":
+                i += 1
+            elif step[0] == "wait":
+                gap = writes[i][0] - writes[i - 1][0]
+                self.assertGreaterEqual(gap, round(step[1] * 1000) * ocm_patch.DELAY_SCALE)
+        self.assertEqual(cpu.xdata[ocm_patch.RESTARTS], 1)
+        self.assertLessEqual(state["max_sp"], 0xEF + 4)       # restart + wait_tick, fold is a tail jump
+
+    def test_restart_refuses_outside_video_mode(self):
+        for mode, power in ((0x01, 0x01), (0x00, 0x00)):
+            with self.subTest(mode=mode, power=power):
+                cpu, _ = self.machine()
+                cpu.xdata[0xC034], cpu.xdata[0xC004] = mode, power
+                cpu.xdata.log.clear()
+                cpu.call(self.labels["restart"], 100_000)
+                self.assertEqual(cpu.xdata.log, [])
+                self.assertTrue(cpu.xdata[ocm_patch.REASON] & 0x80)
+
+    def test_vs_hook_keeps_stock_behaviour_and_registers(self):
+        cpu, _ = self.machine()
+        for n in range(8):
+            cpu.set_reg(n, 0x10 + n)
+        cpu.sfr[0xF0] = 0x77
+        cpu.call(self.labels["vs_hook"], 10_000)
+        self.assertEqual(cpu.xdata[0xA044] & 1, 1)                 # EC interrupt still raised
+        self.assertEqual([cpu.reg(n) for n in range(8)], [0x10 + n for n in range(8)])
+        self.assertEqual(cpu.sfr[0xF0], 0x77)
+        self.assertEqual(cpu.xdata[ocm_patch.STATE], 0xA1)
+
+    def run_loop(self, cpu, state, passes, step_ticks=5, events=None, restarts=None):
+        """Call the main-loop hook repeatedly; time advances step_ticks per
+        pass. events: {pass: callable}. Restart calls are recorded, not run."""
+        restarts = [] if restarts is None else restarts
+        cpu.hooks[ocm_patch.MAIN_LOOP_TARGET] = lambda c: None
+        cpu.hooks[self.labels["restart"]] = lambda c: restarts.append(
+            (state["ticks"], c.xdata[ocm_patch.REASON]))
+        cpu.on_instruction = None
+        for n in range(passes):
+            if events and n in events:
+                events[n](cpu)
+            state["ticks"] += step_ticks
+            cpu.iram[ocm_patch.TICK_RAW] = state["ticks"] & 0xFF
+            cpu.call(self.labels["loop_hook"], 100_000)
+        return restarts
+
+    def arm(self, cpu):
+        cpu.call(self.labels["vs_hook"], 10_000)
+
+    def test_mode_change_restarts_after_settle(self):
+        cpu, state = self.machine()
+        self.run_loop(cpu, state, 2)                                # start the counters
+        armed_at = state["ticks"]
+        self.arm(cpu)
+        restarts = self.run_loop(cpu, state, 400)
+        self.assertEqual(len(restarts), 1)
+        at, reason = restarts[0]
+        settle = ocm_patch.SETTLE_MS * ocm_patch.DELAY_SCALE
+        self.assertTrue(settle <= at - armed_at <= settle + 10)
+        self.assertEqual(reason, 0x01)
+        self.assertEqual(cpu.xdata[ocm_patch.STATE], 0xA4)          # cooling down
+        self.run_loop(cpu, state, 450)
+        self.assertEqual(cpu.xdata[ocm_patch.STATE], 0x00)          # then idle
+
+    def test_waits_for_the_ecs_own_init(self):
+        cpu, state = self.machine()
+        self.run_loop(cpu, state, 2)
+        self.arm(cpu)
+        ec_cmd = lambda c: c.xdata.__setitem__(0xC034, 1)
+        ec_video = lambda c: c.xdata.__setitem__(0xC034, 0)
+        events = {6: ec_cmd, 24: ec_video}                          # +30 and +120 ticks, like the emulated EC
+        restarts = self.run_loop(cpu, state, 300, events=events)
+        self.assertEqual(len(restarts), 1)
+        at, reason = restarts[0]
+        self.assertEqual(reason, 0x02)
+        back = 2 * 5 + 24 * 5 + 5
+        self.assertGreaterEqual(at - back, ocm_patch.POST_EC_MS * ocm_patch.DELAY_SCALE)
+
+    def test_gives_up_if_the_ec_never_finishes(self):
+        cpu, state = self.machine()
+        self.run_loop(cpu, state, 2)
+        self.arm(cpu)
+        restarts = self.run_loop(cpu, state, 1000, events={3: lambda c: c.xdata.__setitem__(0xC034, 1)})
+        self.assertEqual(restarts, [])
+        self.assertEqual(cpu.xdata[ocm_patch.STATE], 0x00)
+
+    def test_switched_off(self):
+        cpu, state = self.machine()
+        cpu.xdata[ocm_patch.ENABLE] = ocm_patch.DISABLED
+        self.arm(cpu)
+        self.assertEqual(self.run_loop(cpu, state, 400), [])
+
+    def test_no_rearm_during_cooldown(self):
+        cpu, state = self.machine()
+        self.run_loop(cpu, state, 2)
+        self.arm(cpu)
+        restarts = self.run_loop(cpu, state, 250)
+        self.assertEqual(len(restarts), 1)
+        self.arm(cpu)                                               # e.g. caused by the restart itself
+        self.assertEqual(cpu.xdata[ocm_patch.STATE], 0xA4)
+        self.assertEqual(len(self.run_loop(cpu, state, 400, restarts=restarts)), 1)
+
+    def test_fail_safe_if_registers_are_not_storage(self):
+        regs = range(ocm_patch.STATE, ocm_patch.ENABLE + 1)
+        cpu, state = self.machine(ignore=regs)
+        self.run_loop(cpu, state, 2)
+        self.arm(cpu)
+        self.assertEqual(self.run_loop(cpu, state, 2000), [])
+
+    def test_loop_stack_depth_with_a_real_restart(self):
+        cpu, state = self.machine()
+        cpu.hooks[ocm_patch.MAIN_LOOP_TARGET] = lambda c: None
+        # arm, then move the 16-bit tick counter past the settle deadline (one
+        # pass can only fold up to 255 ticks) and run one pass for real
+        self.arm(cpu)
+        later = ocm_patch.SETTLE_MS * ocm_patch.DELAY_SCALE + 1
+        cpu.xdata[0x01E0], cpu.xdata[0x01E1] = later & 0xFF, later >> 8
+        cpu.iram[ocm_patch.TICK_SEEN] = cpu.iram[ocm_patch.TICK_RAW]
+        cpu.xdata.log.clear()
+        cpu.call(self.labels["loop_hook"], 20_000_000)
+        self.assertEqual(cpu.xdata[ocm_patch.RESTARTS], 1)
+        self.assertLessEqual(state["max_sp"], 0xEF + 6)             # hook + restart + wait_tick
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
