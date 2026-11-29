@@ -2,7 +2,8 @@
 
 Static reverse engineering of the stock LCD BIOS (F7A0133), DeckSight r04, the
 OLED Deck's BIOS (Galileo F7G0112) and their EC firmware, followed by the
-hardware test log. **The released fix is Fix v1 (fix4, `0xDE`)**: see
+hardware test log. **The current release is Fix v2
+(`0xE3`); Fix v1 (fix4, `0xDE`) is the fallback**: see
 [BRIDGE-FIX.md](BRIDGE-FIX.md) to flash it and
 [BRIDGE-FIX-HISTORY.md](BRIDGE-FIX-HISTORY.md) for a summary. Sections say what
 was tested on hardware; the early feasibility sections are static analysis. Addresses are in the files named; helper scripts live
@@ -354,6 +355,163 @@ return to the desktop), and the last reason was a mode change. The user
 reported several sleep/wake cycles as fine (number not recorded). Repeated
 cold boots were not tested separately. Blink times are emulated, not measured.
 Released as **Fix v1**.
+
+## Native brightness (released in Fix v2, `0xE3`)
+
+Replaces `decksight-brightnessctrl`. This is how Galileo handles brightness:
+the bridge reports OLED and AUX backlight support in DPCD `0x317`. The AMD
+driver then writes the level in millinits to `0x320` and sets `0x32E` bit 0,
+and the bridge sends DCS `0x51`. Emulated Galileo levels follow
+`4094 * (nits / 1000) ^ (1 / 2.2)`. Those values are for Valve's panels and
+aren't used here. The driver behaviour was checked in mainline Linux 7.2, not
+Valve's kernel.
+
+| Image | Options added to Fix v1 | SHA-256 |
+|---|---|---|
+| `0xE1` | `--native-brightness`: handles levels, but doesn't tell the driver | `3f10d41c…` |
+| `0xE2` | also `--advertise-oled`: sets `0x317 = 0x13` | `71de7359…` |
+
+Apart from the version and CRC, they differ only in the code that sets `0x317`.
+`0xDF` and `0xE0` were earlier builds without the DPCD zones below. They were
+never flashed and shouldn't be.
+
+**DPCD zones (2026-11-29).** On Fix v1, the read-only check passed: `0x317` and
+`0x320`-`0x32F` read 0 over AUX and in the bridge. The first test write to
+`0x320` failed with `EIO`. The kernel returns `EIO` for a refused write, but
+other AUX errors can cause it too. The chip header calls `0x3180`-`0x318C`
+`FLOATING_DPCD_ZONE_0/1`. Stock (`0x3033`) sets zones 0-1 to `0x29` and `0x08`.
+Galileo (`0x45CF`) sets the same two, then zones 2-7 (`0x3190`-`0x31BC`) to
+`0x18`, `0x19`, `0x1B`, `0x2A`, `0x2B` and `0x2C`.
+
+Each value appears to be a DPCD address >> 5, i.e. a 32-byte block: `0x29` =
+`0x520` (which includes stock's ISP controls at `0x52D`), `0x18` = `0x300`
+(includes `0x317`) and `0x19` = `0x320` (includes the brightness registers).
+The images set only zones 2 and 3.
+
+**Confirmed on the Deck (Fix v1, no flashing):** zones 0-1 read `0x0029` and
+`0x0008`; zones 2-3 read `0x0202` and `0x0203` before the change. After `unlock`
+set zones 2-3 to `0x0018` and `0x0019`, `regtest` passed for `0x320`-`0x325`,
+`0x32E`, `0x317` and `0x32F`. Each AUX write appeared in the bridge's matching
+page `0x13` register, and the original values were put back. Before `unlock`,
+only the `0x320` write had been tried (`EIO`). Both zones were set together, so
+the exact block boundaries weren't tested.
+`decksight-brightness.py unlock` writes the same values at runtime, until
+power-off, and only if zones 0-1 match, so the idea can be tested on Fix v1
+without flashing.
+
+**`0xE1` on the Deck (2026-11-29):** after a full power-off, the firmware had
+set zones 2-3 itself. Manual levels of 50, 10, 100 and 30 % were all taken, and
+the user saw the brightness change. At 30 % (149.5 nominal nits), 10 refresh
+switches were all ok (`20261129-211948.jsonl`). Restarts went from 3 to 14: 10
+switches plus, most likely, the return to the desktop. The stored level was
+unchanged and control was 0. The user saw it stay at 30 % with no flashes. It
+woke from sleep brighter, as expected, because nothing resends the level.
+
+**`0xE2` on the Deck (2026-11-29): the AMD driver switched to AUX brightness.**
+After a power-off, `0x317` = `0x13` and `max_brightness` = 496000 (it was
+65535), matching the predicted range for this EDID. Linux brightness was 173600
+(35 %). Without any `set` command, the bridge had level 169.763 nits and control
+0, so the driver sent a level and the bridge took it. That's slightly below the
+straight-line value (174.25 nits). sysfs still reports a non-linear scale, so the
+driver's custom brightness curve is the likely reason. The driver also wrote
+`0x32F` = 1. It hasn't been seen writing 0 before video stops.
+
+Later in the same boot, after four sleep/wakes with no display errors in the
+kernel log, the Linux brightness was 30 % and the bridge had 145.8 nits with
+control 0. The bridge had been powered off since then: one restart, "after the
+EC's own init". So a level was sent after the last wake, but it isn't known
+whether the driver restored it or the slider moved. A refresh run ended early
+(`20261129-214403.jsonl`, two switches, one labelled ok). Restarts went from 1
+to 4, and the level was unchanged afterwards. DPCD reported a maximum of 4 x 5.4 Gbps
+while running 2 x 2.7. That's the known value after a wake, already seen with
+stock bridge firmware, so it isn't from `0xE2`. Still to test: a full refresh
+run, and the user's checks in both modes, with the light sensor and at wake.
+
+- **Start-up:** `0x200A` runs before the wait for the EC's table, while HPD is
+  still forced low. It sets DPCD zones 2-3, clears `0x320`-`0x32E`, whose contents are unknown at
+  power-up, and sets `0x317` in `0xE2`. The zero read-back makes the driver use
+  its own saved value.
+- **Updates:** checked on each main-loop pass. A level is sent only when the
+  fix is idle or in cooldown (never in A1-A3), the stream is stable (IRAM
+  `0x66` = 1), the DSI host is running in video mode, and both FIFOs are
+  empty. Otherwise it stays pending. The request bit is cleared before the
+  level is read, so an update during a send isn't lost. The stack stays within
+  the existing limit.
+- **Restarts:** the level is sent just before display-on, so the panel doesn't
+  light up at the init table's full brightness. If no level has been set, the
+  restart sends exactly what Fix v1 does. The EC's own init at boot and wake
+  still sends `0x0900` until the bridge's restart.
+- **Limits:** level 0 is ignored. Everything else maps to `0x280`-`0x900` with
+  a straight line over 1-496 nits, the driver's range for the r04 EDID and
+  about the same feel as the old service. Light output has not been measured.
+- **Off switch:** `0xD2` in `0x01:0xB9` until power-off. This register is shared
+  with `fix-off` (`0xD1`), so only one can be off at a time.
+- **Not used yet:** DPCD `0x32F`, the possible early warning.
+- **Tools:** `tools/decksight-brightness.py` (`status`, `zones`, `unlock`,
+  `regtest`, `set`, `off`, `on`). `set` only works on `0xE1`. Tests: `tools/test_brightness.py` and
+  `NativeBrightness` in `tools/bios/test_ocm_patch.py`.
+
+### Black screen on Game Mode -> Desktop with `0xE2`, and `0xE3` (2026-11-29)
+
+**Symptom (user, `0xE2`):** Game Mode worked, but the OLED went black on every
+switch to Desktop Mode, until a sleep/wake. The user doesn't think it happened
+before. The kernel log had no amdgpu errors. A gamescope crash was logged once,
+but nothing links it to the black screen.
+
+**Recording** (`watch-20261129-220211.log`, read-only, about 50 ms per sample,
+pasted up to 168 s of the 180 s). Two earlier changes turned DPCD `0x32F` off
+and on once, and each got a normal restart. The Desktop switch did it twice:
+
+| Seconds | Event |
+|---|---|
+| 29.73 | panel signal off; sink out of sync about 0.1 s later |
+| 31.04 / 31.09 | signal on, then **off again** |
+| 31.14 | state `A1` for the first video |
+| 31.25-31.55 | sink out of sync, but the restart is running |
+| 31.60 | signal on again |
+| 31.65-32.20 | restart finished; cooldown `A4` |
+
+`restarts` didn't rise after that. So the restart ran for video that was already
+going away, and the second `VIDEO_STABLE` was ignored. If a later DSI reset
+cleared the queue, the display-on command (`0x29`) may have been lost, but that
+wasn't observed. **Fix v1 has the same weakness** (`E2` didn't change the state
+machine), but this exact timing has only been recorded on `E2`.
+
+**Early warning:** in all three changes, `0x32F` went to 0 about 0.1-0.15 s
+before `SINK_STATUS` dropped. That roughly matches mainline's 150 ms
+`OLED_PRE_T11_DELAY`. It's promising for sleeping the panel before the DSI
+reset, but needs finer timing.
+
+**`0xE3` = Fix v2** (`--follow-panel-enable`, SHA-256 `0eadeed1…`, emulator-tested,
+then flashed) is `E2` plus:
+
+- Start-up sets `0x32F` to 1, so BIOS and boot video still get restarts until
+  the driver says otherwise.
+- In `A1`, `A3` and `A4`, if `0x32F` bit 0 is 0, go to the new state `A5`. From
+  there, the next `VIDEO_STABLE` goes to `A1`, and EC command mode goes to `A2`. If
+  the signal is on for `FOLLOW_MS` (1000 ticks, 1130 ms) with no new
+  `VIDEO_STABLE`, do a backup restart (reason 3).
+- It checks the signal's level, not a change. An off period that starts during
+  the blocking restart is seen afterwards, as long as it outlasts the restart.
+  The shortest recorded was about 0.5 s; a restart takes about 0.3-0.4 s. The
+  restart never writes `0x32F`, so it can't trigger itself.
+- The backup restart skips the cooldown. The first version waited 500 ticks
+  and then used it, and **the replay showed the same failure** when the second
+  video came late. The recording allows up to about 635 ms after the signal.
+
+**`0xE3` on the Deck (2026-11-29):** the user reports that the black screen is
+fixed. In that boot up to 22:28, the log shows one Game -> Desktop switch, with
+no sleep or amdgpu errors after it. No recording was made on `0xE3`, so the new
+states weren't seen on hardware. A refresh run ended early
+(`20261129-222628.jsonl`): two changes, with one labelled ok and the other not
+labelled. The last restart reason was 1, a normal mode change. Still to test:
+more mode switches, sleep/wake, cold boots, the screen turning off when idle and
+a full refresh run.
+
+`FollowPanelEnable` replays the recording. `E2` misses the second video whenever
+it arrives in the cooldown. `E3` restarts for it at every time tested, including
+longer restarts and much later video. Other tests cover normal switches, boot,
+wake, long off periods, repeated toggles and loops.
 
 ## Preventing the fault instead of correcting it: D-PHY experiments
 

@@ -434,6 +434,426 @@ class FastPanelRestart(PanelRestart):
 
 
 @unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
+class NativeBrightness(PanelRestart):
+    """Every --panel-restart test again with brightness built in, plus its own."""
+    FAST = True
+    SETTLE_MS = ocm_patch.FAST_SETTLE_MS
+
+    @classmethod
+    def setUpClass(cls):
+        with open(STOCK, "rb") as f:
+            cls.stock = f.read()
+        image = ocm_patch.Image(cls.stock)
+        cls.labels = ocm_patch.patch_panel_restart(image, True, True)
+        cls.data = image.finish()
+
+    def ready(self):
+        """A machine whose panel link is ready and idle."""
+        cpu, state = self.machine(instructions_per_tick=400)
+        cpu.iram[ocm_patch.STREAM_STABLE] = 1
+        cpu.hooks[ocm_patch.MAIN_LOOP_TARGET] = lambda c: None
+        return cpu, state
+
+    @staticmethod
+    def request(cpu, millinits):
+        for k in range(4):
+            cpu.xdata[ocm_patch.BL_LEVEL + k] = millinits >> (8 * k) & 0xFF
+        cpu.xdata[ocm_patch.BL_CONTROL] = 1
+
+    def run_pass(self, cpu):
+        cpu.xdata.log.clear()
+        cpu.call(self.labels["loop_hook"], 100_000)
+        return self.levels(cpu)
+
+    def levels(self, cpu):
+        """Panel levels sent: (payload, header) pairs decoded from DCS 0x51."""
+        out, payload = [], None
+        for _, register, value in self.registers(cpu.xdata.log):
+            if register & 0xFF == 0x70:
+                payload = value
+            elif register & 0xFF == 0x6C and value == 0x0339 and payload is not None and payload & 0xFF == 0x51:
+                out.append((payload >> 8 & 0xFF) << 8 | payload >> 16 & 0xFF)
+        return out
+
+    def test_table_is_bounded_and_rises(self):
+        table = ocm_patch.brightness_table()
+        self.assertEqual(len(table), ocm_patch.BL_TABLE_ENTRIES)
+        self.assertEqual((table[0], table[-1]), (0x280, 0x900))
+        self.assertEqual(table, sorted(table))
+        self.assertTrue(all(0x280 <= v <= 0x900 for v in table))
+
+    def test_levels_reach_the_panel_and_are_limited(self):
+        table = ocm_patch.brightness_table()
+        for millinits in (1, 1000, 5000, 60_000, 150_000, 248_000, 495_999, 496_000, 512_000,
+                          524_287, 524_288, 1_000_000, 0xFFFFFF, 0x1000000, 0xFFFFFFFF):
+            with self.subTest(millinits=millinits):
+                cpu, _ = self.ready()
+                self.request(cpu, millinits)
+                expected = table[min(millinits >> 9, len(table) - 1)]
+                self.assertEqual(self.run_pass(cpu), [expected])
+                self.assertTrue(0x280 <= expected <= 0x900)
+                self.assertEqual(cpu.xdata[ocm_patch.BL_CONTROL] & 1, 0)
+                self.assertEqual(self.run_pass(cpu), [])         # sent once only
+        self.assertEqual(table[496_000 >> 9], 0x900)             # full brightness is really full
+
+    def test_level_zero_never_changes_the_panel(self):
+        cpu, _ = self.ready()
+        self.request(cpu, 0)
+        self.assertEqual(self.run_pass(cpu), [])
+
+    def test_nothing_without_a_request(self):
+        cpu, _ = self.ready()
+        self.request(cpu, 100_000)
+        cpu.xdata[ocm_patch.BL_CONTROL] = 0xFE                   # every bit except "new level"
+        self.assertEqual(self.run_pass(cpu), [])
+
+    def test_waits_until_it_is_safe_then_sends(self):
+        def set_x(address, value):
+            return lambda c: c.xdata.__setitem__(address, value)
+        blocked = {
+            "no stable video": (lambda c: c.iram.__setitem__(ocm_patch.STREAM_STABLE, 0),
+                                lambda c: c.iram.__setitem__(ocm_patch.STREAM_STABLE, 1)),
+            "command mode": (set_x(0xC034, 1), set_x(0xC034, 0)),
+            "host in reset": (set_x(0xC004, 0), set_x(0xC004, 1)),
+            "payload FIFO busy": (set_x(0xC074, 0x01), set_x(0xC074, 0x05)),
+            "command FIFO busy": (set_x(0xC074, 0x04), set_x(0xC074, 0x05)),
+            "switched off": (set_x(ocm_patch.ENABLE, ocm_patch.BL_OFF), set_x(ocm_patch.ENABLE, 0)),
+        }
+        for name, (block, unblock) in blocked.items():
+            with self.subTest(name):
+                cpu, _ = self.ready()
+                self.request(cpu, 200_000)
+                block(cpu)
+                self.assertEqual(self.run_pass(cpu), [])
+                self.assertEqual(cpu.xdata[ocm_patch.BL_CONTROL] & 1, 1)   # still pending
+                unblock(cpu)
+                self.assertEqual(self.run_pass(cpu), [ocm_patch.brightness_table()[200_000 >> 9]])
+
+    def test_waits_while_the_ec_may_be_using_the_panel(self):
+        for state_value in (0xA1, 0xA2, 0xA3):
+            with self.subTest(state=hex(state_value)):
+                cpu, _ = self.ready()
+                self.request(cpu, 200_000)
+                cpu.xdata[ocm_patch.STATE] = state_value
+                if state_value == 0xA2:
+                    cpu.xdata[0xC034] = 1                          # EC still in command mode
+                cpu.xdata[ocm_patch.DEADLINE] = 200                # not expired
+                self.assertEqual(self.run_pass(cpu), [])
+                self.assertEqual(cpu.xdata[ocm_patch.STATE], state_value)
+                self.assertEqual(cpu.xdata[ocm_patch.BL_CONTROL] & 1, 1)
+        cpu, _ = self.ready()
+        self.request(cpu, 200_000)
+        cpu.xdata[ocm_patch.STATE] = 0xA4                          # cooldown: allowed
+        cpu.xdata[ocm_patch.DEADLINE] = 200
+        self.assertEqual(len(self.run_pass(cpu)), 1)
+
+    def test_update_that_arrives_mid_send_is_not_lost(self):
+        cpu, _ = self.ready()
+        self.request(cpu, 100_000)
+        test, fired = self, []
+
+        class Racing(type(cpu.xdata)):
+            def __getitem__(self, a):
+                value = super().__getitem__(a)
+                if a == ocm_patch.BL_LEVEL + 3 and not fired:     # last byte of the level read
+                    fired.append(1)
+                    test.request(self_cpu, 400_000)
+                return value
+        self_cpu = cpu
+        cpu.xdata.__class__ = Racing
+        table = ocm_patch.brightness_table()
+        self.assertEqual(self.run_pass(cpu), [table[100_000 >> 9]])
+        self.assertTrue(fired)
+        self.assertEqual(self.run_pass(cpu), [table[400_000 >> 9]])
+
+    def restart_codes(self, cpu):
+        """(code, level or None) for every DCS command in a restart."""
+        out, payload = [], []
+        for _, register, value in self.registers(cpu.xdata.log):
+            if register & 0xFF == 0x70:
+                payload.append(value)
+            elif register & 0xFF == 0x6C:
+                data = b"".join(v.to_bytes(4, "little") for v in payload)
+                out.append((data[0] if payload else value >> 8 & 0xFF, data[1:3] if payload else b""))
+                payload = []
+        return out
+
+    def test_restart_sends_the_level_just_before_display_on(self):
+        cpu, _ = self.machine(instructions_per_tick=400)
+        self.request(cpu, 150_000)
+        cpu.xdata.log.clear()
+        cpu.call(self.labels["restart"], 40_000_000)
+        codes = self.restart_codes(cpu)
+        level = ocm_patch.brightness_table()[150_000 >> 9]
+        self.assertEqual(codes[-2:], [(0x51, level.to_bytes(2, "big")), (0x29, b"")])
+        writes = [(r & 0xFF, v) for _, r, v in self.registers(cpu.xdata.log)]
+        video = len(writes) - 1 - next(i for i, w in enumerate(reversed(writes[:-2])) if w == (0x34, 0)) - 2
+        self.assertLess(video, writes.index((0x6C, 0x2905)))       # after video restarts
+        self.assertEqual(cpu.xdata[ocm_patch.RESTARTS], 1)
+
+    def test_restart_without_a_level_is_exactly_fix_v1(self):
+        cpu, _ = self.machine(instructions_per_tick=400)
+        cpu.call(self.labels["restart"], 40_000_000)
+        ours = [(r, v) for _, r, v in self.registers(cpu.xdata.log) if r & 0xFF in (0x04, 0x34, 0x6C, 0x70)]
+        v1 = FastPanelRestart("test_needs_panel_restart")
+        FastPanelRestart.setUpClass()
+        other, _ = v1.machine(instructions_per_tick=400)
+        other.call(FastPanelRestart.labels["restart"], 40_000_000)
+        theirs = [(r, v) for _, r, v in self.registers(other.xdata.log) if r & 0xFF in (0x04, 0x34, 0x6C, 0x70)]
+        self.assertEqual(ours, theirs)
+
+    def test_stack_with_a_brightness_update(self):
+        cpu, state = self.ready()
+        self.request(cpu, 300_000)
+        self.assertEqual(len(self.run_pass(cpu)), 1)
+        self.assertLessEqual(state["max_sp"], 0xEF + 6)
+        cpu, state = self.machine(instructions_per_tick=400)
+        self.request(cpu, 300_000)
+        cpu.call(self.labels["restart"], 40_000_000)
+        self.assertLessEqual(state["max_sp"], 0xEF + 4)
+
+    def init(self, advertise):
+        image = ocm_patch.build(self.stock, panel_restart=True, fast_restart=True,
+                                native_brightness=True, advertise_oled=advertise)
+        data = bytes(image.data)
+        self.assertEqual(data[ocm_patch.INIT_CALL], 0x12)
+        cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = bytearray(b"\xa5" * 0x10000)                   # unknown RAM at power-up
+        cpu.call(data[ocm_patch.INIT_CALL + 1] << 8 | data[ocm_patch.INIT_CALL + 2], 10_000)
+        return cpu
+
+    def test_start_up_clears_levels_and_only_advertises_when_asked(self):
+        for advertise in (False, True):
+            with self.subTest(advertise=advertise):
+                cpu = self.init(advertise)
+                self.assertEqual(bytes(cpu.xdata[0x1320:0x132F]), bytes(15))
+                self.assertEqual(cpu.xdata[0x132F], 0xA5)           # panel-enable register untouched
+                self.assertEqual(cpu.xdata[0x131F], 0xA5)
+                self.assertEqual(cpu.xdata[ocm_patch.SINK_CAP], 0x13 if advertise else 0xA5)
+                self.assertEqual(cpu.xdata[0x5010], 0xFF)           # the stock routine still ran
+                # Galileo's zones 2 and 3 (0x300-0x33F); everything else on the page untouched
+                self.assertEqual([cpu.xdata[a] for a in (0x3190, 0x3194, 0x3198, 0x319C)], [0x18, 0, 0x19, 0])
+                changed = {a for a in range(0x3100, 0x3200) if cpu.xdata[a] != 0xA5}
+                self.assertEqual(changed, {0x3190, 0x3194, 0x3198, 0x319C})
+
+    def test_advertising_comes_before_waiting_for_the_ec(self):
+        # 0x2046 is the loop that waits for the EC's table (HPD rises after it)
+        self.assertLess(ocm_patch.INIT_CALL, 0x2046)
+        self.assertEqual(self.stock[0x2046:0x2049], b"\x90\x0a\x3c")
+
+    def test_option_dependencies(self):
+        for options in ({"native_brightness": True}, {"panel_restart": True, "advertise_oled": True}):
+            with self.subTest(options), self.assertRaises(ocm_patch.PatchError):
+                ocm_patch.build(self.stock, **options)
+
+    # The inherited table tests describe restarts without a level record.
+    def test_table_is_the_proven_sequence_with_display_on_moved(self):
+        plain = ocm_patch.restart_records(True)
+        records = ocm_patch.restart_records(True, True)
+        self.assertEqual([r for r in records if r[0] != ocm_patch.BL_RECORD], plain)
+        self.assertEqual(records[-2:], [(ocm_patch.BL_RECORD, 0), ocm_patch.DISPLAY_ON])
+
+
+@unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
+class FollowPanelEnable(NativeBrightness):
+    """Every earlier test again with --follow-panel-enable, plus replays of
+    the Deck's own timing (watch-20261129-220211.log)."""
+
+    RESTART_TICKS = 252
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.e2 = (cls.data, cls.labels)
+        image = ocm_patch.Image(cls.stock)
+        cls.labels = ocm_patch.patch_panel_restart(image, True, True, True)
+        cls.data = image.finish()
+
+    def machine(self, *args, **kwargs):
+        cpu, state = super().machine(*args, **kwargs)
+        cpu.xdata[ocm_patch.PANEL_ENABLE] = 1               # what start-up sets
+        cpu.xdata.log.clear()
+        return cpu, state
+
+    def replay(self, events, end_ms, firmware=None):
+        """Run the main loop through timed events. A restart blocks the loop for
+        RESTART_TICKS, as on the Deck: the driver's register writes still land
+        during it, but the firmware only sees "video stable" afterwards.
+        Returns restarts as (start ms, end ms, reason)."""
+        saved = self.data, self.labels
+        if firmware:
+            self.data, self.labels = firmware
+        try:
+            cpu, state = self.machine()
+            cpu.on_instruction = None
+            cpu.hooks[ocm_patch.MAIN_LOOP_TARGET] = lambda c: None
+            restarts, stable, queue = [], [], sorted(events, key=lambda e: e[0])
+
+            def apply_until(ticks):
+                while queue and queue[0][0] / 1.13 <= ticks:
+                    ms, kind = queue.pop(0)
+                    if kind == "stable":
+                        stable.append(ms)
+                    else:
+                        address, value = {"on": (ocm_patch.PANEL_ENABLE, 1), "off": (ocm_patch.PANEL_ENABLE, 0),
+                                          "ec-start": (0xC034, 1), "ec-end": (0xC034, 0)}[kind]
+                        cpu.xdata[address] = value
+
+            def restart(c):
+                begin = state["ticks"]
+                state["ticks"] += self.RESTART_TICKS
+                apply_until(state["ticks"])
+                restarts.append((begin * 1.13, state["ticks"] * 1.13, c.xdata[ocm_patch.REASON]))
+                # the real restart folds its ticks into the counter as it waits
+                count = c.xdata[ocm_patch.TICK_COUNTER] | c.xdata[ocm_patch.TICK_COUNTER + 1] << 8
+                count = (count + self.RESTART_TICKS) & 0xFFFF
+                c.xdata[ocm_patch.TICK_COUNTER], c.xdata[ocm_patch.TICK_COUNTER + 1] = count & 0xFF, count >> 8
+                c.iram[ocm_patch.TICK_RAW] = c.iram[ocm_patch.TICK_SEEN] = state["ticks"] & 0xFF
+            cpu.hooks[self.labels["restart"]] = restart
+            while state["ticks"] * 1.13 < end_ms:
+                state["ticks"] += 1
+                apply_until(state["ticks"])
+                cpu.iram[ocm_patch.TICK_RAW] = state["ticks"] & 0xFF
+                while stable:
+                    stable.pop()
+                    cpu.call(self.labels["vs_hook"], 10_000)
+                cpu.call(self.labels["loop_hook"], 100_000)
+            self.final_state = cpu.xdata[ocm_patch.STATE]
+            return restarts
+        finally:
+            self.data, self.labels = saved
+
+    @staticmethod
+    def desktop_switch(second_stable):
+        # ms from the recording's 29.6 s; the first "stable" is when A1 was seen
+        return [(131, "off"), (1443, "on"), (1493, "off"), (1535, "stable"), (1985, "on"),
+                (second_stable, "stable")]
+
+    def test_recorded_desktop_switch_fails_on_e2_and_recovers_now(self):
+        # 252 ticks: normal restart. 292: level and display-on both wait 20
+        # ticks for FIFOs that can't empty without video. 340: margin.
+        failed_on_e2 = 0
+        for ticks in (252, 292, 340):
+            self.RESTART_TICKS = ticks
+            for second in range(2050, 2901, 50):
+                with self.subTest(restart_ticks=ticks, second_stable=second):
+                    events = self.desktop_switch(second)
+                    old = self.replay(events, 6000, self.e2)
+                    self.assertLess(old[0][0], 1985)         # E2 always restarts for the dead video
+                    cooldown_ends = old[0][1] + ocm_patch.COOLDOWN_MS * 1.13
+                    if second < cooldown_ends - 5:
+                        self.assertEqual(len(old), 1)        # E2 ignores the second video: black
+                        failed_on_e2 += 1
+                    elif second > cooldown_ends + 5:
+                        self.assertEqual(len(old), 2)        # after its cooldown E2 does recover
+                    ours = self.replay(events, 6000)
+                    self.assertEqual(len(ours), 1)           # exactly one, for the second video
+                    start, _, reason = ours[0]               # (2050-2604 ms is what the recording allows)
+                    self.assertGreaterEqual(start, second + 100)
+                    self.assertEqual((reason, self.final_state), (1, 0))
+        self.assertGreater(failed_on_e2, 25)                 # the replay really reproduces the fault
+
+    def test_video_later_than_the_fallback_still_gets_its_own_restart(self):
+        # Later than anything recorded: before, during and after the fallback restart.
+        fallback = 1985 + ocm_patch.FOLLOW_MS * 1.13
+        for ticks in (252, 340):
+            self.RESTART_TICKS = ticks
+            for second in range(int(fallback) - 60, int(fallback) + 1500, 40):
+                with self.subTest(restart_ticks=ticks, second_stable=second):
+                    ours = self.replay(self.desktop_switch(second), 9000)
+                    self.assertGreaterEqual(ours[-1][0], second)
+                    self.assertLessEqual(len(ours), 2)       # no loop
+                    self.assertEqual(self.final_state, 0)
+
+    def test_a_restart_that_causes_video_stable_cannot_loop(self):
+        # Worst case: every restart makes the bridge report "video stable" again.
+        for events in ([(100, "stable")], [(100, "off"), (700, "stable"), (760, "on")]):
+            first = self.replay(events, 12_000)
+            echoes = [(end + 20, "stable") for _, end, _ in first]
+            second = self.replay(events + echoes, 12_000)
+            echoes = [(end + 20, "stable") for _, end, _ in second]
+            final = self.replay(events + echoes, 12_000)
+            self.assertLessEqual(len(final), 2)
+            self.assertEqual(self.final_state, 0)
+
+    def test_ordinary_switch_is_as_quick_as_before(self):
+        for gap in (50, 100, 300):                           # panel enabled before "stable"
+            events = [(100, "off"), (700, "on"), (700 + gap, "stable")]
+            old, ours = self.replay(events, 4000, self.e2), self.replay(events, 4000)
+            self.assertEqual(len(ours), 1)
+            self.assertAlmostEqual(ours[0][0], old[0][0], delta=3)
+
+    def test_enable_after_stable_still_restarts_once(self):
+        ours = self.replay([(100, "off"), (700, "stable"), (760, "on")], 5000)
+        self.assertEqual([r[2] for r in ours], [3])          # fallback, about 1.1 s after "on"
+        self.assertTrue(760 + 1100 <= ours[0][0] <= 760 + 1160)
+        self.assertEqual(self.final_state, 0)
+
+    def test_off_during_a_restart_or_cooldown_gets_another_restart(self):
+        for off in (250, 400, 500, 700, 950):                # restart runs about 213-498 ms, then cooldown
+            with self.subTest(off=off):
+                events = [(100, "stable"), (off, "off"), (off + 500, "on"), (off + 600, "stable")]
+                ours = self.replay(events, 6000)
+                self.assertEqual(len(ours), 2)
+                self.assertGreater(ours[-1][0], off + 600)
+                self.assertEqual(self.final_state, 0)
+
+    def test_repeated_off_and_on_ends_with_a_good_restart(self):
+        events, t = [], 100
+        for _ in range(6):
+            events += [(t, "off"), (t + 450, "on"), (t + 540, "stable")]
+            t += 620
+        ours = self.replay(events, t + 4000)
+        last_stable = max(ms for ms, kind in events if kind == "stable")
+        self.assertGreater(ours[-1][0], last_stable)
+        for begin, end, _ in ours[-1:]:
+            self.assertFalse([e for e in events if e[1] == "off" and begin <= e[0] <= end])
+        self.assertEqual(self.final_state, 0)
+
+    def test_never_starts_a_restart_while_the_panel_is_off(self):
+        ours = self.replay([(100, "off"), (200, "stable"), (900, "stable")], 20_000)
+        self.assertEqual(ours, [])
+        self.assertEqual(self.final_state, 0xA5)             # still waiting
+        ours = self.replay([(100, "off"), (200, "stable"), (15_000, "on"), (15_100, "stable")], 18_000)
+        self.assertEqual(len(ours), 1)
+        self.assertGreater(ours[0][0], 15_100)
+
+    def test_restart_never_triggers_itself(self):
+        ours = self.replay([(100, "stable")], 30_000)
+        self.assertEqual(len(ours), 1)
+        self.assertEqual(self.final_state, 0)
+
+    def test_boot_without_the_driver_signal_is_unchanged(self):
+        events = [(100, "stable"), (130, "ec-start"), (220, "ec-end")]
+        old, ours = self.replay(events, 4000, self.e2), self.replay(events, 4000)
+        self.assertEqual(len(ours), 1)
+        self.assertEqual(ours[0][2], 2)                      # after the EC's own init
+        self.assertAlmostEqual(ours[0][0], old[0][0], delta=3)
+
+    def test_wake_with_the_panel_off_waits_for_the_ec_and_the_driver(self):
+        # the driver has the panel off while the EC sets it up
+        events = [(50, "off"), (100, "stable"), (130, "ec-start"), (220, "ec-end"), (900, "on")]
+        ours = self.replay(events, 5000)
+        self.assertEqual(len(ours), 1)
+        self.assertGreater(ours[0][0], 900)
+        self.assertEqual(self.final_state, 0)
+
+    def test_start_up_sets_panel_enable_only_with_the_option(self):
+        for follow in (False, True):
+            image = ocm_patch.build(self.stock, panel_restart=True, fast_restart=True, native_brightness=True,
+                                    advertise_oled=True, follow_panel_enable=follow)
+            data = bytes(image.data)
+            cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+            cpu.sfr[0x81] = 0xEF
+            cpu.xdata = bytearray(b"\xa5" * 0x10000)
+            cpu.call(data[ocm_patch.INIT_CALL + 1] << 8 | data[ocm_patch.INIT_CALL + 2], 10_000)
+            self.assertEqual(cpu.xdata[ocm_patch.PANEL_ENABLE], 1 if follow else 0xA5)
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, panel_restart=True, native_brightness=True, follow_panel_enable=True)
+
+
+@unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
 class DphyExperiments(unittest.TestCase):
     """--stop-wait / --clock-noncontinuous: run the real DSI set-up (0x0103)
     and DSI reset (0x2AF3) on the emulator and check what they write."""

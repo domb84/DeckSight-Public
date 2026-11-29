@@ -52,6 +52,7 @@ class RoundTrip(unittest.TestCase):
             self.assertEqual((insn.flow, insn.targets), (flow, targets), raw.hex())
 
 FIX_V1_SHA256 = "c4cd7ba27c5ce8fd19131a23525ccf396271832b3dbf03ae9687a56de0db54dc"   # fix4, as tested on the Deck
+FIX_V2_SHA256 = "0eadeed18b6580e17e10044a25d5e09e54909f96ae6c6e108c170c0505f51998"   # 0xE3, as flashed on the Deck
 
 
 @unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
@@ -89,6 +90,12 @@ class StockSource(unittest.TestCase):
         rebuilt = ocm_source.assemble(self.source)
         image = ocm_patch.build(rebuilt, version_build=0xDE, panel_restart=True, fast_restart=True)
         self.assertEqual(hashlib.sha256(bytes(image.data)).hexdigest(), FIX_V1_SHA256)
+
+    def test_fix_v2_from_source(self):
+        rebuilt = ocm_source.assemble(self.source)
+        image = ocm_patch.build(rebuilt, version_build=0xE3, panel_restart=True, fast_restart=True,
+                                native_brightness=True, advertise_oled=True, follow_panel_enable=True)
+        self.assertEqual(hashlib.sha256(bytes(image.data)).hexdigest(), FIX_V2_SHA256)
 
 
 if __name__ == "__main__":

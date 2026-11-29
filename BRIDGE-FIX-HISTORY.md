@@ -1,8 +1,9 @@
-# How we got to Fix v1
+# How we got to Fix v1 and Fix v2
 
-Fix v1 is our fourth bridge firmware fix, called **fix4** in the technical
-notes. It uses build byte `0xDE`. To install it, follow
-[BRIDGE-FIX.md](BRIDGE-FIX.md). All hardware tests were on one Deck.
+**Fix v1** (build `0xDE`, called **fix4** in the technical notes) fixes the
+colour fault by restarting the panel. **Fix v2** (build `0xE3`) adds native
+brightness and makes the restart follow the driver's panel signal. To install
+either one, follow [BRIDGE-FIX.md](BRIDGE-FIX.md). All hardware tests were on one Deck.
 
 ## 1. Finding the trigger
 
@@ -111,19 +112,89 @@ results were 1 OK, 2 cross-feed and 6 static, but a bad state can persist. That
 makes it **one new fault**, not eight, and doesn't show whether `0xDD` was worse
 than stock.
 
-**Don't flash these experimental images.** Fix v1 doesn't use any of their changes.
+**Don't flash these experimental images.** Neither Fix v1 nor Fix v2 uses their changes.
+
+## 6. Fix v2: native brightness
+
+### Replacing the brightness service
+
+The LCD Deck uses a PWM signal to control its backlight. An OLED has no
+backlight, so `decksight-brightnessctrl` checked Linux's brightness setting
+five times a second and sent it to the panel through the EC.
+
+On Valve's OLED Deck, the bridge tells the AMD driver that it's an OLED. The
+driver sends brightness levels over AUX, and the bridge turns them into the
+panel's brightness command. We found this in Valve's bridge firmware and ran
+that code in an emulator. We used the same method, but not Valve's code or
+brightness levels, which are for different panels.
+
+### Making the registers writable
+
+A test on Fix v1 showed that we could read the brightness registers, but a
+write to the first one failed. Stock sets up two "floating DPCD zones". Valve
+sets up the same two and six more, and two of those cover the brightness
+registers. Setting those two **temporarily, without flashing**, made all the
+test writes work. Our first two brightness images didn't set them up, so they
+were replaced before anyone flashed them.
+
+### Test builds
+
+| Build | What changed from the previous build | Result on the Deck |
+|---|---|---|
+| `0xDF`, `0xE0` | First brightness builds, without the two zones | **Never flashed. Don't use them** |
+| `0xE1` | The bridge sets brightness, but doesn't tell the driver | Four manual levels worked. At 30%, 10/10 refresh changes were OK, with no brightness changes or flashes. It woke brighter, as expected, because nothing resent the level |
+| `0xE2` | Told the driver that this is an OLED | The driver switched to native brightness (`max_brightness` went from 65535 to 496000) and Game Mode worked. **Every switch to Desktop Mode left the screen black until the Deck slept and woke** |
+| **`0xE3` = Fix v2** | Follows the driver's panel signal | **The user reports that the black screen is fixed** |
+
+### The black screen
+
+A read-only recording on `0xE2` showed that, when Desktop Mode started, the
+driver turned the panel signal (DPCD `0x32F`) **on, off about 50 ms later, then
+on again about half a second after that**. Our restart ran for the first video
+signal while it was going away. The second arrived during the cooldown, when
+new video was ignored, so nothing set the panel up for it. The display-on
+command was probably lost, but the recording couldn't show that. Fix v1's
+restart has the same weakness, although this exact sequence was only recorded
+on `0xE2`.
+
+Fix v2 doesn't start a restart while the signal is off. If the signal turns off
+during or after a restart, it waits for the next video signal. If no new video
+is reported, it uses a backup restart.
+
+Replaying the recording in an emulator reproduced the missed restart with
+`0xE2`. **It also found a bug in our first version of the fix.** Its backup
+restart could run too soon and then ignore late video. We fixed that before
+building the `0xE3` image. `0xE3` recovered at every video arrival time we
+tested. We didn't record it on the Deck, so its new steps haven't been observed
+on hardware.
+
+### Fix v2 testing
+
+After `0xE3` was flashed, the user reported that the black screen was fixed. The
+system log up to 22:28 shows one Game Mode to Desktop Mode switch, with no sleep
+or amdgpu errors after it. **A 20-change refresh test ended after two changes**:
+one was OK and the other wasn't rated. Both this run and an earlier short one on
+`0xE2` included `g` keypresses, which the test ignores. We don't know what they
+meant, so we haven't counted them as results. Repeated mode switches, sleep/wake,
+cold boots, idle screen-off and long-term use still need testing on Fix v2.
 
 ## What's next
 
-Fix v1 repairs the fault but doesn't prevent it. Possible next steps are to
-keep the screen black for the whole restart or put the panel to sleep before
-the DSI reset. Neither has been built. Seamless switching is a separate
-problem, because the video would have to keep running.
+Fix v2 repairs the colour fault but doesn't prevent it. In all three changes in
+the `0xE2` recording, the panel signal turned off about 0.1-0.15 seconds
+**before** the connection dropped. That might be enough warning to put the
+panel to sleep before the DSI reset, as Valve's firmware appears to do. The
+next steps are to measure the timing more precisely and test that separately.
+Seamless switching is a different problem, because the video would have to keep
+running.
 
 ## Technical details
 
+- **Fix v2 SHA-256:** `0eadeed18b6580e17e10044a25d5e09e54909f96ae6c6e108c170c0505f51998`
+- **Fix v2 build options:** `--version-build 0xE3 --panel-restart --fast-restart
+  --native-brightness --advertise-oled --follow-panel-enable`
 - **Fix v1 SHA-256:** `c4cd7ba27c5ce8fd19131a23525ccf396271832b3dbf03ae9687a56de0db54dc`
-- **Build options:** `--version-build 0xDE --panel-restart --fast-restart`
+- **Fix v1 build options:** `--version-build 0xDE --panel-restart --fast-restart`
 - **fix3:** use `--version-build 0xD9 --panel-restart`. It still builds to
   `fc2896e35b158d2612f7420c30c37f4e4366cdd777371c8f16190ac70e1a771f`.
 - **More detail:** [BRIDGE-FIRMWARE.md](BRIDGE-FIRMWARE.md) covers the code and
