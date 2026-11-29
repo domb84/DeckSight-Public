@@ -1,8 +1,11 @@
 # Updating the ANX bridge firmware ourselves — feasibility
 
 Static reverse engineering of the stock LCD BIOS (F7A0133), DeckSight r04, the
-OLED Deck's BIOS (Galileo F7G0112) and their EC firmware. **Nothing here has
-been run on hardware.** Addresses are in the files named; helper scripts live
+OLED Deck's BIOS (Galileo F7G0112) and their EC firmware, followed by the
+hardware test log. **The released fix is Fix v1 (fix4, `0xDE`)**: see
+[BRIDGE-FIX.md](BRIDGE-FIX.md) to flash it and
+[BRIDGE-FIX-HISTORY.md](BRIDGE-FIX-HISTORY.md) for a summary. Sections say what
+was tested on hardware; the early feasibility sections are static analysis. Addresses are in the files named; helper scripts live
 in `~/Dev/rea-work/` (not in the repo).
 
 ## Summary
@@ -318,6 +321,40 @@ Waits ≈ 360 ms per restart instead of ≈ 1.4 s.
 the restart blink is much shorter. Sleep/wake fine. The boot service is not
 needed with this firmware (it was disabled for all fix tests).
 
+## fix4 = Fix v1: shorter blink (`--fast-restart`)
+
+`ocm-v1.06.DE-fix4.bin` (`c4cd7ba2…`; build with `--version-build 0xDE
+--panel-restart --fast-restart`). It differs from fix3 by three wait values
+(plus the version byte and CRC), and the fix3 build is unchanged.
+
+| Emulated with 1.13 ms ticks | fix3 | fix4 |
+|---|---|---|
+| Settle after `VIDEO_STABLE` (ticks) | 250 | 100 |
+| Wait after display-off / sleep-in (ticks) | 64 / 150 | 20 / 108 |
+| Display-off to display-on | 380 ms | 282 ms |
+| `VIDEO_STABLE` to display-on | 662 ms | 396 ms |
+
+- Excludes any blank time before the bridge reports `VIDEO_STABLE`.
+- fix4 sleep-in to sleep-out: 124 ms (at least 120 needed). Sleep-out to
+  display-on: 134 ms. The 60 ms sleep-out wait (Linux: 120) and the 40 ms
+  wait before display-on are unchanged.
+- The EC starts its own panel init 29 ms after `VIDEO_STABLE` in the emulator;
+  the settle is 113 ms. If the EC takes longer than that on hardware, the two
+  sequences could overlap, so test boot and sleep/wake.
+- A DSI reset during a restart or its cooldown still does not trigger another
+  restart. The shorter settle makes a late second reset more likely to land
+  there, so test for faults that remain.
+
+### fix4 on hardware (2026-11-29)
+
+`0x99 = 0xde`, ready `f2`. With the fix on, `drm_modecycle -n 40 --settle 2
+--cleared` (`20261129-201027.jsonl`) gave **38 ok, 2 cleared, 0 bad**.
+`fix-status` went from 3 to 44 restarts (40 switches plus, most likely, the
+return to the desktop), and the last reason was a mode change. The user
+reported several sleep/wake cycles as fine (number not recorded). Repeated
+cold boots were not tested separately. Blink times are emulated, not measured.
+Released as **Fix v1**.
+
 ## Preventing the fault instead of correcting it: D-PHY experiments
 
 The restart can't be invisible (sleep-in/out needs ≥ 120 ms), and no readable
@@ -402,6 +439,60 @@ reachability), so the tick waits always run with the timer ticking; the
 patched reset never goes deeper on the stack than the stock one; write order,
 hold time and bounded wait are emulator-tested.
 
+### Hardware results (2026-11-29): neither image prevents the fault
+
+| image | contents (plus fix3's restart) | result |
+|---|---|---|
+| `DC` | burst, stop-wait `0x20`, clean reset, **non-continuous clock** | no picture on the OLED (Game Mode and desktop) |
+| `DD` (`5af7298e…`) | the same with the **continuous** clock | picture fine; restart off: cross-feed on switch 2 |
+
+- The only functional difference between DC and DD is `LPCLK_CTRL` 3 → 1
+  (`0x0651`, `0x2BB9`; the version byte and CRC also differ). So in this
+  combination the non-continuous clock caused the blank screen. Why is not
+  known: the panel may need the clock in video mode, or the clock-lane timers
+  may be wrong. `DB` (non-continuous without burst) was never flashed. The
+  Odin 2's use of this clock mode is in command mode, so it isn't evidence for
+  video mode.
+- DD, `fix-off` (`20261129-172226.jsonl`): ok, cross-feed ×2, static ×6, then
+  stopped. Bad states persist, so these are **not 8 independent faults**: the
+  run has 1 onset in 2 switches that started from a good picture. At the
+  baseline onset rate (8/162, about 5 %) at least one in two happens about
+  10 % of the time, so this shows DD does not prevent the fault, **not** that
+  it is worse. Why cross-feed became static is unknown.
+- Use onsets, not total bad labels, in any comparison. A single onset is
+  enough to reject prevention.
+- The clean-reset wait was only checked in the emulator. There are no
+  hardware readings showing whether it saw the stop state or timed out. The
+  earlier 5 ms hold (host tool) also failed to prevent faults.
+
+## Galileo vs stock on a video restart (static analysis + emulation, 2026-11-29)
+
+Not tested on a Galileo Deck. The event handlers match almost step for step
+(stock `0x1115`, Galileo `0x2776`): both reset the DSI host on stream stable
+(`0x60C0` bit 0) and on recalculate (`0x22F0` bit 1). Differences:
+
+| | stock | Galileo |
+|---|---|---|
+| Reset | `0x2AF3`: `PWR_UP` 0 -> 1, then rewrites `PHY_RSTZ` and `LPCLK_CTRL` with the values set-up already wrote | `0x5F1C`: `PWR_UP` 0 -> 1 only |
+| Vertical blanking | no update before the stream-stable reset | `0x0026` runs first: if the height read from `0x2080`/`0x2084` (inferred: incoming vtotal) changed, VFP = height - fixed lines, written to `0x0223`/`0x0224` and DSI `VID_VFP_LINES` (`0xC05C`), between setting and clearing `0xA01C` bit 3 |
+| Panel off/on | none | `0x531E` follows DPCD `0x32F` bit 0 (Linux: `DP_SOURCE_BACKLIGHT_ENABLE`) |
+
+- **Vertical blanking** (emulated with 1936 fixed lines): 1956 -> 1998 writes
+  VFP 62; an unchanged height writes nothing. A height below the fixed lines
+  wraps, so a port needs bounds. Live r04 readings keep VFP at 20. This is not
+  needed for the fault: `--same-mode` faulted with both totals at 1956.
+- **Panel off/on** (emulated): clearing the bit sends `28`, `10`, a `0x78` delay
+  argument, then command mode. Setting it, with DPCD `0x205` == 3 and the stream
+  stable, sends `11`, the Samsung init, video mode, brightness, then `29`.
+  Linux v6.12 `dce110_blank_stream` normally turns the eDP backlight off, which
+  writes `0x32F` on sinks that report OLED/AUX backlight. Valve's kernel and
+  Galileo's actual refresh-change path have not been checked.
+  **This corrects the earlier claim that the Galileo OCM runs its panel init
+  only at start-up.** (Only the Samsung path through `0x531E` was emulated.)
+- **The extra reset writes are a weak lead.** The host tool's reset is also
+  `PWR_UP` only and still faulted (2/54), though it also switches through
+  command mode. Copying `0x5F1C` alone is therefore unlikely to be the fix.
+
 ## Open questions before writing anything to the bridge
 
 1. Does the EC mailbox keep working while `0x03F9` bit 2 is set and the
@@ -423,8 +514,8 @@ hold time and bounded wait are emulator-tested.
   matching the BIOS copy's header `01 06 04` (version only, not a byte compare).
 - The EC's ready check reads bridge `0x01:0x05`; live value `0xF2`. Live
   `0x01:0x01..0x05` = `00 00 03 00 f2`. A custom image must keep setting it.
-- What schedules Galileo's panel init: its **start-up path** (`2A31` →
-  wait for `0x0A3C` bit 4 → `5FBE`), not every video restart. On host
+- What schedules Galileo's panel init: **corrected above**; `0x531E` can run it
+  each time DPCD `0x32F` bit 0 is set again, as well as any start-up path. On host
   power-down it sends `0x28`; on power-up it resets the DSI host and notifies
   the EC. Our stock OCM has the same `SET_POWER` monitor but sends the panel
   nothing (zero DSI packet-register references vs 124 in Galileo's).

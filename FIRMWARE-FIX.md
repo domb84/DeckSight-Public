@@ -175,6 +175,10 @@ matches our finding that a reliable start needs both a fresh init and a reset.
 The software service already performs both. A closer imitation of Galileo
 would also send display-off/sleep-in before the restart and display-on last.
 
+**Update 2026-11-29:** Galileo's panel off/on sequence follows DPCD `0x32F`
+(backlight enable) through `0x531E`. See "Galileo vs stock on a video restart"
+in BRIDGE-FIRMWARE.md, which replaces the trigger described here.
+
 This is static analysis and emulation, not hardware testing. The `0x1600` =
 SET_POWER mapping and the exact event that reaches `5FBE` are inferred.
 

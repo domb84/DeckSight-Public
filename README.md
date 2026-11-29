@@ -1,9 +1,9 @@
 # DeckSight-Public
  DeckSight BIOS and utillities
 
-> **Colour shift / green cast fix:** a community fix in the display bridge's
-> firmware, with flashing and roll-back instructions, is in
-> [BRIDGE-FIX.md](BRIDGE-FIX.md). Background: [README2.md](README2.md).
+> **Colour shift / green cast fix (Fix v1):** a community fix in the display
+> bridge's firmware. Flashing and roll-back steps: [BRIDGE-FIX.md](BRIDGE-FIX.md).
+> How we got there: [BRIDGE-FIX-HISTORY.md](BRIDGE-FIX-HISTORY.md). Background: [README2.md](README2.md).
  
 ## Preferred Method
 - Go to https://www.shadetechnik.com/decksight-bios-inst, download the DeckSight.desktop.download file and follow the instructions. That is a downloader script that will automate the process of downloading the

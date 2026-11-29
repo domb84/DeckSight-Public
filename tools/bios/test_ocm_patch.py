@@ -196,12 +196,15 @@ class _LoggedXdata(bytearray):
 class PanelRestart(unittest.TestCase):
     """--panel-restart on the emulator, with a simulated Timer 0 interrupt."""
 
+    FAST = False
+    SETTLE_MS = ocm_patch.SETTLE_MS
+
     @classmethod
     def setUpClass(cls):
         with open(STOCK, "rb") as f:
             stock = f.read()
         image = ocm_patch.Image(stock)
-        cls.labels = ocm_patch.patch_panel_restart(image)
+        cls.labels = ocm_patch.patch_panel_restart(image, cls.FAST)
         cls.data = image.finish()
 
     def machine(self, instructions_per_tick=40, ignore=()):
@@ -240,7 +243,9 @@ class PanelRestart(unittest.TestCase):
         proven = [(s[1], s[2]) if s[0] == "write" else (0xAA, round(s[1] * 1000))
                   for s in tool.steps("panel", host_reset=True)]
         self.assertEqual(ocm_patch.proven_records(), proven)
-        records = ocm_patch.restart_records()
+        records = ocm_patch.restart_records(self.FAST)
+        if self.FAST:                  # only these two waits differ
+            proven = [(r, {64: 20, 150: 108}.get(v, v)) if r == 0xAA else (r, v) for r, v in proven]
         on = ocm_patch.DISPLAY_ON
         # the only change: display-on removed from inside the init, appended after video + a delay
         self.assertEqual(records[:-2], [r for r in proven if r != on])
@@ -253,7 +258,7 @@ class PanelRestart(unittest.TestCase):
         cpu, state = self.machine()
         cpu.call(self.labels["restart"], 20_000_000)
         writes = self.registers(cpu.xdata.log)
-        records = ocm_patch.restart_records()
+        records = ocm_patch.restart_records(self.FAST)
         expected = [r for r in records if r[0] != 0xAA] + [(0x34, 0), (0x04, 1)]
         self.assertEqual([(r, v) for _, r, v in writes], expected)
         # every stated delay lasted at least DELAY_SCALE ticks per ms
@@ -318,10 +323,10 @@ class PanelRestart(unittest.TestCase):
         self.run_loop(cpu, state, 2)                                # start the counters
         armed_at = state["ticks"]
         self.arm(cpu)
-        restarts = self.run_loop(cpu, state, self.passes(ocm_patch.SETTLE_MS))
+        restarts = self.run_loop(cpu, state, self.passes(self.SETTLE_MS))
         self.assertEqual(len(restarts), 1)
         at, reason = restarts[0]
-        settle = ocm_patch.SETTLE_MS * ocm_patch.DELAY_SCALE
+        settle = self.SETTLE_MS * ocm_patch.DELAY_SCALE
         self.assertTrue(settle <= at - armed_at <= settle + 2 * self.STEP)
         self.assertEqual(reason, 0x01)
         self.assertEqual(cpu.xdata[ocm_patch.STATE], 0xA4)          # cooling down
@@ -361,11 +366,11 @@ class PanelRestart(unittest.TestCase):
         cpu, state = self.machine()
         self.run_loop(cpu, state, 2)
         self.arm(cpu)
-        restarts = self.run_loop(cpu, state, self.passes(ocm_patch.SETTLE_MS))
+        restarts = self.run_loop(cpu, state, self.passes(self.SETTLE_MS))
         self.assertEqual(len(restarts), 1)
         self.arm(cpu)                                               # e.g. caused by the restart itself
         self.assertEqual(cpu.xdata[ocm_patch.STATE], 0xA4)
-        self.run_loop(cpu, state, self.passes(ocm_patch.COOLDOWN_MS) + self.passes(ocm_patch.SETTLE_MS),
+        self.run_loop(cpu, state, self.passes(ocm_patch.COOLDOWN_MS) + self.passes(self.SETTLE_MS),
                       restarts=restarts)
         self.assertEqual(len(restarts), 1)                          # the arm during cooldown was ignored
 
@@ -382,7 +387,7 @@ class PanelRestart(unittest.TestCase):
         # arm, then move the 16-bit tick counter past the settle deadline (one
         # pass can only fold up to 255 ticks) and run one pass for real
         self.arm(cpu)
-        later = ocm_patch.SETTLE_MS * ocm_patch.DELAY_SCALE + 1
+        later = self.SETTLE_MS * ocm_patch.DELAY_SCALE + 1
         cpu.xdata[ocm_patch.TICK_COUNTER], cpu.xdata[ocm_patch.TICK_COUNTER + 1] = later & 0xFF, later >> 8
         cpu.iram[ocm_patch.TICK_SEEN] = cpu.iram[ocm_patch.TICK_RAW]
         cpu.xdata.log.clear()
@@ -390,6 +395,42 @@ class PanelRestart(unittest.TestCase):
         self.assertEqual(cpu.xdata[ocm_patch.RESTARTS], 1)
         self.assertLessEqual(state["max_sp"], 0xEF + 6)             # hook + restart + wait_tick
 
+
+@unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
+class FastPanelRestart(PanelRestart):
+    """Every --panel-restart test again with --fast-restart (fix4)."""
+    FAST = True
+    SETTLE_MS = ocm_patch.FAST_SETTLE_MS
+
+    def test_sleep_and_total_times(self):
+        cpu, _ = self.machine(instructions_per_tick=400)    # 40 exaggerates code time
+        cpu.call(self.labels["restart"], 20_000_000)
+        writes = self.registers(cpu.xdata.log)
+        at = {}
+        payload = None
+        for ticks, register, value in writes:
+            if register == 0x70:
+                payload = value
+            elif register == 0x6C:
+                code = payload if payload is not None and value == 0x0139 else value >> 8 & 0xFF
+                at.setdefault(code, ticks)
+                payload = None
+        tick_ms = 1.13
+        self.assertGreaterEqual((at[0x11] - at[0x10]) * tick_ms, 120)   # sleep-in -> sleep-out
+        self.assertGreaterEqual((at[0x29] - at[0x11]) * tick_ms, 120)   # sleep-out -> display-on
+        black = (at[0x29] - at[0x28]) * tick_ms
+        self.assertLess(black, 300)
+        self.assertLess(black + self.SETTLE_MS * tick_ms, 400)
+        print(f"\n  fix4: black {black:.0f} ms, stable video to display-on "
+              f"{black + self.SETTLE_MS * tick_ms:.0f} ms, sleep-in to sleep-out "
+              f"{(at[0x11] - at[0x10]) * tick_ms:.0f} ms, sleep-out to display-on "
+              f"{(at[0x29] - at[0x11]) * tick_ms:.0f} ms")
+
+    def test_needs_panel_restart(self):
+        with open(STOCK, "rb") as f:
+            stock = f.read()
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(stock, fast_restart=True)
 
 
 @unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
