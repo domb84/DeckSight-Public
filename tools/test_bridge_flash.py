@@ -235,6 +235,27 @@ class CommandLine(unittest.TestCase):
                             sys.stdout = saved
                 self.assertEqual(raised.exception.code, 0)
 
+    def test_restore_picks_the_newest_stock_backup(self):
+        import tempfile
+        if not os.path.exists(IMAGES["stock"]):
+            self.skipTest("stock image not present")
+        stock = tool.read_file(IMAGES["stock"])
+        with tempfile.TemporaryDirectory() as home:
+            folder = os.path.join(home, "decksight-bridge")
+            os.makedirs(folder)
+            older, fix = (os.path.join(folder, f"bridge-flash-01000-09000-{n}.bin") for n in ("1", "2"))
+            with open(older, "wb") as f:
+                f.write(stock)
+            with open(fix, "wb") as f:                      # newer, but not stock: must be skipped
+                f.write(image_with_crc(4))
+            os.utime(older, (1, 1))
+            saved = tool.owner
+            tool.owner = lambda: (os.getuid(), os.getgid(), home)
+            try:
+                self.assertEqual(tool.stock_backup(), older)
+            finally:
+                tool.owner = saved
+
     def test_check_and_simulated_write(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:

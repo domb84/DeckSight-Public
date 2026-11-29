@@ -123,7 +123,8 @@ FLASH_LIMIT = 0x10000
 CRC_OFFSET = OCM_SIZE - 4
 VERSION_OFFSET = 0x100
 SERVICES = ("decksight-brightnessctrl.service", "decksight-panel.service")
-STOCK_IMAGE = "/home/deck/Dev/rea-work/bios/ocm_stock.bin"
+STOCK_IMAGE = "/home/deck/Dev/rea-work/bios/ocm_stock.bin"   # extracted from the BIOS (developer copy)
+STOCK_SHA256 = "ee18a7cee281ffc31587f989445ad49b16579b64a6519a5c625a39b293aba9cf"   # stock OCM v1.06.04
 SECONDS_PER_OP = 77.5 / (1024 * 14)   # measured: full dump, 14 mailbox ops per chunk
 
 
@@ -829,8 +830,27 @@ def cmd_write(args):
     return run_write(image, recovery=args.recovery)
 
 
+def stock_backup():
+    """Newest backup in ~/decksight-bridge whose contents are the stock v1.06.04
+    image (so a backup taken after flashing a fix is never picked)."""
+    import glob
+    import hashlib
+    _, _, home = owner()
+    for path in sorted(glob.glob(os.path.join(home, "decksight-bridge", "bridge-flash-01000-09000-*.bin")),
+                       key=os.path.getmtime, reverse=True):
+        if hashlib.sha256(read_file(path)).hexdigest() == STOCK_SHA256:
+            return path
+    return None
+
+
 def cmd_restore(args):
-    image = read_file(args.image)
+    path = args.image
+    if path is None:
+        path = STOCK_IMAGE if os.path.exists(STOCK_IMAGE) else stock_backup()
+        if path is None:
+            sys.exit("No stock image found: run 'dump' on the stock bridge first, or pass --image FILE.")
+        print(f"Stock image: {path}")
+    image = read_file(path)
     problems = check_image(image)
     if problems:
         sys.exit("Refusing: " + "; ".join(problems))
@@ -1038,7 +1058,8 @@ def main(argv=None):
     write.set_defaults(func=cmd_write)
 
     restore = sub.add_parser("restore", help="write the stock bridge firmware from the BIOS")
-    restore.add_argument("--image", default=STOCK_IMAGE)
+    restore.add_argument("--image", help="default: the BIOS copy if present, else your newest stock backup "
+                                         "in ~/decksight-bridge")
     restore.add_argument("--simulate", action="store_true", help="run on a simulated bridge only")
     restore.set_defaults(func=cmd_restore)
 
