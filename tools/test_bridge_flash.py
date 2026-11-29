@@ -219,89 +219,84 @@ class Writer(unittest.TestCase):
         self.assertEqual(tool.run_write(self.image, simulate_from=self.before[tool.OCM_BASE:tool.OCM_END]), 0)
 
 
-class I2ecPath(unittest.TestCase):
-    """The BIOS driver's transport, through a simulated SuperIO/D2/EC engine."""
+R04_FD = os.path.join(os.path.dirname(HERE), "bios", "F7A0133_DeckSight_signed_r04.fd")
+
+
+@unittest.skipUnless(os.path.exists(R04_FD), "r04 BIOS image not present")
+class Recovery(unittest.TestCase):
+    """--recovery against the real r04 EC code (tools/test_ec_takeover.py's
+    emulator): a bridge whose firmware never reports ready leaves the EC
+    looping in states 4/5; forcing 0x16 must make the tool's own Mailbox work."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path[:0] = [HERE, os.path.join(HERE, "bios")]
+        import test_ec_takeover as emulator
+        cls.emulator = emulator
+        cls.code = emulator.load_ec_view()
 
     def setUp(self):
-        self.bridge = tool.SimulatedBridge(random_flash(11))
-        self.port = tool.SimulatedPort(self.bridge)
-        self.before = bytes(self.bridge.flash)
-
-    def test_dump(self):
-        transport = tool.I2ecTransport(self.port)
-        try:
-            data = tool.FlashReader(transport).read(tool.OCM_BASE, 0x800)
-        finally:
-            transport.close()
-        self.assertEqual(data, self.before[tool.OCM_BASE:tool.OCM_BASE + 0x800])
-        self.assertFalse(self.port.acquired())
-
-    def test_acquire_and_release_match_the_bios(self):
-        tool.I2ecTransport(self.port).close()
-        self.assertEqual(self.port.ec_writes, [(0x1060, 0x10), (0x1060, 0x80), (0xCE00, 0x01), (0xCC00, 0x80),
-                                               (0xCC00, 0x00), (0xCE00, 0x00), (0x1060, 0x00)])
-
-    def test_write_image(self):
-        image = image_with_crc(5)
-        transport = tool.I2ecTransport(self.port)
-        try:
-            tool.FlashWriter(transport).write_image(image)
-        finally:
-            transport.close()
-        flash = bytes(self.bridge.flash)
-        self.assertEqual(flash[tool.OCM_BASE:tool.OCM_END], image)
-        self.assertEqual(flash[:tool.OCM_BASE], self.before[:tool.OCM_BASE])
-        self.assertFalse(self.port.acquired())
-        self.assertTrue(all(a in tool.EC_WRITABLE for a, _ in self.port.ec_writes))
-
-    def test_ec_address_allowlist(self):
-        ec = tool.I2ec(self.port)
-        for address in (0x1063, 0x0FD2, 0x1600, 0x2000, 0xCEB0, 0xCE0C, 0x0000):
-            with self.subTest(address=hex(address)):
-                with self.assertRaises(PermissionError):
-                    ec.write(address, 0)
-        with self.assertRaises(PermissionError):
-            ec.read(0x1600)
-        self.assertEqual(self.port.ec_writes, [])
-
-    def test_released_after_failure(self):
-        self.port.fail_every = 1          # every transfer fails
-        transport = tool.I2ecTransport(self.port)
-        with self.assertRaises(tool.FlashError):
-            try:
-                tool.FlashReader(transport).read_chunk(0x1000)
-            finally:
-                transport.close()
-        self.assertFalse(self.port.acquired())
-
-    def test_retries_transient_failures(self):
-        self.port.fail_every = 7
-        transport = tool.I2ecTransport(self.port)
-        try:
-            data = tool.FlashReader(transport).read(tool.OCM_BASE, 0x400)
-        finally:
-            transport.close()
-        self.assertEqual(data, self.before[tool.OCM_BASE:tool.OCM_BASE + 0x400])
-
-    def test_recovery_gate(self):
-        saved = tool.service_active
+        self.saved = tool.service_active
         tool.service_active = lambda name: False
-        try:
-            broken = tool.I2ecTransport(tool.SimulatedPort(self.bridge, display_state=0x05))
-            try:
-                with self.assertRaises(SystemExit):
-                    tool.preflight(broken, "i2ec", recovery=False)
-                tool.preflight(broken, "i2ec", recovery=True)      # allowed
-                with self.assertRaises(SystemExit):
-                    tool.preflight(broken, "mailbox")              # mailbox can't work there
-            finally:
-                broken.close()
-        finally:
-            tool.service_active = saved
 
-    def test_simulate_command(self):
-        self.assertEqual(tool.run_write(image_with_crc(6), simulate_from=self.before[tool.OCM_BASE:tool.OCM_END],
-                                        kind="i2ec"), 0)
+    def tearDown(self):
+        tool.service_active = self.saved
+
+    def broken_machine(self, seed):
+        m = self.emulator.Machine(self.code, seed)
+        m.registers[(1, 0x05)] = 0x00              # bridge never reports ready
+        m.x[0x0FD2] = 0x03
+        m.wait(2.0)
+        return m
+
+    def mailbox(self, machine):
+        emulator = self.emulator
+
+        class EmuPage(emulator.Page):               # the tool also uses slices
+            def __getitem__(self, key):
+                if isinstance(key, slice):
+                    return bytes(super(EmuPage, self).__getitem__(a) for a in range(*key.indices(0x1000)))
+                return super().__getitem__(key)
+
+            def __setitem__(self, key, value):
+                if isinstance(key, slice):
+                    for a, v in zip(range(*key.indices(0x1000)), value):
+                        super().__setitem__(a, v)
+                else:
+                    super().__setitem__(key, value)
+
+        mailbox = tool.Mailbox.__new__(tool.Mailbox)
+        mailbox._page = EmuPage(machine, spread=600)
+        mailbox.ops = 0
+        return mailbox
+
+    def test_broken_bridge_loops_in_4_5(self):
+        m = self.broken_machine(1)
+        self.assertIn(m.x[0x0FD2], (0x04, 0x05))
+        self.assertEqual(set(m.states[-20:]), {0x04, 0x05})
+
+    def test_recovery_makes_the_mailbox_work(self):
+        for seed in (1, 2, 3):
+            with self.subTest(seed=seed):
+                m = self.broken_machine(seed)
+                mailbox = self.mailbox(m)
+                with self.assertRaises(SystemExit):
+                    tool.preflight(mailbox)                      # refuses without --recovery
+                tool.preflight(mailbox, recovery=True)
+                self.assertIn(m.x[0x0FD2], tool.IDLE_STATES)
+                self.assertEqual(mailbox.read8(0x01, 0x05), 0x00)
+                mailbox.write8(0x01, 0x10, 0x5A)
+                self.assertEqual(m.registers[(1, 0x10)], 0x5A)
+                m.wait(2.0)
+                self.assertIn(m.x[0x0FD2], tool.IDLE_STATES)    # stays out of the loop
+
+    def test_recovery_refuses_other_states(self):
+        m = self.emulator.Machine(self.code, 4)
+        m.x[0x0FD2] = 0x18                                    # EC failure state
+        mailbox = self.mailbox(m)
+        with self.assertRaises(SystemExit):
+            tool.preflight(mailbox, recovery=True)
+        self.assertEqual(m.x[0x0FD2], 0x18)
 
 
 if __name__ == "__main__":

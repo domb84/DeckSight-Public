@@ -18,17 +18,17 @@ Writing commands (each asks you to type FLASH first):
   bios-restore-request set CMOS 0xF9 = 1 so the BIOS re-flashes the stock OCM
                        on the next boot (only acts if the bridge is not ready)
 
-Transports (--transport, default mailbox):
-  mailbox  the EC firmware's ANX mailbox. Needs the EC idle (display on).
-  i2ec     the BIOS driver's own path: I2EC (ports 0x2E/0x2F) into an EC
-           hardware I2C engine at 0xCE00 that the EC firmware never uses.
-           Works whatever state the EC's display code is in, so it is the
-           recovery path if the bridge firmware is ever broken (--recovery).
-  i2ec-status          read the engine's registers (pure reads, no acquire)
-  i2ec-survey          read 0x1050-0x106F, 0xCC00-0xCC0F, 0xCE00-0xCEFF twice
-                       (pure reads) to see what that EC memory really is
-  i2ec-release         release the engine, ONLY if it is currently acquired
-                       (0x1060 = 0x80); otherwise does nothing
+Recovery (--recovery on dump/verify/write/restore):
+  If the bridge firmware is broken, the EC loops in display states 4/5 and the
+  mailbox (which only runs in 0x16/0x19) is unavailable. --recovery then sets
+  EC 0x0FD2 = 0x16, after which the mailbox works again (checked against the
+  real EC code in the emulator). It refuses in any other state.
+
+Diagnostics (pure reads through I2EC, ports 0x2E/0x2F):
+  i2ec-status, i2ec-survey
+  The BIOS driver can also reach the bridge through an EC I2C engine at
+  0xCE00, but that memory is live at runtime (it changes every second, likely
+  the EC's own battery/charger traffic), so this tool never acquires it.
 
 Before any bridge access:
   sudo systemctl stop decksight-brightnessctrl decksight-panel
@@ -171,6 +171,11 @@ class Mailbox:
     def display_state(self) -> int:
         return self._page[DISPLAY_STATE]
 
+    def force_idle(self):
+        """Recovery only: move the EC from its 4/5 'wait for bridge' loop to
+        idle 0x16 so it services the mailbox again."""
+        self._page[DISPLAY_STATE] = 0x16
+
     def _wait(self, seconds):
         deadline = time.monotonic() + seconds
         while self._page[ANXC] & BUSY:
@@ -310,11 +315,11 @@ class SimulatedMailbox:
         pass
 
 
-# --- I2EC transport (the BIOS driver's path) ---------------------------------------
+# --- I2EC, read-only diagnostics (the BIOS driver's path; never acquired here) ---
 # SuperIO index/data 0x2E/0x2F -> D2 registers 0x10/0x11 (EC address low/high)
 # and 0x12 (data). From ANX7580OCMflash fcn 0x10930 (acquire/release) and
-# 0x10AD0 (transfer). The bridge sits behind I2C 0x47 (register 0 = page) and
-# 0x43 (register/data).
+# 0x10AD0 (transfer). The engine block at 0xCC00/0xCE00 is live at runtime
+# (see BRIDGE-FIRMWARE.md), so only the read-only commands use I2EC.
 SIO_INDEX, SIO_DATA = 0x2E, 0x2F
 D2_ADDR_LO, D2_ADDR_HI, D2_DATA = 0x10, 0x11, 0x12
 ENG_CTRL, ENG_PORT, ENG_ENABLE = 0x1060, 0xCC00, 0xCE00
@@ -325,10 +330,7 @@ ENG_WPTR, ENG_RPTR = 0xCE06, 0xCE08   # big-endian pointers to the buffers below
 ENG_MISC, ENG_RESULT = 0xCE0A, 0xCE0B  # result 1 = success
 ENG_WBUF, ENG_RBUF = 0xCE80, 0xCEB0
 I2C_PAGE_SELECT, I2C_REGISTERS = 0x47, 0x43
-EC_WRITABLE = frozenset({ENG_CTRL, ENG_PORT} | set(range(0xCE00, 0xCE0C)) | set(range(0xCE80, 0xCEA0)))
-EC_READABLE = frozenset(EC_WRITABLE | set(range(0xCEB0, 0xCEC0)) | {DISPLAY_STATE})
-I2EC_TIMEOUT = 0.1
-I2EC_ATTEMPTS = 3
+EC_READABLE = frozenset({ENG_CTRL, ENG_PORT, DISPLAY_STATE} | set(range(0xCE00, 0xCE0C)))
 
 
 class DevPort:
@@ -346,7 +348,7 @@ class DevPort:
 
 
 class I2ec:
-    """EC-internal address space through D2. Only EC_READABLE/EC_WRITABLE."""
+    """EC-internal address space through D2, read-only (no write method)."""
 
     def __init__(self, port):
         self.port = port
@@ -371,167 +373,17 @@ class I2ec:
         self._d2_select(D2_DATA)
         return self.port.inb(SIO_DATA)
 
-    def write(self, address, value):
-        if address not in EC_WRITABLE:
-            raise PermissionError(f"refusing EC write at {address:#06x}")
-        self._address(address)
-        self._d2_write(D2_DATA, value)
-
 
 SURVEY_RANGES = ((0x1050, 0x1070), (0xCC00, 0xCC10), (0xCE00, 0xCF00))
 
 
 def i2ec_survey_read(ec, address):
-    """Pure read for the survey only; writes stay restricted to EC_WRITABLE."""
+    """Pure read for the survey only (this tool never writes EC memory via I2EC)."""
     if not any(lo <= address < hi for lo, hi in SURVEY_RANGES):
         raise PermissionError(f"refusing EC read at {address:#06x}")
     ec._address(address)
     ec._d2_select(D2_DATA)
     return ec.port.inb(SIO_DATA)
-
-
-def i2ec_release(ec):
-    """The BIOS's release, in its order. NOTE: these locations are not zero
-    before an acquire (seen live: 0xCC00 = 0x19, 0xCE00 = 0xF4), so this is
-    the BIOS's end state, not a restore. Only call it after our own acquire."""
-    ec.write(ENG_PORT, 0x00)
-    ec.write(ENG_ENABLE, 0x00)
-    ec.write(ENG_CTRL, 0x00)
-
-
-class I2ecTransport:
-    """Bridge register access through the EC's host I2C engine. Same interface
-    as Mailbox. Acquires the engine on open; close() always releases it."""
-
-    def __init__(self, port=None):
-        self.port = port or DevPort()
-        self.ec = I2ec(self.port)
-        self.ops = 0
-        self.acquired = False
-        try:
-            for address, value in ((ENG_CTRL, 0x10), (ENG_CTRL, 0x80), (ENG_ENABLE, 0x01), (ENG_PORT, 0x80)):
-                self.acquired = True
-                self.ec.write(address, value)
-        except BaseException:
-            self.close()
-            raise
-
-    def close(self):
-        if self.acquired:
-            self.acquired = False
-            i2ec_release(self.ec)
-        if isinstance(self.port, DevPort):
-            self.port.close()
-
-    def display_state(self):
-        return self.ec.read(DISPLAY_STATE)
-
-    def transfer(self, address7, data, read_length):
-        if len(data) > 0x20 or read_length > 0x10:
-            raise ValueError("transfer too long for the engine buffers")
-        for attempt in range(I2EC_ATTEMPTS):
-            if self.ec.read(ENG_START):
-                raise FlashError("EC I2C engine busy")
-            for i, byte in enumerate(data):
-                self.ec.write(ENG_WBUF + i, byte)
-            for address, value in ((ENG_ENABLE, 0x01), (ENG_RLEN_HI, 0x00), (ENG_RLEN_LO, read_length),
-                                   (ENG_WLEN_HI, 0x00), (ENG_WLEN_LO, len(data)),
-                                   (ENG_WPTR, ENG_WBUF >> 8), (ENG_WPTR + 1, ENG_WBUF & 0xFF),
-                                   (ENG_RPTR, ENG_RBUF >> 8), (ENG_RPTR + 1, ENG_RBUF & 0xFF),
-                                   (ENG_MISC, 0x00), (ENG_START, address7 << 1)):
-                self.ec.write(address, value)
-            self.ops += 1
-            deadline = time.monotonic() + I2EC_TIMEOUT
-            while self.ec.read(ENG_START):
-                if time.monotonic() > deadline:
-                    raise FlashError(f"EC I2C engine did not finish (I2C {address7:#04x})")
-            if self.ec.read(ENG_RESULT) == 0x01:
-                return bytes(self.ec.read(ENG_RBUF + i) for i in range(read_length))
-        raise FlashError(f"I2C {address7:#04x} transfer failed {I2EC_ATTEMPTS} times "
-                         f"(result {self.ec.read(ENG_RESULT):#04x})")
-
-    def _select(self, page):
-        self.transfer(I2C_PAGE_SELECT, bytes([0x00, page]), 0)
-
-    def read8(self, page, register):
-        self._select(page)
-        return self.transfer(I2C_REGISTERS, bytes([register]), 1)[0]
-
-    def read32(self, page, register):
-        self._select(page)
-        return self.transfer(I2C_REGISTERS, bytes([register]), 4)
-
-    def write8(self, page, register, value):
-        self._select(page)
-        self.transfer(I2C_REGISTERS, bytes([register, value]), 0)
-
-
-class SimulatedPort:
-    """SuperIO + D2 + the EC's host I2C engine, wired to a SimulatedBridge."""
-
-    def __init__(self, bridge, display_state=0x16, busy_polls=2, fail_every=0):
-        self.bridge = bridge
-        self.mem = {address: 0 for address in EC_READABLE}
-        self.mem[DISPLAY_STATE] = display_state
-        self.sel = self.d2 = 0
-        self.address = 0
-        self.page = 0
-        self.busy_polls = busy_polls
-        self.busy = 0
-        self.fail_every = fail_every
-        self.transfers = 0
-        self.ec_writes = []
-
-    def outb(self, port, value):
-        if port == SIO_INDEX:
-            self.sel = value
-        elif port == SIO_DATA and self.sel == SIO_INDEX:
-            self.d2 = value
-        elif port == SIO_DATA and self.sel == SIO_DATA:
-            if self.d2 == D2_ADDR_HI:
-                self.address = (self.address & 0xFF) | value << 8
-            elif self.d2 == D2_ADDR_LO:
-                self.address = (self.address & 0xFF00) | value
-            elif self.d2 == D2_DATA:
-                self._ec_write(self.address, value)
-
-    def inb(self, port):
-        if port == SIO_DATA and self.sel == SIO_DATA and self.d2 == D2_DATA:
-            if self.address == ENG_START and self.busy:
-                self.busy -= 1
-                return self.mem[ENG_START] or 0x86
-            if self.address == ENG_START:
-                return 0
-            return self.mem.get(self.address, 0xFF)
-        return 0xFF
-
-    def acquired(self):
-        return self.mem[ENG_CTRL] == 0x80 and self.mem[ENG_ENABLE] == 0x01 and self.mem[ENG_PORT] == 0x80
-
-    def _ec_write(self, address, value):
-        self.ec_writes.append((address, value))
-        self.mem[address] = value
-        if address != ENG_START or not value:
-            return
-        self.transfers += 1
-        self.busy = self.busy_polls
-        if not self.acquired() or (self.fail_every and self.transfers % self.fail_every == 0):
-            self.mem[ENG_RESULT] = 0x02
-            return
-        target = value >> 1
-        wlen, rlen = self.mem[ENG_WLEN_LO], self.mem[ENG_RLEN_LO]
-        data = [self.mem[ENG_WBUF + i] for i in range(wlen)]
-        if target == I2C_PAGE_SELECT and wlen == 2 and data[0] == 0:
-            self.page = data[1]
-        elif target == I2C_REGISTERS and wlen == 2 and rlen == 0:
-            self.bridge.write(self.page, data[0], data[1])
-        elif target == I2C_REGISTERS and wlen == 1:
-            for i in range(rlen):
-                self.mem[ENG_RBUF + i] = self.bridge.read(self.page, data[0] + i)
-        else:
-            self.mem[ENG_RESULT] = 0x02
-            return
-        self.mem[ENG_RESULT] = 0x01
 
 
 # --- flash access -----------------------------------------------------------------
@@ -762,24 +614,31 @@ def require_root():
         sys.exit("Run as root.")
 
 
-def open_transport(kind):
-    return I2ecTransport() if kind == "i2ec" else Mailbox()
+RECOVERY_STATES = (0x04, 0x05)
 
 
-def preflight(transport, kind="mailbox", recovery=False):
+def preflight(mailbox, recovery=False):
     running = [s for s in SERVICES if service_active(s)]
     if running:
         sys.exit("Stop these first (they also talk to the bridge): sudo systemctl stop " + " ".join(running))
-    state = transport.display_state()
+    state = mailbox.display_state()
     if state in IDLE_STATES:
         return
-    if kind == "mailbox":
-        sys.exit(f"EC display state is {state:#04x}; the mailbox only works in 0x16/0x19 "
-                 "(panel on and idle). If the bridge firmware is broken, use --transport i2ec --recovery.")
     if not recovery:
-        sys.exit(f"EC display state is {state:#04x}, not idle. Only continue with --recovery, "
-                 "and only if the bridge firmware is broken.")
-    print(f"RECOVERY: EC display state is {state:#04x}; continuing over I2EC.")
+        sys.exit(f"EC display state is {state:#04x}; the mailbox only works in 0x16/0x19 (panel on and idle)."
+                 + (" The EC is waiting for the bridge firmware: if it is broken, add --recovery."
+                    if state in RECOVERY_STATES else ""))
+    if state not in RECOVERY_STATES:
+        sys.exit(f"EC display state is {state:#04x}; --recovery only applies to states 4/5 "
+                 "(EC waiting for a bridge firmware that never reports ready).")
+    for attempt in range(5):
+        mailbox.force_idle()
+        time.sleep(0.05)
+        state = mailbox.display_state()
+        if state in IDLE_STATES:
+            print(f"RECOVERY: EC moved from its bridge-wait loop to idle ({state:#04x}).")
+            return
+    sys.exit(f"RECOVERY: could not move the EC to idle (state {state:#04x}).")
 
 
 def install_signal_handlers():
@@ -825,9 +684,9 @@ def cmd_dump(args):
     if start % CHUNK or length % CHUNK or length <= 0 or start + length > FLASH_LIMIT:
         sys.exit("start/length must be multiples of 32 and stay below 0x10000.")
     require_root()
-    mailbox = open_transport(args.transport)
+    mailbox = Mailbox()
     try:
-        preflight(mailbox, args.transport, args.recovery)
+        preflight(mailbox, args.recovery)
         reader = FlashReader(mailbox)
         if args.probe:
             narrow = reader.read_chunk(start, wide=False)
@@ -871,9 +730,9 @@ def cmd_verify(args):
     problems = check_image(image)
     print("Image:", describe_image(image) if len(image) == OCM_SIZE else "", "valid" if not problems else problems)
     require_root()
-    mailbox = open_transport(args.transport)
+    mailbox = Mailbox()
     try:
-        preflight(mailbox, args.transport, args.recovery)
+        preflight(mailbox, args.recovery)
         reader = FlashReader(mailbox)
         print("Registers the write path will use (read only):")
         print(f"  0x01:0x05 (controller status) = {reader._read(REG_STATUS):#04x}")
@@ -890,14 +749,13 @@ def cmd_verify(args):
     return 0 if data == image else 1
 
 
-def run_write(image, simulate_from=None, kind="mailbox", recovery=False):
+def run_write(image, simulate_from=None, recovery=False):
     if simulate_from is not None:
         flash = bytearray(b"\xff" * FLASH_LIMIT)
         flash[OCM_BASE:OCM_END] = simulate_from
         flash[0:16] = b"\x5a" * 16         # stand-in for whatever lives below 0x1000
         bridge = SimulatedBridge(flash)
-        port = SimulatedPort(bridge) if kind == "i2ec" else None
-        mailbox = I2ecTransport(port) if port else SimulatedMailbox(bridge)
+        mailbox = SimulatedMailbox(bridge)
         writer = FlashWriter(mailbox)
         began = time.monotonic()
         writer.write_image(image, progress=make_progress(began))
@@ -908,10 +766,6 @@ def run_write(image, simulate_from=None, kind="mailbox", recovery=False):
               f"flash below 0x1000 {'untouched' if untouched else 'MODIFIED'}; "
               f"protection {'restored' if bridge.sr == SR_PROTECT else 'NOT restored'}; "
               f"MCU control 2 {'restored' if bridge.regs[PAGE_MCU2, REG_MCU2] == 0x20 else 'NOT restored'}")
-        if port:
-            mailbox.close()
-            print(f"  {port.transfers} I2C transfers over I2EC; engine released: {not port.acquired()}")
-            return 0 if ok and untouched and not port.acquired() else 1
         print(f"  {mailbox.ops} mailbox operations; on the Deck that is about "
               f"{mailbox.ops * SECONDS_PER_OP / 60:.1f} minutes")
         return 0 if ok and untouched else 1
@@ -924,9 +778,9 @@ def run_write(image, simulate_from=None, kind="mailbox", recovery=False):
                    "--why=Writing the display bridge firmware", "--mode=block",
                    sys.executable] + sys.argv
         os.execvpe("systemd-inhibit", command, env)
-    mailbox = open_transport(kind)
+    mailbox = Mailbox()
     try:
-        preflight(mailbox, kind, recovery)
+        preflight(mailbox, recovery)
         writer = FlashWriter(mailbox)
         print("Reading the current bridge firmware for a backup...")
         current = writer.read(OCM_BASE, OCM_SIZE, progress=make_progress(time.monotonic()))
@@ -963,8 +817,8 @@ def cmd_write(args):
     if args.simulate:
         start = read_file(args.simulate_from) if args.simulate_from else bytes(
             random.Random(1).randrange(256) for _ in range(OCM_SIZE))
-        return run_write(image, simulate_from=start, kind=args.transport)
-    return run_write(image, kind=args.transport, recovery=args.recovery)
+        return run_write(image, simulate_from=start)
+    return run_write(image, recovery=args.recovery)
 
 
 def cmd_restore(args):
@@ -973,9 +827,8 @@ def cmd_restore(args):
     if problems:
         sys.exit("Refusing: " + "; ".join(problems))
     if args.simulate:
-        return run_write(image, simulate_from=bytes(random.Random(2).randrange(256) for _ in range(OCM_SIZE)),
-                         kind=args.transport)
-    return run_write(image, kind=args.transport, recovery=args.recovery)
+        return run_write(image, simulate_from=bytes(random.Random(2).randrange(256) for _ in range(OCM_SIZE)))
+    return run_write(image, recovery=args.recovery)
 
 
 def cmd_i2ec_status(args):
@@ -1015,37 +868,6 @@ def cmd_i2ec_survey(args):
     finally:
         port.close()
     return 0
-
-
-def cmd_i2ec_release(args):
-    require_root()
-    port = DevPort()
-    try:
-        ec = I2ec(port)
-        control = ec.read(ENG_CTRL)
-        if control != 0x80:
-            print(f"0x1060 = {control:#04x}: the engine is not acquired, nothing to release.")
-            return 0
-        i2ec_release(ec)
-        print("Released: 0xCC00, 0xCE00, 0x1060 =",
-              " ".join(f"{ec.read(a):#04x}" for a in (ENG_PORT, ENG_ENABLE, ENG_CTRL)))
-    finally:
-        port.close()
-    return 0
-
-
-def cmd_bios_restore_request(args):
-    require_root()
-    confirm("This sets extended CMOS byte 0xF9 to 1. On the next boot the BIOS re-flashes the\n"
-            "stock bridge firmware, but ONLY if the bridge is not reporting ready (EC display\n"
-            "state 4 or 5). The BIOS clears the byte again on that boot.")
-    with open("/dev/port", "r+b", buffering=0) as port:
-        port.seek(0x72); port.write(bytes([0xF9]))
-        port.seek(0x73); port.write(bytes([0x01]))
-        port.seek(0x72); port.write(bytes([0xF9]))
-        port.seek(0x73); value = port.read(1)[0]
-    print(f"CMOS 0xF9 = {value:#04x}. Reboot to let the BIOS act on it.")
-    return 0 if value == 1 else 1
 
 
 def cmd_check(args):
@@ -1097,21 +919,15 @@ def main(argv=None):
     check.set_defaults(func=cmd_check)
 
     for command in (dump, verify, write, restore):
-        command.add_argument("--transport", choices=("mailbox", "i2ec"), default="mailbox",
-                             help="how to reach the bridge (default: mailbox)")
         command.add_argument("--recovery", action="store_true",
-                             help="with --transport i2ec: allow a non-idle EC (broken bridge firmware)")
+                             help="bridge firmware broken (EC stuck in state 4/5): force the EC idle first")
 
     status = sub.add_parser("i2ec-status", help="read the EC host I2C engine registers (pure reads)")
     status.set_defaults(func=cmd_i2ec_status)
     survey = sub.add_parser("i2ec-survey", help="read the EC memory around the engine (pure reads)")
     survey.set_defaults(func=cmd_i2ec_survey)
-    release = sub.add_parser("i2ec-release", help="release the engine, only if it is acquired")
-    release.set_defaults(func=cmd_i2ec_release)
 
     args = parser.parse_args(argv)
-    if getattr(args, "recovery", False) and args.transport != "i2ec":
-        parser.error("--recovery needs --transport i2ec")
     install_signal_handlers()
     return args.func(args)
 
