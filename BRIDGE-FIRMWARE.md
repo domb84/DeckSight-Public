@@ -245,6 +245,43 @@ hook folds that into 16-bit counters at `0x01:0xE0/E1` (ticks) and `0xE2/E3`
 reads them twice. It measures the real tick length and proves injected code
 runs.
 
+## The fix: `--panel-restart` (first image `ocm-v1.06.D7-fix1.bin`)
+
+The bridge firmware runs the boot service's proven sequence itself after every
+"video stable", in step with the video start. The record table is generated
+from `decksight-dsi-restart.py`'s own `steps("panel", host_reset=True)`: display
+off, 64 ms, sleep in, 150 ms, command mode, r04 panel init, `PWR_UP = 0`, 5 ms,
+video mode, `PWR_UP = 1`, then video mode and host running are always restored.
+
+- Trigger: the stock "video stable" routine `0x3C1F` ends at `0x3C43` with the
+  EC interrupt; that now jumps to `vs_hook`, which raises the same interrupt and
+  arms the fix (state `A1`, deadline now + settle).
+- State machine in the main-loop hook: `A1` → if the EC switches the DSI host
+  to command mode it is doing its own init (boot/wake; emulated r04 EC: command
+  mode +29 ms after VIDEO_STABLE, back to video at +118 ms) → `A2` wait for
+  video → `A3` short pause → restart (reason 2). If no EC init within the
+  settle time → restart (reason 1, a mode change). `A4` = cooldown, so a restart
+  can never retrigger itself. If the EC never finishes, it gives up.
+- Restart routine: only if the DSI host is in video mode and running; waits
+  (bounded) for the generic FIFOs to empty after each packet plus one tick of
+  pacing; delays are 4 Timer 0 ticks per stated ms until the tick is measured.
+- Stack: Timer 0 hook adds none; main-loop path at most +6 bytes (checked in
+  the emulator); stock routines keep their depth (tail jumps).
+- Page 1 `0xE0–0xE9`: ticks, loop passes, state, deadline, restart count, last
+  reason (bit 7 = not attempted), switch (`0xD1` = off). If those registers
+  aren't storage, it never triggers (tested). `decksight-bridge-flash.py
+  fix-status`, `fix-off`, `fix-on`.
+- Emulator tests (`tools/bios/test_ocm_patch.py`): the DSI writes equal the
+  proven sequence and every delay is long enough; refusal outside video mode;
+  mode-change, EC-init, EC-stuck, switched-off, cooldown and not-storage
+  scenarios; `vs_hook` keeps the stock interrupt and R0–R7/B.
+
+Known limits: the brightness daemon's DCS (`0x51`) goes through the EC to the
+same DSI host and could interleave with a restart (rare; same as with the boot
+service), and each restart sets the table's brightness until the daemon
+reapplies it. Running the boot service at the same time would restart twice:
+disable it while testing the firmware fix.
+
 ## Open questions before writing anything to the bridge
 
 1. Does the EC mailbox keep working while `0x03F9` bit 2 is set and the

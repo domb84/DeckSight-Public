@@ -12,6 +12,9 @@ Read-only commands:
   check IMAGE          validate an image file offline (size, CRC, reset vector)
   counters             read the --probe-counters registers twice (tick length,
                        main-loop rate); on stock firmware they just stay still
+  fix-status           read the --panel-restart state (0x01:0xE4-0xE9)
+  fix-off / fix-on     switch the bridge's panel restart off/on until reboot
+                       (writes only 0x01:0xE9)
 
 Writing commands (each asks you to type FLASH first):
   write IMAGE          erase and program the OCM region with IMAGE
@@ -918,6 +921,47 @@ def cmd_counters(args):
     return 0
 
 
+FIX_STATE, FIX_DEADLINE, FIX_RESTARTS, FIX_REASON, FIX_ENABLE = 0xE4, 0xE5, 0xE7, 0xE8, 0xE9
+FIX_DISABLED = 0xD1
+FIX_STATES = {0x00: "idle", 0xA1: "video started, watching for the EC's own init",
+              0xA2: "EC is initialising the panel, waiting for it to finish",
+              0xA3: "EC finished, short pause before the restart", 0xA4: "cooling down after a restart"}
+FIX_REASONS = {0x00: "none yet", 0x01: "mode change (no EC init)", 0x02: "after the EC's own init"}
+
+
+def cmd_fix_status(args):
+    require_root()
+    mailbox = Mailbox()
+    try:
+        preflight(mailbox)
+        version = mailbox.read8(PAGE, 0x99)
+        r = {reg: mailbox.read8(PAGE, reg) for reg in range(0xE0, 0xEA)}
+    finally:
+        mailbox.close()
+    reason = r[FIX_REASON]
+    print(f"bridge firmware build byte 0x01:0x99 = {version:#04x}")
+    print(f"ticks {r[0xE0] | r[0xE1] << 8:#06x}  loop passes {r[0xE2] | r[0xE3] << 8:#06x}")
+    print(f"state    {r[FIX_STATE]:#04x}  {FIX_STATES.get(r[FIX_STATE], '?')}")
+    print(f"restarts {r[FIX_RESTARTS]} (8-bit, since power-on)")
+    print(f"last     {reason:#04x}  {FIX_REASONS.get(reason & 0x7F, '?')}"
+          + ("  -- NOT attempted: DSI host was not in video mode/running" if reason & 0x80 else ""))
+    print(f"switch   {r[FIX_ENABLE]:#04x}  {'OFF (fix-off)' if r[FIX_ENABLE] == FIX_DISABLED else 'on'}")
+    return 0
+
+
+def set_fix(value):
+    require_root()
+    mailbox = Mailbox()
+    try:
+        preflight(mailbox)
+        mailbox.write8(PAGE, FIX_ENABLE, value)
+        now = mailbox.read8(PAGE, FIX_ENABLE)
+    finally:
+        mailbox.close()
+    print(f"0x01:0xE9 = {now:#04x}: panel restart {'OFF' if now == FIX_DISABLED else 'on'} (until the next power cycle)")
+    return 0 if now == value else 1
+
+
 def cmd_check(args):
     data = read_file(args.file)
     problems = check_image(data)
@@ -975,6 +1019,13 @@ def main(argv=None):
     counters = sub.add_parser("counters", help="read the probe counters twice (read-only)")
     counters.add_argument("--seconds", type=float, default=1.0)
     counters.set_defaults(func=cmd_counters)
+
+    fix_status = sub.add_parser("fix-status", help="read the bridge panel-restart state (read-only)")
+    fix_status.set_defaults(func=cmd_fix_status)
+    fix_off = sub.add_parser("fix-off", help="switch the bridge panel restart off until reboot")
+    fix_off.set_defaults(func=lambda args: set_fix(FIX_DISABLED))
+    fix_on = sub.add_parser("fix-on", help="switch the bridge panel restart back on")
+    fix_on.set_defaults(func=lambda args: set_fix(0x00))
 
     survey = sub.add_parser("i2ec-survey", help="read the EC memory around the engine (pure reads)")
     survey.set_defaults(func=cmd_i2ec_survey)

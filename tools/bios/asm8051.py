@@ -11,7 +11,8 @@ forms raise. Syntax follows Rizin's disassembly, so listings can be compared:
             db    0x01, 0x02
             dw    0x1234          ; big-endian, as 8051 code tables are
 
-Numbers: 0x.., decimal, or 'c'. Labels end with ':'. Comments start with ';'.
+Numbers: 0x.., decimal, or 'c'; label +/- number; high(x) / low(x).
+Labels end with ':'. Comments start with ';'.
 Bit operands: acc.7, b.3, psw.7, 0x20.0 .. 0x2f.7, or a plain bit address.
 """
 
@@ -52,6 +53,10 @@ class Assembler:
             return labels[key]
         if key in self.symbols:
             return self.symbols[key]
+        m = re.fullmatch(r"(high|low)\((.+)\)", key)
+        if m:
+            value = self._value(m.group(2), labels)
+            return (value >> 8) & 0xFF if m.group(1) == "high" else value & 0xFF
         m = re.fullmatch(r"(.+?)\s*([+-])\s*(.+)", text)
         if m and not re.fullmatch(r"-?(0x[0-9a-f]+|\d+)", key):
             left, sign, right = m.groups()
