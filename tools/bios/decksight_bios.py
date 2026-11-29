@@ -88,11 +88,43 @@ CODE_PATCHES = (
      "state 6 EDID push loop bound (length - 1)"),
 )
 
+# --- Optional firmware fix: DSI host reset around the video-mode transition ---
+# Display state 0x15 (bank0 0xF86B) finishes panel init by writing MODE_CFG=0
+# (video mode) with NO host reset. The working software fix adds a PWR_UP 0->1
+# pulse around that transition. This reproduces it in firmware: 0xF873 (start of
+# the MODE_CFG staging) is redirected to a stub in free flash that does
+# PWR_UP=0, the original MODE_CFG=0 write, then PWR_UP=1, and returns.
+# Reset-after-init is the most-supported hypothesis for the boot/wake path; it
+# does NOT by itself cover mode changes (the EC never runs state 0x15 then).
+# See FIRMWARE-FIX.md. Emulator-verified only; not flashable without signing.
+VIDEO_RESET_REDIRECT = 0xF873          # bank0; first byte of the MODE_CFG section
+VIDEO_RESET_STUB = 0xFB60              # bank0 free space (0xFB5D-0xFE00 is 0xff)
+VIDEO_RESET_OLD = bytes([0x90, 0x0F, 0xD7])   # mov dptr,#0x0fd7
+
+
+def _dsi_block_write(register, value):
+    """Bytes that stage slave 0xC0, `register`, 4 data bytes (value, 0, 0, 0)
+    at 0x0FD7/0x0FD9/0x0FDA.. and call the EC's block-write helpers."""
+    return bytes([
+        0x90, 0x0F, 0xD7, 0x74, 0xC0, 0xF0,            # [0fd7] = 0xC0 (slave)
+        0x90, 0x0F, 0xD9, 0x74, register, 0xF0,        # [0fd9] = register
+        0x74, value, 0xA3, 0xF0,                       # [0fda] = value
+        0xE4, 0xA3, 0xF0, 0xA3, 0xF0, 0xA3, 0xF0,      # [0fdb]=[0fdc]=[0fdd]=0
+        0x12, 0xFB, 0x04, 0x12, 0xFA, 0x80, 0x12, 0xFB, 0x0F, 0x12, 0xF1, 0x29,
+    ])
+
+
+def video_reset_stub():
+    """PWR_UP=0, MODE_CFG=0 (video), PWR_UP=1, then ljmp back to 0xF894."""
+    return (_dsi_block_write(0x04, 0x00) + _dsi_block_write(0x34, 0x00)
+            + _dsi_block_write(0x04, 0x01) + bytes([0x02, 0xF8, 0x94]))
+
+
 VERSION_TAG = b"$BVDT$"
 VERSION_SUFFIX = b" DS"
 
 
-def patch_ec(ec, copy_index, config, swap_bug, regions=None):
+def patch_ec(ec, copy_index, config, swap_bug, regions=None, video_reset=False):
     """Apply `config` to one EC copy. `regions` collects (offset, length, label)."""
     ec = bytearray(ec)
 
@@ -118,6 +150,17 @@ def patch_ec(ec, copy_index, config, swap_bug, regions=None):
                      f"({ec[offset:offset + len(stock)].hex()} != {stock.hex()}); "
                      "not a stock F7A0133 EC?")
         put(offset, new(config), f"code: {label}")
+
+    if video_reset:
+        if ec[VIDEO_RESET_REDIRECT:VIDEO_RESET_REDIRECT + 3] != VIDEO_RESET_OLD:
+            sys.exit(f"EC copy {copy_index}: unexpected bytes at {VIDEO_RESET_REDIRECT:#x}; "
+                     "not a stock F7A0133 EC?")
+        stub = video_reset_stub()
+        if any(b != 0xff for b in ec[VIDEO_RESET_STUB:VIDEO_RESET_STUB + len(stub)]):
+            sys.exit(f"EC copy {copy_index}: stub space at {VIDEO_RESET_STUB:#x} is not free")
+        put(VIDEO_RESET_REDIRECT, bytes([0x02, VIDEO_RESET_STUB >> 8, VIDEO_RESET_STUB & 0xff]),
+            "code: state 0x15 -> video-reset stub")
+        put(VIDEO_RESET_STUB, stub, "code: video-reset stub (PWR_UP pulse around MODE_CFG)")
 
     checksum = sum(ec[0x2000:EC_CHECKSUM_OFFSET]) & 0xffff
     put(EC_CHECKSUM_OFFSET, checksum.to_bytes(2, "big"), "EC checksum")
@@ -400,7 +443,8 @@ def build_biosimg(stock_biosimg, config, args, regions):
     for index, base in enumerate(EC_BASES):
         ec_regions = []
         img[base:base + EC_SIZE] = patch_ec(img[base:base + EC_SIZE], index, config,
-                                            swap_bug=not args.fix_ec2_swap, regions=ec_regions)
+                                            swap_bug=not args.fix_ec2_swap, regions=ec_regions,
+                                            video_reset=args.fix_video_reset)
         regions += [(base + offset, length, label) for offset, length, label in ec_regions]
     print("[3] EC copies patched" + (" (EC2 DCS table fixed)" if args.fix_ec2_swap
                                      else " (EC2 swap bug reproduced)"))
@@ -424,6 +468,9 @@ def main():
     fixes.add_argument("--rate-select", type=lambda v: int(v, 0), metavar="VALUE",
                        help="ICNA35xx DCS 0x48 refresh-rate select value (r04: 0x03)")
     fixes.add_argument("--edid", metavar="FILE", help="256-byte EDID file instead of the generated one")
+    fixes.add_argument("--fix-video-reset", action="store_true",
+                       help="EC state 0x15 pulses PWR_UP (DSI host reset) around the "
+                            "video-mode transition, like the software fix (boot/wake path)")
     fixes.add_argument("--hdr-colorimetry", action="store_true",
                        help="add a CTA BT2020RGB colorimetry block to the generated EDID")
     ap.add_argument("--audit", action="store_true", help="explain every byte that differs from stock")
@@ -433,6 +480,7 @@ def main():
 
     config = config_from_args(args)
     is_baseline = (config == panel.BASELINE_R04 and not args.fix_ec2_swap
+                   and not args.fix_video_reset
                    and not args.stock_splash and args.splash == DEFAULT_SPLASH)
     if not is_baseline and not args.biosimg_only:
         sys.exit("build options change the image, so r04's signatures cannot cover it: "
