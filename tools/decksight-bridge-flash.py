@@ -870,6 +870,20 @@ def cmd_i2ec_survey(args):
     return 0
 
 
+def cmd_bios_restore_request(args):
+    require_root()
+    confirm("This sets extended CMOS byte 0xF9 to 1. On the next boot the BIOS re-flashes the\n"
+            "stock bridge firmware, but ONLY if the bridge is not reporting ready (EC display\n"
+            "state 4 or 5). The BIOS clears the byte again on that boot.")
+    with open("/dev/port", "r+b", buffering=0) as port:
+        port.seek(0x72); port.write(bytes([0xF9]))
+        port.seek(0x73); port.write(bytes([0x01]))
+        port.seek(0x72); port.write(bytes([0xF9]))
+        port.seek(0x73); value = port.read(1)[0]
+    print(f"CMOS 0xF9 = {value:#04x}. Reboot to let the BIOS act on it.")
+    return 0 if value == 1 else 1
+
+
 def cmd_check(args):
     data = read_file(args.file)
     problems = check_image(data)

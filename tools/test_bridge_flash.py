@@ -219,6 +219,37 @@ class Writer(unittest.TestCase):
         self.assertEqual(tool.run_write(self.image, simulate_from=self.before[tool.OCM_BASE:tool.OCM_END]), 0)
 
 
+class CommandLine(unittest.TestCase):
+    """main() must at least build its parser and run the offline commands."""
+
+    def test_help_for_every_command(self):
+        for argv in ([], ["dump"], ["verify"], ["write"], ["restore"], ["bios-restore-request"],
+                     ["i2ec-status"], ["i2ec-survey"], ["check"]):
+            with self.subTest(argv=argv):
+                with self.assertRaises(SystemExit) as raised:
+                    with open(os.devnull, "w") as null:
+                        saved, sys.stdout = sys.stdout, null
+                        try:
+                            tool.main(argv + ["--help"])
+                        finally:
+                            sys.stdout = saved
+                self.assertEqual(raised.exception.code, 0)
+
+    def test_check_and_simulated_write(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "image.bin")
+            with open(path, "wb") as f:
+                f.write(image_with_crc(9))
+            with open(os.devnull, "w") as null:
+                saved, sys.stdout = sys.stdout, null
+                try:
+                    self.assertEqual(tool.main(["check", path]), 0)
+                    self.assertEqual(tool.main(["write", path, "--simulate"]), 0)
+                finally:
+                    sys.stdout = saved
+
+
 R04_FD = os.path.join(os.path.dirname(HERE), "bios", "F7A0133_DeckSight_signed_r04.fd")
 
 
