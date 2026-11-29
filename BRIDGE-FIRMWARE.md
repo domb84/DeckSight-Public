@@ -297,6 +297,20 @@ Never write page 1 `0x80–0x8F`: writing `0x5A` to `0x01:0x80` stopped the brid
 answering I2C until a power cycle (system-control block; `0x89` is the MCU-halt
 control).
 
+## fix2 test results and fix3 (2026-11-29)
+
+fix2 on the Deck: `drm_modecycle -n 40 --settle 4 --cleared` gave **40/40 ok**
+(baseline without a fix ≈ 5% bad, 8/162); `fix-status` showed 39 restarts
+(mode change). Sleep/wake tests fine; after a wake: 1 restart "after the EC's
+own init". User-visible: the switch is instant, then black, then static, then
+the picture resyncs.
+
+fix3 (`ocm-v1.06.D9-fix3.bin`): display-on (`0x29`) moved from the end of the
+init (sent in command mode, so the lit panel shows its memory as static) to
+after the switch to video plus 40 ms, as Valve's Galileo firmware orders it;
+`DELAY_SCALE = 1` (1 tick = 1.13 ms ≥ 1 ms); settle 282 ms instead of 1.13 s.
+Waits ≈ 360 ms per restart instead of ≈ 1.4 s.
+
 ## Open questions before writing anything to the bridge
 
 1. Does the EC mailbox keep working while `0x03F9` bit 2 is set and the

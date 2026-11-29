@@ -26,11 +26,11 @@ Patches:
                       stable" the bridge itself runs the boot service's proven
                       sequence (decksight-dsi-restart.py steps("panel",
                       host_reset=True)): display off, sleep in, command mode,
-                      r04 panel init, DSI reset around the switch to video. If
-                      the EC is doing its own init (boot, wake) it waits until
-                      the EC is done. Delays are DELAY_SCALE x the stated ms in
-                      Timer 0 ticks (a safety margin until the tick is
-                      measured). State/diagnostics in bridge regs 0x01:0xBE-0xC2;
+                      r04 panel init, DSI reset around the switch to video,
+                      with display-on moved after video starts (Valve's
+                      order; avoids static). If the EC is doing its own init
+                      (boot, wake) it waits until the EC is done. Delays are
+                      DELAY_SCALE ticks per stated ms (1 tick = 1.13 ms). State/diagnostics in bridge regs 0x01:0xBE-0xC2;
                       write 0xD1 to 0x01:0xB9 to switch it off until reboot.
 """
 
@@ -149,7 +149,10 @@ VIDEO_STABLE_TAIL = 0x3C43        # "mov dptr,#0xa044; movx a,@dptr; orl a,#1; m
 DSI_PAGE = 0xC0
 MODE_CFG, PWR_UP, CMD_PKT_STATUS, GEN_HDR = 0x34, 0x04, 0x74, 0x6C
 DELAY_RECORD, END_RECORD = 0xAA, 0xFF
-DELAY_SCALE = 4                   # ticks per stated ms (1 tick is probably 1 ms; unverified)
+DELAY_SCALE = 1                   # ticks per stated ms. Measured on the Deck: 1 tick = 1.13 ms
+                                  # (fix2), so 1 tick per ms meets every stated minimum
+DISPLAY_ON = (GEN_HDR, 0x29 << 8 | 0x05)   # DCS short write 0x29 (set_display_on)
+DISPLAY_ON_DELAY_MS = 40          # ~2 frames of video before display-on
 SETTLE_MS, EC_TIMEOUT_MS, POST_EC_MS, COOLDOWN_MS = 250, 1000, 100, 500
 FIFO_TICKS = 20
 
@@ -214,9 +217,8 @@ def _load_restart_tool():
     return module
 
 
-def restart_records():
-    """The boot service's proven 'panel --host-reset' sequence, as
-    (register, value) / (DELAY_RECORD, ms) records for page 0xC0."""
+def proven_records():
+    """The boot service's proven 'panel --host-reset' sequence, unchanged."""
     tool = _load_restart_tool()
     records = []
     for step in tool.steps("panel", host_reset=True):
@@ -230,6 +232,19 @@ def restart_records():
         else:
             raise PatchError(f"unexpected step {step}")
     return records
+
+
+def restart_records():
+    """The proven sequence with one change, as Valve's Galileo firmware does it:
+    display-on (DCS 0x29) is sent after video has started (plus ~2 frames),
+    not at the end of the init while still in command mode. Sent in command
+    mode, the lit panel shows its internal memory (static) until video
+    arrives. DCS in video mode works on the Deck (brightness uses it)."""
+    records = proven_records()
+    if records.count(DISPLAY_ON) != 1:
+        raise PatchError("expected exactly one display-on in the proven sequence")
+    records.remove(DISPLAY_ON)
+    return records + [(DELAY_RECORD, DISPLAY_ON_DELAY_MS), DISPLAY_ON]
 
 
 def _table_asm(records):
