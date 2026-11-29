@@ -18,8 +18,8 @@ Patches:
                       0x50A/0x50B, so they are left alone). Use it to tell our
                       images apart from stock: stock is 0x04.
   --probe-counters    diagnostic, no behaviour change: count Timer 0 ticks in
-                      bridge regs 0x01:0xE0/0xE1 and main-loop passes in
-                      0x01:0xE2/0xE3 (16-bit, little-endian). Reading them
+                      bridge regs 0x01:0xBA/0xBB and main-loop passes in
+                      0x01:0xBC/0xBD (16-bit, little-endian). Reading them
                       twice (decksight-bridge-flash.py counters) gives the
                       real tick length and proves injected code runs.
   --panel-restart     THE FIX (includes the counters). After every "video
@@ -30,8 +30,8 @@ Patches:
                       the EC is doing its own init (boot, wake) it waits until
                       the EC is done. Delays are DELAY_SCALE x the stated ms in
                       Timer 0 ticks (a safety margin until the tick is
-                      measured). State/diagnostics in bridge regs 0x01:0xE4-0xE9;
-                      write 0xD1 to 0x01:0xE9 to switch it off until reboot.
+                      measured). State/diagnostics in bridge regs 0x01:0xBE-0xC2;
+                      write 0xD1 to 0x01:0xB9 to switch it off until reboot.
 """
 
 import argparse
@@ -126,8 +126,13 @@ T0_VECTOR = 0x000B               # ljmp 0x29f9 (Timer 0 ISR: reloads 0xE5A2, cou
 T0_ISR = 0x29F9
 MAIN_LOOP_CALL = 0x382D          # lcall 0x3779 inside "0x382a: lcall 0x3057; lcall 0x3779; sjmp 0x382a"
 MAIN_LOOP_TARGET = 0x3779
-TICK_COUNTER = 0x01E0            # page 0x01 regs 0xE0..0xE3: unused by the OCM and the EC table
-LOOP_COUNTER = 0x01E2
+# Page 0x01 registers. 0xE0-0xE9 (used by fix1) turned out not to hold values
+# on the Deck; Valve's Galileo firmware uses 0xB9-0xC2 on this chip family
+# (reads 0xB9-0xBD as EC-written inputs, writes 0xBE-0xC2), and neither our
+# stock OCM nor the EC table touches them.
+ENABLE = 0x01B9                  # host-written switch: 0xD1 = fix off (until power cycle)
+TICK_COUNTER = 0x01BA            # 16-bit Timer 0 ticks
+LOOP_COUNTER = 0x01BC            # 16-bit main-loop passes
 
 
 def _redirect(image: Image, at, target, new_target, opcode, why):
@@ -138,7 +143,7 @@ def _redirect(image: Image, at, target, new_target, opcode, why):
 TICK_RAW, TICK_SEEN = 0x1E, 0x1F   # internal RAM, bank 3 R6/R7: the firmware never uses bank 3
 
 # --panel-restart state, page 0x01 registers next to the counters
-STATE, DEADLINE, RESTARTS, REASON, ENABLE = 0x01E4, 0x01E5, 0x01E7, 0x01E8, 0x01E9
+STATE, DEADLINE, RESTARTS, REASON = 0x01BE, 0x01BF, 0x01C1, 0x01C2
 DISABLED = 0xD1
 VIDEO_STABLE_TAIL = 0x3C43        # "mov dptr,#0xa044; movx a,@dptr; orl a,#1; movx @dptr,a; ret"
 DSI_PAGE = 0xC0
@@ -192,7 +197,7 @@ def patch_probe_counters(image: Image):
     flags, no registers) and the main-loop hook ends in a tail jump, so the
     stock routines run at their original depth (the stack is only 0xF0-0xFF).
     The main loop folds the 8-bit count into 16-bit counters in bridge regs
-    0x01:0xE0..0xE3."""
+    0x01:0xBA..0xBD."""
     labels = image.place(_counters_asm(f"ljmp  {MAIN_LOOP_TARGET:#06x}"),
                          "probe counters: Timer 0 tick and main-loop counters")
     _redirect(image, T0_VECTOR, T0_ISR, labels["t0_hook"], 0x02, "Timer 0 vector -> tick counter hook")
