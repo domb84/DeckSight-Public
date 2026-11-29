@@ -311,6 +311,13 @@ after the switch to video plus 40 ms, as Valve's Galileo firmware orders it;
 `DELAY_SCALE = 1` (1 tick = 1.13 ms ≥ 1 ms); settle 282 ms instead of 1.13 s.
 Waits ≈ 360 ms per restart instead of ≈ 1.4 s.
 
+## fix3 on hardware (2026-11-29)
+
+`drm_modecycle -n 40 --settle 2 --cleared`: **37 ok, 3 cleared, 0 bad** (the
+3 showed the fault briefly before the bridge's restart fixed it). No static;
+the restart blink is much shorter. Sleep/wake fine. The boot service is not
+needed with this firmware (it was disabled for all fix tests).
+
 ## Open questions before writing anything to the bridge
 
 1. Does the EC mailbox keep working while `0x03F9` bit 2 is set and the
