@@ -123,6 +123,7 @@ FLASH_LIMIT = 0x10000
 CRC_OFFSET = OCM_SIZE - 4
 VERSION_OFFSET = 0x100
 SERVICES = ("decksight-brightnessctrl.service", "decksight-panel.service")
+NATIVE_BRIGHTNESS_BUILDS = (0xE1, 0xE2, 0xE3)      # images built with --native-brightness
 STOCK_IMAGE = "/home/deck/Dev/rea-work/bios/ocm_stock.bin"   # extracted from the BIOS (developer copy)
 STOCK_SHA256 = "ee18a7cee281ffc31587f989445ad49b16579b64a6519a5c625a39b293aba9cf"   # stock OCM v1.06.04
 SECONDS_PER_OP = 77.5 / (1024 * 14)   # measured: full dump, 14 mailbox ops per chunk
@@ -814,7 +815,10 @@ def run_write(image, simulate_from=None, recovery=False):
     finally:
         mailbox.close()
     print("\nDone. Shut the Deck down completely, then power it on, so the bridge loads the new firmware.")
-    print("If brightness control isn't running afterwards: sudo systemctl start decksight-brightnessctrl")
+    if image[0x102] in NATIVE_BRIGHTNESS_BUILDS:
+        print("This image sets the brightness itself: keep decksight-brightnessctrl DISABLED.")
+    else:
+        print("If brightness control isn't running afterwards: sudo systemctl enable --now decksight-brightnessctrl")
     print("With a panel-restart image such as Fix v1, keep decksight-panel disabled. Stock needs it for the software fix.")
     return 0
 
@@ -949,8 +953,10 @@ FIX_ENABLE, FIX_STATE, FIX_DEADLINE, FIX_RESTARTS, FIX_REASON = 0xB9, 0xBE, 0xBF
 FIX_DISABLED = 0xD1
 FIX_STATES = {0x00: "idle", 0xA1: "video started, watching for the EC's own init",
               0xA2: "EC is initialising the panel, waiting for it to finish",
-              0xA3: "EC finished, short pause before the restart", 0xA4: "cooling down after a restart"}
-FIX_REASONS = {0x00: "none yet", 0x01: "mode change (no EC init)", 0x02: "after the EC's own init"}
+              0xA3: "EC finished, short pause before the restart", 0xA4: "cooling down after a restart",
+              0xA5: "the driver has (or had) the panel off, waiting for its next video"}
+FIX_REASONS = {0x00: "none yet", 0x01: "mode change (no EC init)", 0x02: "after the EC's own init",
+               0x03: "panel switched back on, but no new video event was seen"}
 
 
 def cmd_fix_status(args):

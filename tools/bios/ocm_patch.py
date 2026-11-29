@@ -37,6 +37,19 @@ Experiments (D-PHY settings where r04 differs from the Linux driver):
   --fast-restart      Fix v1, internally fix4 (needs --panel-restart): settle 100 ticks instead of
                       250, display-off wait 20 instead of 64, sleep-in wait
                       108 instead of 150. Nothing else changes.
+  --native-brightness Fix v2 (needs --panel-restart): when DPCD 0x32E bit
+                      0 is set, send the level in DPCD 0x320 (millinits) to
+                      the panel as DCS 0x51, limited to 0x280-0x900. Also
+                      sent just before display-on in every panel restart.
+                      Write 0xD2 to 0x01:0xB9 to switch it off until reboot.
+                      Never run decksight-brightnessctrl at the same time.
+  --advertise-oled    Fix v2 (needs --native-brightness): report OLED +
+                      AUX backlight in DPCD 0x317, so the AMD driver uses the
+                      registers above instead of PWM.
+  --follow-panel-enable Fix v2 (needs --advertise-oled): watch DPCD 0x32F
+                      (the driver's panel on/off signal). Never start a
+                      restart while it's off, and if it goes off during or
+                      after one, restart again for the next video.
   --stop-wait N       PHY_STOP_WAIT_TIME (DSI 0xA4 bits 8-15) = N instead of
                       0 (Linux dw-mipi-dsi: 0x20). The DSI set-up (0x0103)
                       builds 0xA4 from the lane count with the other bytes
@@ -190,6 +203,28 @@ FAST_SETTLE_MS = 100
 # already below the Linux driver's 120.
 FAST_WAITS = {64: 20, 150: 108}   # after display-off, after sleep-in
 
+# --native-brightness: AMD's AUX backlight protocol, as Valve's Galileo OCM
+# implements it (DPCD 0x3xx = XDATA 0x13xx; Linux names DP_SOURCE_*).
+SINK_CAP = 0x1317                 # DPCD 0x317: bit 0/1 SDR/HDR AUX backlight, bit 4 OLED
+SINK_CAP_OLED = 0x13              # what Galileo reports
+BL_LEVEL = 0x1320                 # DPCD 0x320: level in millinits, 32-bit little-endian
+BL_CONTROL = 0x132E               # DPCD 0x32E: bit 0 = new level (we clear it, like Galileo)
+BL_CLEAR_BYTES = 15               # 0x320-0x32E: level, transition, read-back, control
+BL_OFF = 0xD2                     # ENABLE value: brightness off (panel restart stays on)
+PANEL_ENABLE = 0x132F             # DPCD 0x32F bit 0: the driver wants the panel on
+FOLLOW_MS = 1000                  # state A5: panel enabled this long (1130 ms) with no new "video
+                                  # stable". On the Deck it came up to about 635 ms after enable
+BL_RECORD = 0xAB                  # restart-table record: send the current level
+STREAM_STABLE = 0x66              # IRAM: 1 while a stable stream is seen
+# "Floating DPCD zones": 32-byte blocks (DPCD address >> 5) the host can use.
+# Stock sets zones 0-1 (0x29, 0x08) just before INIT_CALL. Galileo also sets
+# zones 2-7; these are its zones 2 and 3, which cover 0x300-0x33F.
+DPCD_ZONES = ((0x3190, 0x300 >> 5), (0x3194, 0), (0x3198, 0x320 >> 5), (0x319C, 0))
+INIT_CALL, INIT_TARGET = 0x200A, 0x3C99   # video_init, before it waits for the EC (HPD still low)
+DBV_MIN, DBV_MAX = 0x280, 0x900   # decksight-brightnessctrl's range; never exceed 0x900
+MAX_NITS = 496                    # what the driver computes from the r04 EDID (max FALL 106)
+BL_TABLE_ENTRIES = 1024           # one per 512 millinits (covers 0-524 nits)
+
 
 def _counters_asm(tail):
     """Timer 0 hook + main-loop hook. `tail` is assembled after the counting
@@ -268,7 +303,7 @@ def proven_records():
     return records
 
 
-def restart_records(fast=False):
+def restart_records(fast=False, brightness=False):
     """The proven sequence with one change, as Valve's Galileo firmware does it:
     display-on (DCS 0x29) is sent after video has started (plus ~2 frames),
     not at the end of the init while still in command mode. Sent in command
@@ -283,7 +318,10 @@ def restart_records(fast=False):
             if records.count((DELAY_RECORD, old)) != 1:
                 raise PatchError(f"expected exactly one {old} ms wait in the proven sequence")
             records[records.index((DELAY_RECORD, old))] = (DELAY_RECORD, new)
-    return records + [(DELAY_RECORD, DISPLAY_ON_DELAY_MS), DISPLAY_ON]
+    # the current brightness goes out just before display-on, so the panel
+    # never lights up at the init table's full brightness
+    level = [(BL_RECORD, 0)] if brightness else []
+    return records + [(DELAY_RECORD, DISPLAY_ON_DELAY_MS), *level, DISPLAY_ON]
 
 
 def _table_asm(records):
@@ -301,7 +339,215 @@ def _ticks(ms):
     return value
 
 
-def patch_panel_restart(image: Image, fast=False):
+def brightness_table():
+    """Panel level (DCS 0x51) for each 512-millinit step. Straight line from
+    DBV_MIN to DBV_MAX over 1..MAX_NITS: the same feel as the old service.
+    The panel's real light output has not been measured."""
+    low, high = 1000, MAX_NITS * 1000
+    table = []
+    for i in range(BL_TABLE_ENTRIES):
+        # highest level this entry stands for, so full brightness reaches DBV_MAX
+        level = min(max(i * 512 + 511, low), high)
+        table.append(DBV_MIN + round((level - low) * (DBV_MAX - DBV_MIN) / (high - low)))
+    return table
+
+
+def _brightness_asm():
+    """(code after the state machine, routines). bl_send is a leaf: it calls
+    nothing and leaves R0, R4 and R5 alone, so it fits where wait_tick does."""
+    poll = f"""
+                mov   dptr, #{BL_CONTROL:#06x}
+                movx  a, @dptr
+                jnb   acc.0, bl_exit                ; no new level
+                mov   dptr, #{STATE:#06x}           ; idle or cooling down only: in A1-A3 the
+                movx  a, @dptr                      ; EC may be using the panel link
+                jz    bl_state_ok
+                cjne  a, #0xa4, bl_exit
+    bl_state_ok: mov  a, {STREAM_STABLE:#04x}
+                cjne  a, #0x01, bl_exit
+                mov   dptr, #{DSI_PAGE << 8 | MODE_CFG:#06x}
+                movx  a, @dptr
+                jb    acc.0, bl_exit                ; command mode: someone else is busy
+                mov   dptr, #{DSI_PAGE << 8 | PWR_UP:#06x}
+                movx  a, @dptr
+                jnb   acc.0, bl_exit                ; host in reset
+                mov   dptr, #{DSI_PAGE << 8 | CMD_PKT_STATUS:#06x}
+                movx  a, @dptr
+                anl   a, #0x05
+                cjne  a, #0x05, bl_exit             ; FIFOs not empty: try again next pass
+                lcall bl_send
+    bl_exit:    ljmp  {MAIN_LOOP_TARGET:#06x}
+    """
+    routines = f"""
+    ; send the current level. Clears the request bit BEFORE reading the level
+    ; (as Galileo does), so a newer level always leaves the bit set again.
+    bl_send:    mov   dptr, #{ENABLE:#06x}
+                movx  a, @dptr
+                xrl   a, #{BL_OFF:#04x}
+                jz    bl_ret                        ; switched off: leave the request pending
+                mov   dptr, #{BL_CONTROL:#06x}
+                movx  a, @dptr
+                anl   a, #0xfe
+                movx  @dptr, a
+                mov   dptr, #{BL_LEVEL:#06x}
+                movx  a, @dptr
+                mov   r7, a
+                inc   dptr
+                movx  a, @dptr
+                mov   r6, a
+                inc   dptr
+                movx  a, @dptr
+                mov   r3, a
+                inc   dptr
+                movx  a, @dptr
+                mov   r2, a
+                orl   a, r3
+                orl   a, r6
+                orl   a, r7
+                jz    bl_ret                        ; 0 = never set: keep the panel's own level
+                mov   a, r2
+                jnz   bl_clamp
+                mov   a, r3
+                anl   a, #0xf8
+                jz    bl_lookup
+    bl_clamp:   mov   r3, #0x07                     ; above the table: last entry
+                mov   r6, #0xff
+    bl_lookup:  mov   a, r6                         ; table + 2 * (level >> 9)
+                anl   a, #0xfe
+                add   a, #low(bl_table)
+                mov   dpl, a
+                mov   a, r3
+                addc  a, #high(bl_table)
+                mov   dph, a
+                clr   a
+                movc  a, @a+dptr
+                mov   r6, a
+                mov   a, #1
+                movc  a, @a+dptr
+                mov   r7, a
+                mov   dptr, #{DSI_PAGE << 8 | 0x70:#06x}   ; 51 hi lo (the old service's format)
+                mov   a, #0x51
+                movx  @dptr, a
+                inc   dptr
+                mov   a, r6
+                movx  @dptr, a
+                inc   dptr
+                mov   a, r7
+                movx  @dptr, a
+                inc   dptr
+                clr   a
+                movx  @dptr, a
+                mov   dptr, #{DSI_PAGE << 8 | GEN_HDR:#06x}   ; DCS long write, 3 bytes
+                mov   a, #0x39
+                movx  @dptr, a
+                inc   dptr
+                mov   a, #0x03
+                movx  @dptr, a
+                inc   dptr
+                clr   a
+                movx  @dptr, a
+                inc   dptr
+                movx  @dptr, a
+    bl_ret:     ret
+
+    rs_bl:      lcall bl_send                       ; restart-table record: then wait like any packet
+                mov   r0, #{FIFO_TICKS}
+                ljmp  rs_fifo
+    """
+    table = "bl_table:\n" + "\n".join(
+        "    db " + ", ".join(f"{v >> 8:#04x}, {v & 0xFF:#04x}" for v in brightness_table()[i:i + 8])
+        for i in range(0, BL_TABLE_ENTRIES, 8))
+    return poll, routines + table
+
+
+def patch_brightness_init(image: Image, advertise: bool, follow=False):
+    """At video_init, before the EC is waited for and so before HPD rises:
+    open DPCD 0x300-0x33F to the host (stock refuses AUX writes there), clear
+    the backlight registers (RAM contents are unknown at power-up) and, if
+    advertise, tell the driver this is an OLED with AUX backlight."""
+    cap = f"""
+                mov   dptr, #{SINK_CAP:#06x}
+                mov   a, #{SINK_CAP_OLED:#04x}
+                movx  @dptr, a""" if advertise else ""
+    # "on" until the driver says otherwise, so BIOS and boot video still get restarts
+    enable = f"""
+                mov   dptr, #{PANEL_ENABLE:#06x}
+                mov   a, #0x01
+                movx  @dptr, a""" if follow else ""
+    zones = "".join(f"""
+                mov   dptr, #{address:#06x}
+                mov   a, #{value:#04x}
+                movx  @dptr, a""" for address, value in DPCD_ZONES)
+    labels = image.place(f"""
+    bl_init:{zones}
+                mov   dptr, #{BL_LEVEL:#06x}
+                mov   r7, #{BL_CLEAR_BYTES}
+                clr   a
+    bl_clear:   movx  @dptr, a
+                inc   dptr
+                djnz  r7, bl_clear{cap}{enable}
+                ljmp  {INIT_TARGET:#06x}
+    """, "native brightness: open DPCD 0x300-0x33F, clear the backlight registers"
+        + (" and report OLED + AUX backlight (DPCD 0x317)" if advertise else ""))
+    _redirect(image, INIT_CALL, INIT_TARGET, labels["bl_init"], 0x12,
+              "video_init: call the backlight set-up first")
+    return labels
+
+
+def _follow_asm():
+    """--follow-panel-enable: (gate, rest). The gate goes in front of every
+    decision in A1, A3 and A4: if the driver has switched the panel off, the
+    current video is going away, so wait in A5 for the next "video stable"
+    (vs_hook moves A5 to A1). It tests a level, not an event, and the driver's
+    off period (about 0.5 s or more) outlasts a restart, so an off period that
+    starts during a restart is still seen afterwards. Nothing the restart does
+    changes the signal, so it can't trigger itself."""
+    follow, ec_timeout = _ticks(FOLLOW_MS), _ticks(EC_TIMEOUT_MS)
+
+    def gate(label):
+        return f"""mov   dptr, #{PANEL_ENABLE:#06x}
+                movx  a, @dptr
+                jb    acc.0, {label}
+                ljmp  sm_off
+    {label}:    """
+    rest = f"""
+    sm_off:     mov   r7, #0xa5
+                mov   r6, #{follow >> 8:#04x}
+                mov   r5, #{follow & 0xFF:#04x}
+                lcall set_state
+                ljmp  sm_done
+    sm_a5:      cjne  a, #0xa5, sm_a5_done
+                mov   dptr, #{DSI_PAGE << 8 | MODE_CFG:#06x}   ; the EC may start its own init here too
+                movx  a, @dptr
+                jnb   acc.0, sm_a5_video
+                mov   r7, #0xa2
+                mov   r6, #{ec_timeout >> 8:#04x}
+                mov   r5, #{ec_timeout & 0xFF:#04x}
+                lcall set_state
+                ljmp  sm_done
+    sm_a5_video: {gate("sm_a5_on")}lcall expired   ; on: count down (restarted while off)
+                jb    acc.7, sm_a5_done
+                mov   dptr, #{REASON:#06x}
+                mov   a, #0x03                      ; reason 3: on again, but no new video event
+                movx  @dptr, a
+                lcall restart
+                mov   dptr, #{STATE:#06x}           ; idle, NOT cooldown: if the video event was just
+                clr   a                             ; late, it must still get its own restart (that
+                movx  @dptr, a                      ; one is followed by a cooldown, so no loop)
+                ljmp  sm_done
+    sm_a5_done: ljmp  sm_done
+    """
+    return gate, rest
+
+
+def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False):
+    gate, follow_rest = _follow_asm() if follow else ((lambda label: ""), "")
+    a4_else = "sm_a5_jump" if follow else "sm_done"
+    a5_jump = "sm_a5_jump: ljmp  sm_a5" if follow else ""
+    after, routines = _brightness_asm() if brightness else (f"ljmp  {MAIN_LOOP_TARGET:#06x}", "")
+    bl_dispatch = f"""cjne  r1, #{BL_RECORD:#04x}, rs_notbl
+                ljmp  rs_bl
+    rs_notbl:   """ if brightness else ""
     settle_ms = FAST_SETTLE_MS if fast else SETTLE_MS
     settle, ec_timeout, post_ec, cooldown = (_ticks(m) for m in (settle_ms, EC_TIMEOUT_MS, POST_EC_MS, COOLDOWN_MS))
     state_machine = f"""
@@ -316,7 +562,7 @@ def patch_panel_restart(image: Image, fast=False):
                 mov   r5, #{ec_timeout & 0xFF:#04x}
                 lcall set_state
                 ljmp  sm_done
-    sm_a1_wait: lcall expired
+    sm_a1_wait: {gate("sm_a1_on")}lcall expired
                 jb    acc.7, sm_done_s1
                 mov   r7, #0x01                  ; reason 1: no EC init (mode change)
                 ljmp  sm_restart
@@ -337,17 +583,18 @@ def patch_panel_restart(image: Image, fast=False):
                 movx  @dptr, a
     sm_done_s2: ljmp  sm_done
     sm_a3:      cjne  a, #0xa3, sm_a4
-                lcall expired                    ; A3: short pause after the EC's init
+                {gate("sm_a3_on")}lcall expired                    ; A3: short pause after the EC's init
                 jb    acc.7, sm_done
                 mov   r7, #0x02                  ; reason 2: after the EC's own init
                 sjmp  sm_restart
-    sm_a4:      cjne  a, #0xa4, sm_done
-                lcall expired                    ; A4: cooldown after a restart
+    sm_a4:      cjne  a, #0xa4, {a4_else}
+                {gate("sm_a4_on")}lcall expired                    ; A4: cooldown after a restart
                 jb    acc.7, sm_done
                 mov   dptr, #{STATE:#06x}
                 clr   a
                 movx  @dptr, a
                 sjmp  sm_done
+    {a5_jump}
     sm_restart: mov   dptr, #{REASON:#06x}
                 mov   a, r7
                 movx  @dptr, a
@@ -356,7 +603,7 @@ def patch_panel_restart(image: Image, fast=False):
                 mov   r6, #{cooldown >> 8:#04x}
                 mov   r5, #{cooldown & 0xFF:#04x}
                 lcall set_state
-    sm_done:    ljmp  {MAIN_LOOP_TARGET:#06x}
+    sm_done:    {after}
 
     ; state = R7, deadline = now + R6:R5 ticks
     set_state:  mov   dptr, #{STATE:#06x}
@@ -440,7 +687,7 @@ def patch_panel_restart(image: Image, fast=False):
                 mov   r4, a
                 cjne  r1, #{END_RECORD:#04x}, rs_notend
                 ljmp  rs_end
-    rs_notend:  cjne  r1, #{DELAY_RECORD:#04x}, rs_write
+    rs_notend:  {bl_dispatch}cjne  r1, #{DELAY_RECORD:#04x}, rs_write
     rs_delay:   mov   a, r2                         ; R3:R2 ms, DELAY_SCALE ticks each
                 orl   a, r3
                 jz    rs_next
@@ -530,7 +777,7 @@ def patch_panel_restart(image: Image, fast=False):
                 movx  @dptr, a
     vs_done:    ret
     """
-    source = _counters_asm(state_machine) + "\n" + _table_asm(restart_records(fast))
+    source = _counters_asm(state_machine) + "\n" + follow_rest + routines + "\n" + _table_asm(restart_records(fast, brightness))
     labels = image.place(source, "panel restart: counters, state machine, restart routine and table")
     _redirect(image, T0_VECTOR, T0_ISR, labels["t0_hook"], 0x02, "Timer 0 vector -> tick counter hook")
     _redirect(image, MAIN_LOOP_CALL, MAIN_LOOP_TARGET, labels["loop_hook"], 0x12,
@@ -632,7 +879,15 @@ def patch_clean_reset(image: Image, wait_tick):
 
 def build(base: bytes, version_build=None, probe_counters=False, panel_restart=False,
           stop_wait=None, clock_noncontinuous=False, burst=False, clean_reset=False,
-          allow_other_base=False, fast_restart=False) -> Image:
+          allow_other_base=False, fast_restart=False,
+          native_brightness=False, advertise_oled=False,
+          follow_panel_enable=False) -> Image:
+    if follow_panel_enable and not advertise_oled:
+        raise PatchError("--follow-panel-enable needs --advertise-oled (the driver must send the signal)")
+    if native_brightness and not panel_restart:
+        raise PatchError("--native-brightness needs --panel-restart")
+    if advertise_oled and not native_brightness:
+        raise PatchError("--advertise-oled needs --native-brightness")
     if fast_restart and not panel_restart:
         raise PatchError("--fast-restart needs --panel-restart")
     check_base(base, allow_other_base)
@@ -641,9 +896,12 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
         patch_version_build(image, version_build)
     restart_labels = None
     if panel_restart:
-        restart_labels = patch_panel_restart(image, fast_restart)          # includes the counters
+        restart_labels = patch_panel_restart(image, fast_restart, native_brightness,
+                                             follow_panel_enable)          # includes the counters
     elif probe_counters:
         patch_probe_counters(image)
+    if native_brightness:
+        patch_brightness_init(image, advertise_oled, follow_panel_enable)
     if stop_wait is not None:
         patch_stop_wait(image, stop_wait)
     if clock_noncontinuous:
@@ -675,6 +933,12 @@ def main(argv=None):
     parser.add_argument("--probe-counters", action="store_true", help="diagnostic tick/loop counters")
     parser.add_argument("--panel-restart", action="store_true", help="the fix (includes the counters)")
     parser.add_argument("--fast-restart", action="store_true", help="shorter waits for --panel-restart (Fix v1)")
+    parser.add_argument("--native-brightness", action="store_true",
+                        help="set panel brightness from the driver's AUX backlight registers")
+    parser.add_argument("--advertise-oled", action="store_true",
+                        help="tell the driver to use them (needs --native-brightness)")
+    parser.add_argument("--follow-panel-enable", action="store_true",
+                        help="restart the panel only while the driver has it enabled")
     parser.add_argument("--stop-wait", type=lambda t: int(t, 0), help="experiment: PHY_STOP_WAIT_TIME")
     parser.add_argument("--clock-noncontinuous", action="store_true", help="experiment: LPCLK_CTRL = 3")
     parser.add_argument("--burst", action="store_true", help="experiment: DSI burst video mode")
@@ -687,7 +951,9 @@ def main(argv=None):
         image = build(base, version_build=args.version_build, probe_counters=args.probe_counters,
                       panel_restart=args.panel_restart, stop_wait=args.stop_wait,
                       clock_noncontinuous=args.clock_noncontinuous, burst=args.burst,
-                      clean_reset=args.clean_reset, fast_restart=args.fast_restart)
+                      clean_reset=args.clean_reset, fast_restart=args.fast_restart,
+                      native_brightness=args.native_brightness, advertise_oled=args.advertise_oled,
+                      follow_panel_enable=args.follow_panel_enable)
     except PatchError as error:
         sys.exit(f"error: {error}")
     data = bytes(image.data)

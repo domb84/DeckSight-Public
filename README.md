@@ -1,8 +1,8 @@
 # DeckSight-Public
  DeckSight BIOS and utillities
 
-> **Colour shift / green cast fix (Fix v1):** a community fix in the display
-> bridge's firmware. Flashing and roll-back steps: [BRIDGE-FIX.md](BRIDGE-FIX.md).
+> **Colour shift / green cast and brightness fix (Fix v2):** a community fix in
+> the display bridge's firmware. It also adds native brightness control. Flashing and roll-back steps: [BRIDGE-FIX.md](BRIDGE-FIX.md).
 > How we got there: [BRIDGE-FIX-HISTORY.md](BRIDGE-FIX-HISTORY.md). Background: [README2.md](README2.md).
  
 ## Preferred Method
