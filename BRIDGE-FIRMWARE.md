@@ -188,6 +188,15 @@ and the BIOS's release (zeros) would leave it misconfigured until the EC
 resets, which a reboot doesn't do. The tool keeps `i2ec-status` and
 `i2ec-survey` as read-only diagnostics and never acquires the engine.
 
+## Write path: proven on hardware (2026-11-29)
+
+`restore` (stock image over the stock image) completed on the Deck; after a
+full power-off and power-on the bridge reports `0x16 0x04`, ready `0xF2`, and
+`verify` shows the flash byte-identical to stock. The only register that
+differs from before: `0x01:0x4B` went from `0x18` to `0x10` (bit 3). The tool
+only changes bit 0, so bit 3 probably reflects the flash now being
+write-protected (status `0xFC`), the state the BIOS's flasher also leaves.
+
 ## Building our own images
 
 `tools/bios/ocm_patch.py BASE OUT [patches] --audit` starts from the stock
