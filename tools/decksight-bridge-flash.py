@@ -15,6 +15,9 @@ Read-only commands:
   fix-status           read the --panel-restart state (0x01:0xE4-0xE9)
   fix-off / fix-on     switch the bridge's panel restart off/on until reboot
                        (writes only 0x01:0xE9)
+  regtest              find page-1 offsets that hold a value: writes 0x5A/0xA5
+                       to offsets unused by the OCM and the EC, reads back,
+                       restores the original
 
 Writing commands (each asks you to type FLASH first):
   write IMAGE          erase and program the OCM region with IMAGE
@@ -962,6 +965,44 @@ def set_fix(value):
     return 0 if now == value else 1
 
 
+# Page-1 offsets that neither the stock OCM (including runs it walks with
+# inc dptr) nor the EC table touches; 0x89 (the BIOS's MCU-halt control) and
+# 0xB2-0xB8 (read by the stock OCM) are excluded. Valve's Galileo firmware
+# writes/reads 0xB9-0xC2, so those exist on this chip family; the rest probe
+# where the register file ends.
+REGTEST_OFFSETS = (0x80, 0x82, 0x83, 0x84, 0x85, 0x86, 0x88, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x9A,
+                   0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7,
+                   0xD0, 0xD8, 0xE0, 0xE4, 0xE9, 0xF0)
+
+
+def cmd_regtest(args):
+    require_root()
+    mailbox = Mailbox()
+    results = []
+    try:
+        preflight(mailbox)
+        for reg in REGTEST_OFFSETS:
+            original = mailbox.read8(PAGE, reg)
+            seen = []
+            for pattern in (0x5A, 0xA5):
+                mailbox.write8(PAGE, reg, pattern)
+                seen.append(mailbox.read8(PAGE, reg))
+            mailbox.write8(PAGE, reg, original)
+            restored = mailbox.read8(PAGE, reg)
+            results.append((reg, original, seen, restored))
+    finally:
+        mailbox.close()
+    storage = []
+    for reg, original, seen, restored in results:
+        ok = seen == [0x5A, 0xA5]
+        if ok:
+            storage.append(reg)
+        print(f"  0x01:{reg:#04x}  was {original:#04x}  read back {seen[0]:#04x}/{seen[1]:#04x}  "
+              f"{'STORAGE' if ok else 'no'}{'' if restored == original else f'  (now {restored:#04x})'}")
+    print("holds values:", " ".join(f"{r:#04x}" for r in storage) or "none")
+    return 0
+
+
 def cmd_check(args):
     data = read_file(args.file)
     problems = check_image(data)
@@ -1026,6 +1067,9 @@ def main(argv=None):
     fix_off.set_defaults(func=lambda args: set_fix(FIX_DISABLED))
     fix_on = sub.add_parser("fix-on", help="switch the bridge panel restart back on")
     fix_on.set_defaults(func=lambda args: set_fix(0x00))
+
+    regtest = sub.add_parser("regtest", help="find page-1 offsets that hold a value")
+    regtest.set_defaults(func=cmd_regtest)
 
     survey = sub.add_parser("i2ec-survey", help="read the EC memory around the engine (pure reads)")
     survey.set_defaults(func=cmd_i2ec_survey)
