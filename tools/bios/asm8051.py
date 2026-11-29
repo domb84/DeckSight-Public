@@ -10,6 +10,7 @@ forms raise. Syntax follows Rizin's disassembly, so listings can be compared:
             lcall 0x2af3
             db    0x01, 0x02
             dw    0x1234          ; big-endian, as 8051 code tables are
+            fill  16, 0xff        ; 16 bytes of 0xff
 
 Numbers: 0x.., decimal, or 'c'; label +/- number; high(x) / low(x).
 Labels end with ':'. Comments start with ';'.
@@ -82,6 +83,13 @@ class Assembler:
             return ("@DPTR", None)
         if low in ("@a+dptr",):
             return ("@A+DPTR", None)
+        if low in ("@a+pc",):
+            return ("@A+PC", None)
+        if low.startswith("/"):
+            kind, value = self._kind(op[1:], labels)
+            if kind != "bit":
+                raise AsmError(f"/ needs a bit operand: {op}")
+            return ("/bit", value)
         m = re.fullmatch(r"r([0-7])", low)
         if m:
             return ("Rn", int(m.group(1)))
@@ -214,6 +222,16 @@ class Assembler:
                 return [0xF2 + v[0]]
         if m == "movc" and t == ("A", "@A+DPTR"):
             return [0x93]
+        if m == "movc" and t == ("A", "@A+PC"):
+            return [0x83]
+        if m == "jmp" and t == ("@A+DPTR",):
+            return [0x73]
+        if m in ("anl", "orl") and t == ("C", "bit"):
+            return [0x82 if m == "anl" else 0x72, bit(v[1])]
+        if m in ("anl", "orl") and t == ("C", "/bit"):
+            return [0xB0 if m == "anl" else 0xA0, bit(v[1])]
+        if m == "xchd" and t == ("A", "@Ri"):
+            return [0xD6 + v[1]]
         if m in ("inc", "dec"):
             base = 0x00 if m == "inc" else 0x10
             if t == ("A",):
@@ -293,6 +311,10 @@ class Assembler:
             yield number, raw, labels, mnemonic.lower(), self._split_operands(rest) if mnemonic else []
 
     def _size(self, mnemonic, ops, pc, labels, final):
+        if mnemonic == "fill":                                   # fill count, value
+            count = self._value(ops[0], labels)
+            value = self._value(ops[1], labels) if len(ops) > 1 else 0xFF
+            return [value & 0xFF] * count
         if mnemonic == "db":
             return [self._value(o, labels) & 0xFF for o in ops] if final else [0] * len(ops)
         if mnemonic == "dw":
