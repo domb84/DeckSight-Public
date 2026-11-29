@@ -34,6 +34,9 @@ Patches:
                       write 0xD1 to 0x01:0xB9 to switch it off until reboot.
 
 Experiments (D-PHY settings where r04 differs from the Linux driver):
+  --fast-restart      Fix v1, internally fix4 (needs --panel-restart): settle 100 ticks instead of
+                      250, display-off wait 20 instead of 64, sleep-in wait
+                      108 instead of 150. Nothing else changes.
   --stop-wait N       PHY_STOP_WAIT_TIME (DSI 0xA4 bits 8-15) = N instead of
                       0 (Linux dw-mipi-dsi: 0x20). The DSI set-up (0x0103)
                       builds 0xA4 from the lane count with the other bytes
@@ -178,6 +181,15 @@ DISPLAY_ON_DELAY_MS = 40          # ~2 frames of video before display-on
 SETTLE_MS, EC_TIMEOUT_MS, POST_EC_MS, COOLDOWN_MS = 250, 1000, 100, 500
 FIFO_TICKS = 20
 
+# --fast-restart (fix4, released as Fix v1). Wait values are ticks (1.13 ms each).
+# Settle must still outlast the EC starting its own init (emulated: +29 ms).
+FAST_SETTLE_MS = 100
+# Sleep-in to sleep-out must be >= 120 ms (DCS); 108 ticks = 122 ms, and the
+# first tick can be short, but two packets' pacing also falls in between.
+# The sleep-out (60) and display-on (40) waits stay as they are: r04's 60 is
+# already below the Linux driver's 120.
+FAST_WAITS = {64: 20, 150: 108}   # after display-off, after sleep-in
+
 
 def _counters_asm(tail):
     """Timer 0 hook + main-loop hook. `tail` is assembled after the counting
@@ -256,7 +268,7 @@ def proven_records():
     return records
 
 
-def restart_records():
+def restart_records(fast=False):
     """The proven sequence with one change, as Valve's Galileo firmware does it:
     display-on (DCS 0x29) is sent after video has started (plus ~2 frames),
     not at the end of the init while still in command mode. Sent in command
@@ -266,6 +278,11 @@ def restart_records():
     if records.count(DISPLAY_ON) != 1:
         raise PatchError("expected exactly one display-on in the proven sequence")
     records.remove(DISPLAY_ON)
+    if fast:
+        for old, new in FAST_WAITS.items():
+            if records.count((DELAY_RECORD, old)) != 1:
+                raise PatchError(f"expected exactly one {old} ms wait in the proven sequence")
+            records[records.index((DELAY_RECORD, old))] = (DELAY_RECORD, new)
     return records + [(DELAY_RECORD, DISPLAY_ON_DELAY_MS), DISPLAY_ON]
 
 
@@ -284,8 +301,9 @@ def _ticks(ms):
     return value
 
 
-def patch_panel_restart(image: Image):
-    settle, ec_timeout, post_ec, cooldown = (_ticks(m) for m in (SETTLE_MS, EC_TIMEOUT_MS, POST_EC_MS, COOLDOWN_MS))
+def patch_panel_restart(image: Image, fast=False):
+    settle_ms = FAST_SETTLE_MS if fast else SETTLE_MS
+    settle, ec_timeout, post_ec, cooldown = (_ticks(m) for m in (settle_ms, EC_TIMEOUT_MS, POST_EC_MS, COOLDOWN_MS))
     state_machine = f"""
     sm:         mov   dptr, #{STATE:#06x}
                 movx  a, @dptr
@@ -512,7 +530,7 @@ def patch_panel_restart(image: Image):
                 movx  @dptr, a
     vs_done:    ret
     """
-    source = _counters_asm(state_machine) + "\n" + _table_asm(restart_records())
+    source = _counters_asm(state_machine) + "\n" + _table_asm(restart_records(fast))
     labels = image.place(source, "panel restart: counters, state machine, restart routine and table")
     _redirect(image, T0_VECTOR, T0_ISR, labels["t0_hook"], 0x02, "Timer 0 vector -> tick counter hook")
     _redirect(image, MAIN_LOOP_CALL, MAIN_LOOP_TARGET, labels["loop_hook"], 0x12,
@@ -614,14 +632,16 @@ def patch_clean_reset(image: Image, wait_tick):
 
 def build(base: bytes, version_build=None, probe_counters=False, panel_restart=False,
           stop_wait=None, clock_noncontinuous=False, burst=False, clean_reset=False,
-          allow_other_base=False) -> Image:
+          allow_other_base=False, fast_restart=False) -> Image:
+    if fast_restart and not panel_restart:
+        raise PatchError("--fast-restart needs --panel-restart")
     check_base(base, allow_other_base)
     image = Image(base)
     if version_build is not None:
         patch_version_build(image, version_build)
     restart_labels = None
     if panel_restart:
-        restart_labels = patch_panel_restart(image)          # includes the counters
+        restart_labels = patch_panel_restart(image, fast_restart)          # includes the counters
     elif probe_counters:
         patch_probe_counters(image)
     if stop_wait is not None:
@@ -654,6 +674,7 @@ def main(argv=None):
     parser.add_argument("--version-build", type=lambda t: int(t, 0), help="header byte 0x102")
     parser.add_argument("--probe-counters", action="store_true", help="diagnostic tick/loop counters")
     parser.add_argument("--panel-restart", action="store_true", help="the fix (includes the counters)")
+    parser.add_argument("--fast-restart", action="store_true", help="shorter waits for --panel-restart (Fix v1)")
     parser.add_argument("--stop-wait", type=lambda t: int(t, 0), help="experiment: PHY_STOP_WAIT_TIME")
     parser.add_argument("--clock-noncontinuous", action="store_true", help="experiment: LPCLK_CTRL = 3")
     parser.add_argument("--burst", action="store_true", help="experiment: DSI burst video mode")
@@ -666,7 +687,7 @@ def main(argv=None):
         image = build(base, version_build=args.version_build, probe_counters=args.probe_counters,
                       panel_restart=args.panel_restart, stop_wait=args.stop_wait,
                       clock_noncontinuous=args.clock_noncontinuous, burst=args.burst,
-                      clean_reset=args.clean_reset)
+                      clean_reset=args.clean_reset, fast_restart=args.fast_restart)
     except PatchError as error:
         sys.exit(f"error: {error}")
     data = bytes(image.data)

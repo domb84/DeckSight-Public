@@ -41,7 +41,7 @@ Diagnostics (pure reads through I2EC, ports 0x2E/0x2F):
 Before any bridge access:
   sudo systemctl stop decksight-brightnessctrl decksight-panel
 and afterwards:
-  sudo systemctl start decksight-brightnessctrl decksight-panel
+  sudo systemctl start decksight-brightnessctrl
 
 If a write fails part-way, DO NOT REBOOT: the old firmware is still running
 from the bridge's RAM, so simply run the same command again.
@@ -814,7 +814,8 @@ def run_write(image, simulate_from=None, recovery=False):
     finally:
         mailbox.close()
     print("\nDone. Shut the Deck down completely, then power it on, so the bridge loads the new firmware.")
-    print("Then restart the services: sudo systemctl start decksight-brightnessctrl decksight-panel")
+    print("If brightness control isn't running afterwards: sudo systemctl start decksight-brightnessctrl")
+    print("With a panel-restart image such as Fix v1, keep decksight-panel disabled. Stock needs it for the software fix.")
     return 0
 
 

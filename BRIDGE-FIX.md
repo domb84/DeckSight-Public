@@ -1,23 +1,139 @@
-# Fixing the DeckSight colour shift with new bridge firmware
+# DeckSight colour fix: Fix v1
 
-This puts a fix for the DeckSight green/colour cast (and the occasional
-static) into the firmware of the display bridge chip inside your Steam Deck.
-After a refresh-rate change, wake or boot, the bridge re-initialises the OLED
-panel itself, the way Valve's OLED Steam Deck does. No background service is
-needed afterwards, and the BIOS is not touched.
+Fix v1 is new firmware for the display bridge chip in your Steam Deck. It fixes
+the DeckSight green/colour cast and static by restarting the OLED panel after
+each refresh-rate change, wake or boot. You'll see a short black blink. It
+doesn't change the BIOS or need a background service.
 
-**Status:** tested on one Deck. 40 out of 40 refresh-rate switches ended with a
-clean picture (3 of them showed the fault for a moment before it cleared);
-sleep/wake was fine. Without it, about 1 switch in 20 stayed bad. Treat it as
-a community fix with no warranty: read "Going back" before you start.
+**Test results (one Deck):** all 40 refresh-rate switches ended with a clean
+picture. Two showed the fault briefly before the blink cleared it. Several
+sleep/wake cycles were fine too. Without a fix, about 1 switch in 20 stayed
+bad. Long-term use hasn't been tested. This is a community fix with no warranty.
 
-## Who it is for
+**Only for:** a Steam Deck **LCD** with the **DeckSight OLED** and **DeckSight r04
+BIOS**. Don't use it on a stock Deck, an OLED Deck or with another panel mod.
 
-- A **Steam Deck LCD with the DeckSight OLED panel**, running the **DeckSight
-  r04 BIOS**. (The fix replays r04's own panel start-up commands, so it is not
-  for a stock Deck or other panel mods.)
-- SteamOS in Desktop Mode, a terminal (Konsole), and your `sudo` password.
-- This repository on the Deck (the examples use `~/Dev/DeckSight-Public`).
+## Before you start
+
+- Plug in the charger and allow about 20 minutes.
+- Have a USB-C display or SSH access ready, in case the Deck's screen goes
+  dark. Read [Going back](#going-back) first.
+- In Desktop Mode, open Konsole. You need this repository and your `sudo`
+  password. If the repository is somewhere else, change the path in step 1.
+
+## Flash Fix v1
+
+> **Already on fix3 or another custom image?** Skip step 2. In step 3, set
+> `BACKUP` to your original stock backup instead of using the `ls` line.
+
+**1. Go to the repository and stop the DeckSight services.**
+
+```
+cd ~/Dev/DeckSight-Public
+sudo bash tools/install-panel-service.sh disable
+sudo systemctl stop decksight-brightnessctrl
+```
+
+If the second line says `not installed; run install first`, that's fine. **Don't
+install it.**
+
+**2. Back up your bridge firmware** (about 80 seconds).
+
+```
+sudo python3 tools/decksight-bridge-flash.py dump
+```
+
+It should say `version header 01 06 04` and `valid`. If not, **stop**. Copy the
+backup from `~/decksight-bridge/` to another device and keep it safe.
+
+**3. Build Fix v1 from your backup.**
+
+```
+BACKUP=$(ls -t ~/decksight-bridge/bridge-flash-01000-09000-2*.bin | head -1)
+python3 tools/bios/ocm_patch.py "$BACKUP" ~/decksight-bridge/decksight-fix-v1.bin \
+    --version-build 0xDE --panel-restart --fast-restart
+```
+
+The SHA-256 must be exactly:
+
+```
+c4cd7ba27c5ce8fd19131a23525ccf396271832b3dbf03ae9687a56de0db54dc
+```
+
+If it's different or you see an error, **stop and don't flash**. `is not the
+stock v1.06.04 image` means you didn't use a supported stock backup.
+
+**4. Flash it** (about 8 minutes, including another backup).
+
+```
+sudo python3 tools/decksight-bridge-flash.py write ~/decksight-bridge/decksight-fix-v1.bin
+```
+
+Type `FLASH` when asked. The screen may freeze or go dark. **Don't turn off the
+Deck or let it sleep until you see `Done`.** If you see `WRITE FAILED`, **don't
+reboot**. Run the same command again.
+
+**5. Shut down fully.** A restart isn't enough.
+
+```
+sudo systemctl poweroff
+```
+
+Wait 10 seconds, then turn the Deck on.
+
+## Check that it worked
+
+```
+cd ~/Dev/DeckSight-Public
+sudo systemctl stop decksight-brightnessctrl
+sudo python3 tools/decksight-bridge-check.py
+sudo python3 tools/decksight-bridge-flash.py fix-status
+sudo systemctl start decksight-brightnessctrl
+```
+
+You should see:
+
+- `0x01:0x99 = 0xde`
+- `f2` at the end of the ready bytes
+- `switch` is `on`, and `restarts` is at least 1
+
+Now change the refresh rate. After a short blink, the picture should be clean.
+Keep the old panel service disabled. You can remove it with
+`sudo bash tools/install-panel-service.sh uninstall`.
+
+## Going back
+
+- **Back to the stock bridge firmware** (uses your newest stock backup from
+  step 2):
+
+  ```
+  sudo systemctl stop decksight-brightnessctrl
+  sudo python3 tools/decksight-bridge-flash.py restore
+  sudo systemctl poweroff
+  ```
+
+  Then power on. To use the old panel service again:
+  `sudo bash tools/install-panel-service.sh enable`.
+
+- **Switch the fix off until the next power-off**, e.g. to compare:
+  `sudo python3 tools/decksight-bridge-flash.py fix-off` (`fix-on` turns it
+  back on). Stop `decksight-brightnessctrl` first, as above.
+
+- **If a write fails part-way:** don't reboot. The old firmware keeps running
+  from the bridge's memory until power-off, so run the same command again.
+
+- **If the internal screen stays dark after a reboot** (for example, power was
+  lost mid-write): use the external display or SSH and run
+
+  ```
+  sudo python3 tools/decksight-bridge-flash.py restore --recovery
+  sudo systemctl poweroff
+  ```
+
+  As a last resort, `sudo python3 tools/decksight-bridge-flash.py
+  bios-restore-request` followed by a reboot asks the BIOS to re-flash the
+  stock bridge firmware itself (this only works while the bridge isn't
+  starting).
 
 ## What gets flashed, hardware-wise
 
@@ -51,163 +167,40 @@ a community fix with no warranty: read "Going back" before you start.
   - notices each time the bridge reports "video stable" (refresh-rate change,
     wake, boot);
   - at boot/wake, waits until the EC has finished its own panel start-up;
-  - then runs the panel restart that DeckSight's panel service used to run
+  - then runs a shorter version of the panel restart that DeckSight's panel service used to run
     from Linux: display off, sleep in, re-send DeckSight's panel init, reset the
     bridge's DSI transmitter around the switch to video, and turn the display
-    on once video is flowing. You see this as a short black blink (about half
-    a second).
-  - The bridge reports version **1.6.D9** (stock is 1.6.04), and keeps a few
+    on once video is flowing. You see this as a short black blink (about
+    0.3 seconds).
+  - The bridge reports version **1.6.DE** (stock is 1.6.04), and keeps a few
     status counters you can read with `fix-status`.
 
 The stock firmware image isn't distributed here: you build the new image from
 **a backup of your own bridge**, and the builder refuses unless the backup is
 exactly the stock v1.06.04 image.
 
-## Before you start
-
-- **Plug in the charger.** Flashing takes about 7 minutes and must not be
-  interrupted by sleep, shutdown or a flat battery (the tool blocks sleep and
-  shutdown while it writes).
-- **Have a way in without the internal screen**, in case you need to undo
-  it: an external display on USB-C, or SSH from another computer.
-- Allow about 20 minutes.
-
-## Steps
-
-Run everything from the repository folder:
-
-```
-cd ~/Dev/DeckSight-Public
-```
-
-**1. Turn off the old DeckSight panel service** (if you installed it; it would
-restart the panel a second time). If it prints `not installed; run install
-first`, you never had it: that's fine, **don't** install it, just go to step 2.
-
-```
-sudo bash tools/install-panel-service.sh disable
-```
-
-**2. Stop the brightness service** (it shares the EC mailbox with the tool):
-
-```
-sudo systemctl stop decksight-brightnessctrl
-```
-
-**3. Back up your bridge firmware** (read-only, about 80 seconds):
-
-```
-sudo python3 tools/decksight-bridge-flash.py dump
-```
-
-It should end with `version header 01 06 04` and `valid`. The backup is saved
-in `~/decksight-bridge/`. **Copy it somewhere off the Deck too.** It is your
-way back to stock.
-
-**4. Build the fixed firmware from your backup** (no sudo needed):
-
-```
-BACKUP=$(ls -t ~/decksight-bridge/bridge-flash-01000-09000-2*.bin | head -1)
-python3 tools/bios/ocm_patch.py "$BACKUP" ~/decksight-bridge/decksight-bridge-fix3.bin \
-    --version-build 0xD9 --panel-restart --audit
-```
-
-The `SHA-256` line it prints should be
-`fc2896e35b158d2612f7420c30c37f4e4366cdd777371c8f16190ac70e1a771f`.
-If it says the base "is not the stock v1.06.04 image", **stop**: your bridge
-has different firmware and this fix hasn't been checked against it.
-
-**5. Flash it:**
-
-```
-sudo python3 tools/decksight-bridge-flash.py write ~/decksight-bridge/decksight-bridge-fix3.bin
-```
-
-It takes another backup (about 80 seconds), shows a summary and asks you to
-type `FLASH`. Then it erases, writes and verifies (about 6 minutes). The internal screen may
-freeze or go dark while it works; that's expected. Don't press the power
-button until it prints **Done**.
-
-**6. Shut down completely, then power on** (the bridge loads its firmware at
-power-up):
-
-```
-sudo systemctl poweroff
-```
-
-Wait about 10 seconds and switch the Deck on. Expect a short blink soon
-after the panel lights up: that is the bridge's first restart.
-
-## Check that it worked
-
-```
-cd ~/Dev/DeckSight-Public
-sudo systemctl stop decksight-brightnessctrl
-sudo python3 tools/decksight-bridge-check.py
-sudo python3 tools/decksight-bridge-flash.py fix-status
-sudo systemctl start decksight-brightnessctrl
-```
-
-- `bridge-check`: `0x01:0x99 = 0xd9` and `f2` in the ready bytes.
-- `fix-status`: `restarts` at least 1. It goes up by one after each refresh-rate
-  change, wake or boot.
-
-Leave the old panel service disabled; you can remove it later with
-`sudo bash tools/install-panel-service.sh uninstall`.
-
-## Going back
-
-- **Back to the stock bridge firmware** (uses your newest stock backup from
-  step 3):
-
-  ```
-  sudo systemctl stop decksight-brightnessctrl
-  sudo python3 tools/decksight-bridge-flash.py restore
-  sudo systemctl poweroff
-  ```
-
-  Then power on. To use the old panel service again:
-  `sudo bash tools/install-panel-service.sh enable`.
-
-- **Switch the fix off until the next power-off**, e.g. to compare:
-  `sudo python3 tools/decksight-bridge-flash.py fix-off` (`fix-on` turns it
-  back on). Stop `decksight-brightnessctrl` first, as above.
-
-- **If a write fails part-way:** don't reboot. The old firmware keeps running
-  from the bridge's memory until power-off, so run the same command again.
-
-- **If the internal screen stays dark after a reboot** (for example, power was
-  lost mid-write): use the external display or SSH and run
-
-  ```
-  sudo python3 tools/decksight-bridge-flash.py restore --recovery
-  sudo systemctl poweroff
-  ```
-
-  As a last resort, `sudo python3 tools/decksight-bridge-flash.py
-  bios-restore-request` followed by a reboot asks the BIOS to re-flash the
-  stock bridge firmware itself (this only works while the bridge isn't
-  starting).
-
 ## Known limitations
 
-- The fix **corrects** a bad start rather than preventing it: now and then you
-  may see the colour cast for a fraction of a second before the blink clears
-  it.
-- After a blink the panel briefly uses the brightness from the init commands;
-  touching the brightness slider puts yours back.
-- Moving the brightness slider at the exact moment of a refresh-rate change
-  could, rarely, collide with the restart (same as with the old panel
-  service).
-- Tested on one Deck. Game Mode over long periods hasn't been tested yet.
+- Fix v1 **corrects** the fault but doesn't prevent it, so you may briefly see
+  wrong colours before the blink.
+- In the emulator, the screen is black for about 0.28 seconds, and the restart
+  finishes about 0.4 seconds after the bridge reports stable video. The whole
+  switch can take longer.
+- The fix ignores another video restart during its own restart or the roughly
+  0.5 seconds afterwards. If the picture stays bad, change the refresh rate again.
+- After a blink, the panel may use its default brightness. Moving the
+  brightness slider restores your setting.
+- Moving the slider during a refresh-rate change could rarely interfere with
+  the restart.
+- It has been tested on one Deck. Long-term use and repeated cold boots haven't
+  been tested.
 
 ## More detail
 
-- [BRIDGE-FIRMWARE.md](BRIDGE-FIRMWARE.md): how the bridge, its flash and the
-  EC work, the flashing protocol, the patch, and the hardware test log.
-- [FIRMWARE-FIX.md](FIRMWARE-FIX.md) and
-  [GREEN-CAST-FINDINGS.md](GREEN-CAST-FINDINGS.md): how the fault was traced.
-- Source: `tools/decksight-bridge-flash.py` (backup/flash/restore),
-  `tools/bios/ocm_patch.py` (image builder), `tools/bios/asm8051.py`
-  (assembler), with tests in `tools/test_bridge_flash.py` and
-  `tools/bios/test_ocm_patch.py`.
+- [BRIDGE-FIX-HISTORY.md](BRIDGE-FIX-HISTORY.md): how we got to Fix v1,
+  including what didn't work.
+- [BRIDGE-FIRMWARE.md](BRIDGE-FIRMWARE.md): technical details and test log.
+- [GREEN-CAST-FINDINGS.md](GREEN-CAST-FINDINGS.md): how we traced the fault.
+- Tools: `tools/decksight-bridge-flash.py` (backup, flash and restore) and
+  `tools/bios/ocm_patch.py` (image builder). Their tests are in
+  `tools/test_bridge_flash.py` and `tools/bios/test_ocm_*.py`.
