@@ -853,6 +853,78 @@ class FollowPanelEnable(NativeBrightness):
             ocm_patch.build(self.stock, panel_restart=True, native_brightness=True, follow_panel_enable=True)
 
 
+class BrightnessCurve(unittest.TestCase):
+    """KWin 6.7.3's EDR sums against a panel whose light follows level ** G."""
+
+    @staticmethod
+    def white_change(table, slider, panel_gamma):
+        """How much normal white changes when EDR is fully on (1.0 = none)."""
+        def light(b):
+            return table[min(int(1000 + 495_000 * b) >> 9, len(table) - 1)] ** panel_gamma
+        headroom = min(1.04 / (0.04 + slider), 3.0)
+        raised = min((0.04 + slider) * headroom - 0.04, 1.0)
+        return light(raised) / light(slider) / headroom
+
+    def test_bounded_rising_and_reaches_both_limits(self):
+        for gamma in (None, 1.0, 1.8, 2.2, 3.0):
+            table = ocm_patch.brightness_table(gamma)
+            self.assertEqual(len(table), ocm_patch.BL_TABLE_ENTRIES)
+            self.assertEqual(table, sorted(table))
+            self.assertEqual(max(table), 0x900)
+            self.assertGreaterEqual(min(table), 0x280)
+            # the floor is reached unless the curve never goes that low (3.0: 0x30A)
+            self.assertEqual(min(table) == 0x280, gamma is None or self.unlimited(0, gamma) <= 0x280)
+            self.assertEqual(table[496_000 >> 9], 0x900)
+
+    @staticmethod
+    def unlimited(slider, gamma):
+        """The level the curve would use without the 0x280 floor."""
+        return 0x900 * ((0.04 + slider) / 1.04) ** (1 / gamma)
+
+    def test_matching_curve_keeps_white_steady(self):
+        for gamma in (1.8, 2.2):
+            table = ocm_patch.brightness_table(gamma)
+            # where the floor keeps the panel brighter than the curve asks, it can't match
+            checked = [p for p in range(5, 101, 5) if self.unlimited(p / 100, gamma) >= 0x280]
+            self.assertEqual(checked[0], 5 if gamma == 2.2 else 10)
+            for percent in checked:
+                with self.subTest(gamma=gamma, slider=percent):
+                    self.assertAlmostEqual(self.white_change(table, percent / 100, gamma), 1.0, delta=0.02)
+
+    def test_v2_line_makes_white_brighter_on_a_gamma_panel(self):
+        # what the user saw at 40%; a panel with linear light would go dimmer
+        line = ocm_patch.brightness_table()
+        self.assertGreater(self.white_change(line, 0.4, 2.2), 1.4)
+        self.assertLess(self.white_change(line, 0.4, 1.0), 0.8)
+
+
+@unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
+class GammaBrightnessImage(unittest.TestCase):
+    OPTIONS = dict(version_build=0xE4, panel_restart=True, fast_restart=True, native_brightness=True,
+                   advertise_oled=True, follow_panel_enable=True)
+
+    def setUp(self):
+        with open(STOCK, "rb") as f:
+            self.stock = f.read()
+
+    def test_only_the_table_differs_from_the_line(self):
+        line = bytes(ocm_patch.build(self.stock, **self.OPTIONS).data)
+        curve = bytes(ocm_patch.build(self.stock, brightness_gamma=2.2, **self.OPTIONS).data)
+        as_bytes = lambda table: b"".join(v.to_bytes(2, "big") for v in table)
+        at = line.index(as_bytes(ocm_patch.brightness_table()))
+        size = 2 * ocm_patch.BL_TABLE_ENTRIES
+        self.assertEqual(curve[at:at + size], as_bytes(ocm_patch.brightness_table(2.2)))
+        outside = [i for i in range(len(line)) if line[i] != curve[i] and not at <= i < at + size]
+        self.assertTrue(all(i >= ocm_patch.CRC_OFFSET for i in outside))
+
+    def test_option_limits(self):
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, panel_restart=True, brightness_gamma=2.2)
+        for gamma in (0.5, 3.5):
+            with self.assertRaises(ocm_patch.PatchError):
+                ocm_patch.build(self.stock, brightness_gamma=gamma, **self.OPTIONS)
+
+
 @unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
 class DphyExperiments(unittest.TestCase):
     """--stop-wait / --clock-noncontinuous: run the real DSI set-up (0x0103)

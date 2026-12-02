@@ -513,6 +513,32 @@ it arrives in the cooldown. `E3` restarts for it at every time tested, including
 longer restarts and much later video. Other tests cover normal switches, boot,
 wake, long off periods, repeated toggles and loops.
 
+### Brightness curve and KDE's EDR: `0xE4` (2026-11-30, emulator-tested, not flashed)
+
+With Fix v2, KDE 6.7.3's EDR starts for a PQ video (ffplay, `tools/hdr/edr_check.py`):
+at 40 %, sysfs brightness rose from 198401 to 496000 in about 3 s, then came
+back down. **The user saw a white window get brighter during the video, then
+dim again when it stopped.** KWin expects light to follow `(0.04 + b) / 1.04`
+at slider position `b`, and darkens everything else to match. Getting brighter
+means the panel's light rose by more than KWin's 2.36x. Ignoring the driver's
+curve, v2's straight line (about `0x51A` to `0x900`) only does that if light
+rises faster than about level^1.5. **The real exponent hasn't been measured**;
+2.2 is what Valve's bridge uses for its own panels.
+
+`0xE4` (SHA-256 `87a4c2ef…`) is Fix v2 plus `--brightness-gamma 2.2`. Only the
+brightness table, version byte and CRC differ. The limits are still
+`0x280`-`0x900`. On a 2.2 panel, the model keeps white within 2 % at every
+5 % step from 5 to 100 % (v2: up to about +52 %). If the real exponent is 1.8,
+white would dim by 4-18 % at 10-80 %. On a 2.2 panel, the same slider position
+is also brighter than on v2: about +36 % at 10 %, +54 % at 20-30 %, +48 % at
+40 % and +14 % at 80 %.
+
+The first highlights clip had no peak brightness, so KWin assumed 10,000 nits
+and its tone mapping put 1,000 nits at 0.95x normal white. That explains why no
+patch looked brighter than white, so that run says nothing about highlights.
+The clips now include their peak. `exact.mp4` (400 nits) fits in the headroom
+at 40 %, so KWin shouldn't compress it.
+
 ## Preventing the fault instead of correcting it: D-PHY experiments
 
 The restart can't be invisible (sleep-in/out needs ≥ 120 ms), and no readable
