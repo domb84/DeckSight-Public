@@ -819,7 +819,8 @@ def run_write(image, simulate_from=None, recovery=False):
         print("This image sets the brightness itself: keep decksight-brightnessctrl DISABLED.")
     else:
         print("If brightness control isn't running afterwards: sudo systemctl enable --now decksight-brightnessctrl")
-    print("With a panel-restart image such as Fix v1, keep decksight-panel disabled. Stock needs it for the software fix.")
+    print("Fix v1 and v2 don't need decksight-panel. To remove it: sudo bash tools/install-panel-service.sh uninstall")
+    print("(Only the stock bridge firmware needs it, for the older software fix.)")
     return 0
 
 
