@@ -593,9 +593,20 @@ datasheet.
 - `48 03`: the Android comment suggests the low bits select the DSI mode. `03`
   is probably video mode (DeckSight runs video mode); the high bits select
   high-frame-rate modes.
-- `53`: `E0` in both other set-ups; on some other DDICs those bits relate to
-  brightness control and high-brightness modes. **`69` vs `E0` could affect
-  brightness range and dimming. Test it while watching, not blind.**
+- `53`: AYN's ICNA3520 device tree (same family, Odin 2 Thor / Odin 3)
+  describes its `53 E0` as "HBM_MODE = HBM1, BCTL = On, BC_DIM_EN = Off,
+  BC_DC_EN = Off, HBM_EN = Off". Those are five fields in one byte, but **the
+  bit positions aren't given**. `E0` = `1110 0000`, so HBM_MODE and BCTL are in
+  bits 7-5, and BC_DIM_EN, BC_DC_EN and HBM_EN are 0 somewhere in bits 4-0. In
+  standard MIPI DCS, bit 5 is BCTL, bit 3 is display dimming and bit 2 is
+  backlight. If Chipone follows that, r04's **`69` = `0110 1001`** has a
+  different HBM_MODE in bits 7-6, BCTL on, **dimming on (bit 3)**, and bit 0
+  set (HBM_EN or BC_DC_EN?). All of this is inferred. Dimming on would make
+  the panel fade brightness changes, which matters for EDR's quick changes,
+  and a set HBM/DC bit could affect peak brightness or PWM. **Test it while
+  watching, not blind.** The ICNA3520's `48` comments: `00` = normal, `10` = HF1
+  mode, DSI_MODE = through GRAM. So r04's `03` is probably a different
+  DSI_MODE (video) in the low bits.
 - The 60 ms sleep-out wait is shorter than both others use (120 ms). Commands
   sent while the controller is still starting up are a possible factor in bad
   starts (not tested).
