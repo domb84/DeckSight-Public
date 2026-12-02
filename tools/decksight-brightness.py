@@ -37,7 +37,7 @@ SINK_CAP, LEVEL, CONTROL, ENABLE = 0x317, 0x320, 0x32E, 0x32F
 OLED_BIT = 0x10
 DPCD_PAGE = 0x13                    # bridge page for DPCD 0x300-0x3FF
 MIN_MILLINITS, MAX_MILLINITS = 1000, 496_000
-MANUAL_BUILD, NATIVE_BUILDS = 0xE1, (0xE2, 0xE3)
+MANUAL_BUILD, NATIVE_BUILDS = 0xE1, (0xE2, 0xE3, 0xE4)
 # Floating DPCD zones, bridge page 0x31: (low, high) registers for zones 0-3.
 # Each value is DPCD address >> 5 (a 32-byte block). Only zones 2 and 3 are
 # ever written, with the values Valve's Galileo firmware writes there.
@@ -103,7 +103,7 @@ def millinits(percent):
 
 def status(aux, mailbox, out=print):
     out(f"bridge firmware build byte = {mailbox.read8(0x01, 0x99):#04x}"
-        "  (0xde Fix v1, 0xe1 brightness test, 0xe2 native brightness, 0xe3 Fix v2)")
+        "  (0xde Fix v1, 0xe1 brightness test, 0xe2 native brightness, 0xe3 Fix v2, 0xe4 2.2-curve test)")
     out(f"switch 0x01:0xB9 = {mailbox.read8(0x01, 0xB9):#04x}  (0x00 all on, 0xd1 fix off, 0xd2 brightness off)")
     out(f"AUX device {aux.path}")
     same = True

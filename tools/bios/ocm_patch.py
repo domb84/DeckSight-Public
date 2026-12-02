@@ -50,6 +50,10 @@ Experiments (D-PHY settings where r04 differs from the Linux driver):
                       (the driver's panel on/off signal). Never start a
                       restart while it's off, and if it goes off during or
                       after one, restart again for the next video.
+  --brightness-gamma G  EXPERIMENT (needs --native-brightness): instead of
+                      v2's straight line, use a curve for a panel whose light
+                      follows level^G, matched to KDE's EDR so normal white
+                      stays steady. Same 0x280-0x900 limits. G is not measured.
   --stop-wait N       PHY_STOP_WAIT_TIME (DSI 0xA4 bits 8-15) = N instead of
                       0 (Linux dw-mipi-dsi: 0x20). The DSI set-up (0x0103)
                       builds 0xA4 from the lane count with the other bytes
@@ -223,6 +227,7 @@ DPCD_ZONES = ((0x3190, 0x300 >> 5), (0x3194, 0), (0x3198, 0x320 >> 5), (0x319C, 
 INIT_CALL, INIT_TARGET = 0x200A, 0x3C99   # video_init, before it waits for the EC (HPD still low)
 DBV_MIN, DBV_MAX = 0x280, 0x900   # decksight-brightnessctrl's range; never exceed 0x900
 MAX_NITS = 496                    # what the driver computes from the r04 EDID (max FALL 106)
+KWIN_ZERO_LIGHT = 0.04            # KWin 6.7.3: light at slider 0, relative to full
 BL_TABLE_ENTRIES = 1024           # one per 512 millinits (covers 0-524 nits)
 
 
@@ -339,20 +344,30 @@ def _ticks(ms):
     return value
 
 
-def brightness_table():
-    """Panel level (DCS 0x51) for each 512-millinit step. Straight line from
-    DBV_MIN to DBV_MAX over 1..MAX_NITS: the same feel as the old service.
-    The panel's real light output has not been measured."""
+def brightness_table(gamma=None):
+    """Panel level (DCS 0x51) for each 512-millinit step, DBV_MIN to DBV_MAX.
+
+    gamma None (Fix v2): a straight line over 1..MAX_NITS, the same feel as the
+    old service.
+    gamma G: assumes the panel's light follows level ** G (NOT measured) and
+    makes it follow what KWin's EDR assumes, (0.04 + b) / 1.04 of full light at
+    slider position b. Then KWin's dimming cancels the rise in panel light and
+    normal white stays steady. Valve's bridge uses the same kind of curve (2.2)."""
     low, high = 1000, MAX_NITS * 1000
     table = []
     for i in range(BL_TABLE_ENTRIES):
         # highest level this entry stands for, so full brightness reaches DBV_MAX
         level = min(max(i * 512 + 511, low), high)
-        table.append(DBV_MIN + round((level - low) * (DBV_MAX - DBV_MIN) / (high - low)))
+        fraction = (level - low) / (high - low)
+        if gamma is None:
+            table.append(DBV_MIN + round(fraction * (DBV_MAX - DBV_MIN)))
+        else:
+            light = (KWIN_ZERO_LIGHT + fraction) / (1 + KWIN_ZERO_LIGHT)
+            table.append(max(DBV_MIN, round(DBV_MAX * light ** (1 / gamma))))
     return table
 
 
-def _brightness_asm():
+def _brightness_asm(gamma=None):
     """(code after the state machine, routines). bl_send is a leaf: it calls
     nothing and leaves R0, R4 and R5 alone, so it fits where wait_tick does."""
     poll = f"""
@@ -455,7 +470,7 @@ def _brightness_asm():
                 ljmp  rs_fifo
     """
     table = "bl_table:\n" + "\n".join(
-        "    db " + ", ".join(f"{v >> 8:#04x}, {v & 0xFF:#04x}" for v in brightness_table()[i:i + 8])
+        "    db " + ", ".join(f"{v >> 8:#04x}, {v & 0xFF:#04x}" for v in brightness_table(gamma)[i:i + 8])
         for i in range(0, BL_TABLE_ENTRIES, 8))
     return poll, routines + table
 
@@ -540,11 +555,11 @@ def _follow_asm():
     return gate, rest
 
 
-def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False):
+def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False, gamma=None):
     gate, follow_rest = _follow_asm() if follow else ((lambda label: ""), "")
     a4_else = "sm_a5_jump" if follow else "sm_done"
     a5_jump = "sm_a5_jump: ljmp  sm_a5" if follow else ""
-    after, routines = _brightness_asm() if brightness else (f"ljmp  {MAIN_LOOP_TARGET:#06x}", "")
+    after, routines = _brightness_asm(gamma) if brightness else (f"ljmp  {MAIN_LOOP_TARGET:#06x}", "")
     bl_dispatch = f"""cjne  r1, #{BL_RECORD:#04x}, rs_notbl
                 ljmp  rs_bl
     rs_notbl:   """ if brightness else ""
@@ -881,7 +896,11 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
           stop_wait=None, clock_noncontinuous=False, burst=False, clean_reset=False,
           allow_other_base=False, fast_restart=False,
           native_brightness=False, advertise_oled=False,
-          follow_panel_enable=False) -> Image:
+          follow_panel_enable=False, brightness_gamma=None) -> Image:
+    if brightness_gamma is not None and not native_brightness:
+        raise PatchError("--brightness-gamma needs --native-brightness")
+    if brightness_gamma is not None and not 1.0 <= brightness_gamma <= 3.0:
+        raise PatchError("--brightness-gamma must be 1.0-3.0")
     if follow_panel_enable and not advertise_oled:
         raise PatchError("--follow-panel-enable needs --advertise-oled (the driver must send the signal)")
     if native_brightness and not panel_restart:
@@ -897,7 +916,7 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
     restart_labels = None
     if panel_restart:
         restart_labels = patch_panel_restart(image, fast_restart, native_brightness,
-                                             follow_panel_enable)          # includes the counters
+                                             follow_panel_enable, brightness_gamma)          # includes the counters
     elif probe_counters:
         patch_probe_counters(image)
     if native_brightness:
@@ -939,6 +958,8 @@ def main(argv=None):
                         help="tell the driver to use them (needs --native-brightness)")
     parser.add_argument("--follow-panel-enable", action="store_true",
                         help="restart the panel only while the driver has it enabled")
+    parser.add_argument("--brightness-gamma", type=float, metavar="G",
+                        help="experiment: brightness curve for a panel whose light follows level^G")
     parser.add_argument("--stop-wait", type=lambda t: int(t, 0), help="experiment: PHY_STOP_WAIT_TIME")
     parser.add_argument("--clock-noncontinuous", action="store_true", help="experiment: LPCLK_CTRL = 3")
     parser.add_argument("--burst", action="store_true", help="experiment: DSI burst video mode")
@@ -953,7 +974,8 @@ def main(argv=None):
                       clock_noncontinuous=args.clock_noncontinuous, burst=args.burst,
                       clean_reset=args.clean_reset, fast_restart=args.fast_restart,
                       native_brightness=args.native_brightness, advertise_oled=args.advertise_oled,
-                      follow_panel_enable=args.follow_panel_enable)
+                      follow_panel_enable=args.follow_panel_enable,
+                      brightness_gamma=args.brightness_gamma)
     except PatchError as error:
         sys.exit(f"error: {error}")
     data = bytes(image.data)
