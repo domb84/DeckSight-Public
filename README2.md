@@ -1,5 +1,24 @@
 # DeckSight: firmware and panel findings
 
+> **Desktop Mode colours:** KDE's colour profile source for the built-in screen
+> controls whether colours look vivid or more natural. To change it, run this
+> in Desktop Mode, without `sudo`:
+>
+> ```sh
+> kscreen-doctor output.eDP-1.colorProfileSource.sRGB
+> ```
+>
+> - **`sRGB`:** KDE treats the wide-colour OLED like a standard screen, so
+>   colours look **more vivid and saturated**. This was the setting on the Deck
+>   we tested.
+> - **`EDID`:** KDE uses the panel colours listed in DeckSight's EDID. Colours
+>   look **less vivid**, but should be closer to how they're meant to look.
+>
+> Change `sRGB` to `EDID` in the command to try the other setting. You can also
+> change this in **System Settings → Display & Monitor**. It takes effect straight
+> away and doesn't affect the bridge firmware fix. Night Light also makes colours
+> look warmer while it's on.
+
 What reverse engineering of the DeckSight r04 BIOS and the live hardware has
 established so far. Statements are marked **confirmed** (checked against the
 firmware image or the running Deck) or **inferred** (strong evidence, no
