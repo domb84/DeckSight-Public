@@ -50,17 +50,20 @@ support. It's been tested on Valve's 7.2.7 kernel.
 > **Already using Fix v1 or another custom image?** Skip step 2. In step 3, set
 > `BACKUP` to your original stock backup instead of using the `ls` line.
 
-**1. Go to the repository and turn off the old DeckSight services.**
+**1. Go to the repository, remove the old panel service and turn off the old
+brightness service.**
 
 ```
 cd ~/Dev/DeckSight-Public
-sudo bash tools/install-panel-service.sh disable
+sudo bash tools/install-panel-service.sh uninstall
 sudo systemctl disable --now decksight-brightnessctrl
 ```
 
-It's fine if either service isn't installed. If you see `not installed; run
-install first`, **don't install it**. From now on, the brightness slider won't
-work until Fix v2 is running.
+Fix v1 and v2 do the panel restart in the bridge, so `decksight-panel` isn't
+needed. `uninstall` is safe even if it was never installed, and doesn't touch
+the brightness service. It's also fine if the brightness service isn't
+installed. From now on, the brightness slider won't work until Fix v2 is
+running.
 
 **Keep both services off while you use Fix v2.** The old brightness service
 would also try to control the panel. **Installing DeckSight Brightness Control
@@ -138,9 +141,6 @@ Now check these:
 3. The picture comes back when you switch between Game Mode and Desktop Mode,
    and after sleep.
 
-You can remove the old panel service with
-`sudo bash tools/install-panel-service.sh uninstall`.
-
 ## Use Fix v1 instead
 
 Fix v1 fixes the colour fault but still needs the old brightness service. It
@@ -200,7 +200,9 @@ should be at least 1.
   sudo systemctl poweroff
   ```
 
-  Then power on. To use the old panel service again:
+  Then power on. Stock firmware doesn't fix the colour fault, so to use the old
+  software fix again, install the panel service and set it to start at boot:
+  `sudo bash tools/install-panel-service.sh install` then
   `sudo bash tools/install-panel-service.sh enable`.
 
 - **Back to Fix v1:** follow [Use Fix v1 instead](#use-fix-v1-instead), using your

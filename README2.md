@@ -51,7 +51,8 @@ brightness, replacing `decksight-brightnessctrl`: see
 
 The earlier software fix, `tools/decksight-panel-service.py` (installed with
 `tools/install-panel-service.sh`), still works for anyone who doesn't want to
-flash the bridge. Don't run both.
+flash the bridge. With Fix v1 or v2, uninstall it:
+`sudo bash tools/install-panel-service.sh uninstall`.
 
 ### Likely root cause
 
