@@ -8,6 +8,7 @@ DECKSIGHT_OCM_STOCK) and are skipped without it. The assembler's encodings were
 also cross-checked against Rizin's 8051 disassembler (84 instruction forms).
 """
 
+import hashlib
 import os
 import sys
 import unittest
@@ -711,6 +712,13 @@ class FollowPanelEnable(NativeBrightness):
                 c.xdata[ocm_patch.TICK_COUNTER], c.xdata[ocm_patch.TICK_COUNTER + 1] = count & 0xFF, count >> 8
                 c.iram[ocm_patch.TICK_RAW] = c.iram[ocm_patch.TICK_SEEN] = state["ticks"] & 0xFF
             cpu.hooks[self.labels["restart"]] = restart
+
+            def one_tick(c):          # wait_tick: time passes, events still happen
+                state["ticks"] += 1
+                apply_until(state["ticks"])
+                c.iram[ocm_patch.TICK_RAW] = state["ticks"] & 0xFF
+            cpu.hooks[self.labels["wait_tick"]] = one_tick
+            self.cpu = cpu
             while state["ticks"] * 1.13 < end_ms:
                 state["ticks"] += 1
                 apply_until(state["ticks"])
@@ -923,6 +931,145 @@ class GammaBrightnessImage(unittest.TestCase):
         for gamma in (0.5, 3.5):
             with self.assertRaises(ocm_patch.PatchError):
                 ocm_patch.build(self.stock, brightness_gamma=gamma, **self.OPTIONS)
+
+
+@unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
+class SleepOnPanelOff(FollowPanelEnable):
+    """Every --follow-panel-enable test again with early sleep, plus its own."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        image = ocm_patch.Image(cls.stock)
+        cls.labels = ocm_patch.patch_panel_restart(image, True, True, True, None, True)
+        cls.data = image.finish()
+
+    def machine(self, *args, **kwargs):
+        cpu, state = super().machine(*args, **kwargs)
+        cpu.iram[ocm_patch.STREAM_STABLE] = 1
+        cpu.xdata.log.clear()
+        return cpu, state
+
+    def commands(self):
+        """(tick, DCS command) for every short write sent outside a restart."""
+        return [(ticks, value >> 8 & 0xFF) for ticks, register, value in self.registers(self.cpu.xdata.log)
+                if register & 0xFF == 0x6C and value & 0xFF == 0x05]
+
+    def test_idle_off_sleeps_the_panel_then_the_next_video_restarts_it(self):
+        restarts = self.replay([(100, "off"), (600, "on"), (700, "stable")], 4000)
+        sent = self.commands()
+        self.assertEqual([c for _, c in sent], [0x28, 0x10])
+        (t_off, _), (t_sleep, _) = sent
+        self.assertLess(t_off * 1.13, 100 + 10)                  # within a few ms of the signal
+        self.assertGreaterEqual(t_sleep - t_off, ocm_patch.DISPLAY_OFF_TICKS)
+        self.assertLess(t_sleep * 1.13, 100 + 100)               # inside the 0.1-0.15 s window
+        self.assertEqual((self.cpu.xdata[ocm_patch.SLEEP_COUNT], self.cpu.xdata[ocm_patch.SLEEP_RESULT]), (1, 1))
+        self.assertEqual(len(restarts), 1)
+        self.assertGreater(restarts[0][0], 700)
+        self.assertEqual(self.final_state, 0)
+
+    def test_recorded_desktop_switch_sleeps_once(self):
+        restarts = self.replay(self.desktop_switch(2300), 6000)
+        self.assertEqual([c for _, c in self.commands()], [0x28, 0x10])    # only for the first "off"
+        self.assertEqual(len(restarts), 1)
+        self.assertGreaterEqual(restarts[0][0], 2300 + 100)
+
+    def test_cooldown_off_also_sleeps(self):
+        restarts = self.replay([(100, "stable"), (700, "off"), (1300, "on"), (1400, "stable")], 6000)
+        first_end = restarts[0][1]
+        self.assertTrue(first_end < 700 < first_end + ocm_patch.COOLDOWN_MS * 1.13)   # "off" is in A4
+        self.assertEqual([c for _, c in self.commands()], [0x28, 0x10])
+        self.assertEqual(len(restarts), 2)
+
+    def test_never_while_the_ec_may_be_busy(self):
+        for events in ([(100, "stable"), (150, "off")],                          # A1
+                       [(100, "stable"), (130, "ec-start"), (180, "off")],       # A2
+                       [(100, "stable"), (130, "ec-start"), (220, "ec-end"), (250, "off")]):  # A3
+            with self.subTest(events=events):
+                self.replay(events, 3000)
+                self.assertEqual(self.commands(), [])
+
+    def test_fix_off_behaves_exactly_like_v2(self):
+        events = [(100, "off"), (600, "on"), (700, "stable"), (1500, "off"), (2100, "on")]
+        original = FollowPanelEnable.machine
+
+        def disabled(test, *a, **k):
+            cpu, state = original(test, *a, **k)
+            cpu.xdata[ocm_patch.ENABLE] = ocm_patch.DISABLED
+            return cpu, state
+        FollowPanelEnable.machine = disabled
+        try:
+            ours = self.replay(events, 5000)
+            ours_state, ours_sent = self.final_state, self.commands()
+            follow = FollowPanelEnable("test_restart_never_triggers_itself")
+            FollowPanelEnable.setUpClass()
+            v2 = follow.replay(events, 5000)
+        finally:
+            FollowPanelEnable.machine = original
+        self.assertEqual(ours_sent, [])
+        self.assertEqual((len(ours), ours_state), (len(v2), follow.final_state))
+
+    def test_each_failed_check_sends_nothing_and_says_why(self):
+        cases = {0x81: lambda c: c.xdata.__setitem__(0xC034, 1),
+                 0x82: lambda c: c.xdata.__setitem__(0xC004, 0),
+                 0x83: lambda c: c.iram.__setitem__(ocm_patch.STREAM_STABLE, 0),
+                 0x84: lambda c: c.xdata.__setitem__(0xC074, 0x01)}
+        for result, block in cases.items():
+            with self.subTest(result=hex(result)):
+                cpu, state = self.machine(instructions_per_tick=400)
+                block(cpu)
+                cpu.xdata[ocm_patch.PANEL_ENABLE] = 0
+                cpu.xdata.log.clear()
+                cpu.call(self.labels["panel_sleep"], 2_000_000)
+                self.assertEqual(cpu.xdata[ocm_patch.SLEEP_RESULT], result)
+                self.assertEqual(cpu.xdata[ocm_patch.SLEEP_COUNT], 0)
+                sent = [v for _, r, v in self.registers(cpu.xdata.log) if r & 0xFF == 0x6C]
+                self.assertEqual(sent, [])
+
+    def test_queue_that_stops_emptying_after_display_off_stops_there(self):
+        cpu, state = self.machine(instructions_per_tick=400)
+        cpu.xdata[ocm_patch.PANEL_ENABLE] = 0
+        cpu.xdata.log.clear()
+
+        class Stuck(type(cpu.xdata)):
+            sent = False
+
+            def __setitem__(self, address, value):
+                super().__setitem__(address, value)
+                if address == 0xC06D and value == 0x28:
+                    type(self).sent = True
+                    bytearray.__setitem__(self, 0xC074, 0x00)
+
+            def __getitem__(self, address):
+                return 0x00 if address == 0xC074 and type(self).sent else super().__getitem__(address)
+        cpu.xdata.__class__ = Stuck
+        cpu.call(self.labels["panel_sleep"], 5_000_000)
+        sent = [v >> 8 & 0xFF for _, r, v in self.registers(cpu.xdata.log) if r & 0xFF == 0x6C]
+        self.assertEqual((sent, cpu.xdata[ocm_patch.SLEEP_RESULT]), ([0x28], 0x85))
+
+    def test_stack_while_sleeping(self):
+        cpu, state = self.machine(instructions_per_tick=400)
+        cpu.hooks[ocm_patch.MAIN_LOOP_TARGET] = lambda c: None
+        cpu.xdata[ocm_patch.PANEL_ENABLE] = 0
+        cpu.call(self.labels["loop_hook"], 5_000_000)
+        self.assertEqual(cpu.xdata[ocm_patch.SLEEP_RESULT], 1)
+        self.assertLessEqual(state["max_sp"], 0xEF + 6)
+
+    def test_start_up_clears_the_counters_and_v2_is_unchanged(self):
+        options = dict(panel_restart=True, fast_restart=True, native_brightness=True,
+                       advertise_oled=True, follow_panel_enable=True)
+        data = bytes(ocm_patch.build(self.stock, sleep_on_panel_off=True, **options).data)
+        cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = bytearray(b"\xa5" * 0x10000)
+        cpu.call(data[ocm_patch.INIT_CALL + 1] << 8 | data[ocm_patch.INIT_CALL + 2], 10_000)
+        self.assertEqual((cpu.xdata[ocm_patch.SLEEP_COUNT], cpu.xdata[ocm_patch.SLEEP_RESULT]), (0, 0))
+        self.assertEqual(cpu.xdata[0x1332], 0xA5)
+        v2 = bytes(ocm_patch.build(self.stock, version_build=0xE3, **options).data)
+        self.assertEqual(hashlib.sha256(v2).hexdigest(),
+                         "0eadeed18b6580e17e10044a25d5e09e54909f96ae6c6e108c170c0505f51998")
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, sleep_on_panel_off=True, panel_restart=True)
 
 
 @unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")

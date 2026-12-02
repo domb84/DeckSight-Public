@@ -539,6 +539,100 @@ patch looked brighter than white, so that run says nothing about highlights.
 The clips now include their peak. `exact.mp4` (400 nits) fits in the headroom
 at 40 %, so KWin shouldn't compress it.
 
+## Early panel sleep: `0xE5` (2026-12-02, emulator-tested, not flashed)
+
+`--sleep-on-panel-off` (needs `--follow-panel-enable`). `0xE5` (SHA-256
+`b010f464…`) is Fix v2 plus this option. On `0xE2`, DPCD `0x32F` dropped
+about 0.1-0.15 s before `SINK_STATUS`, while video was still running. So when
+the driver clears `0x32F` with the fix idle or cooling down, `0xE5` sends
+`05 28` (display off), waits 20 ticks and sends `05 10` (sleep in). The DSI
+reset that follows happens with the panel asleep, closer to Valve's order.
+Fix v2's restart still runs when video comes back, so faults are still
+corrected.
+
+- It only sends in idle or `A4`, never in `A1`-`A3` where the EC may be using the
+  link, and only with video mode, the host running, `0x66` = 1 and empty
+  FIFOs. All waits are bounded. Result codes in DPCD `0x331`: 1 = sent, `0x81`
+  command mode, `0x82` host in reset, `0x83` no stable video, `0x84` FIFO
+  busy, `0x85` stopped after display off. `0x330` counts sleeps sent. Both
+  are shown by `decksight-brightness.py status`.
+- With `fix-off`, it sends nothing and behaves exactly like v2 (tested).
+- The stack stays within the existing limit, and the v1 and v2 builds are
+  unchanged. `SleepOnPanelOff` reruns every `FollowPanelEnable` test, including
+  the replay of the recorded Desktop switch: it sleeps once, then restarts once
+  for the second video.
+- **What to measure:** v2 showed the fault briefly before the blink cleared it
+  in 2-3 of 40 changes ("cleared"). If the panel is asleep during the reset,
+  those brief faults should stop and each switch should be one continuous
+  black. This does NOT yet test whether the full restart is still needed;
+  that's a later build with a lighter wake-up.
+
+## Panel start-up commands compared (2026-12-02)
+
+All three are for the Chipone ICNA3512. The Odin 2 Portal Android set-up is
+from AYN's device tree in LineageOS
+(`dsi-panel-icna3512-1080p-dsc-cmd.dtsi`, `timing@4`, 60 Hz).
+
+| | DeckSight r04 (the EC; Fix v1/v2 repeat it) | Linux mainline | Odin 2 Portal Android |
+|---|---|---|---|
+| Hardware reset | none (no reset line control known) | 20/20/20 ms pulse | 1/0/1, 20 ms each |
+| Wait after sleep out (`11`) | **60 ms** | 120 ms | 120 ms |
+| `48` (DSI mode) | `03` | `20` (165 Hz) | `00` at 60/90 Hz, `20` at 165 Hz, `30` at 144/120 Hz; comment: "HFR_MODE ..., DSI_MODE = Command Mode - Through GRAM" |
+| `53` (write control display) | **`69`** | `E0` | `E0` |
+| DSC | turned off (`07` packets) | on: PPS packet | on: vendor `C6`/`C7`-`C9` (10 bpc, 10 bpp, one 1080 x 20 slice) |
+| Tearing effect | `34`, `44 00 10`, `35` | `35 00` | `35` |
+| Page `0x0F` reg `CE` | not set | `22` | `52` |
+| Other vendor writes | page 2 `ED 00 30`; page 1 `B4 10 00 00 03 10` | none | PWM/HBM area (page 7 `E5`), CE, edge, contrast, HDR, HDR dimming, SLR and paper mode (page 14), `BC Control 2` (page 5), `Timing Control 1` and PWM control, which change with refresh rate |
+| Unlock `FD` relocked | no | no | yes (`FD A5 A5`) |
+| Display on | then video | after PPS + 20 ms | then wait 120 ms |
+| Brightness (`51`) | `09 00` = `0x900` (6 bytes) | through the backlight device (max 4096) | Android max 3515 |
+
+The meanings come only from the vendor's comments. Nothing is from a
+datasheet.
+
+- `48 03`: the Android comment suggests the low bits select the DSI mode. `03`
+  is probably video mode (DeckSight runs video mode); the high bits select
+  high-frame-rate modes.
+- `53`: `E0` in both other set-ups; on some other DDICs those bits relate to
+  brightness control and high-brightness modes. **`69` vs `E0` could affect
+  brightness range and dimming. Test it while watching, not blind.**
+- The 60 ms sleep-out wait is shorter than both others use (120 ms). Commands
+  sent while the controller is still starting up are a possible factor in bad
+  starts (not tested).
+- The Android picture-enhancement registers (CE, edge, contrast, SLR, paper
+  mode) aren't set by DeckSight, so they're at the controller's defaults or
+  were set some other way. They may affect colour and sharpness.
+- **Suggested order for tests, one change at a time, through
+  `decksight-panel-dcs.py` on a running panel or as a firmware build:**
+  (1) 120 ms after sleep out in the restart table, (2) `53 E0`, (3) `CE 22`.
+  Don't copy the Android PWM/HBM or timing blocks: they're tied to
+  that device's command mode and refresh rates.
+
+## Display stream compression (DSC) on the panel link (2026-12-02, feasibility)
+
+- **The panel supports it**: Android runs the ICNA3512 with DSC at 10 bpc and
+  10 bpp, one 1080 x 20 slice per line, in command mode.
+- **The stock bridge firmware has partial support**: `SW_PANEL_INFO_1` bit 1
+  becomes IRAM `0x9D` = 2 (`f_0666`, `0x06C0`). Emulating set-up with DSC on
+  changes only `0x0148` (0 to `0x15`), PLL `0x7010` (`0x40` to 0) and DSI
+  `0xC0F0` (1). It doesn't change any DSI timing and **doesn't program the PPS
+  registers** (page `0x02` `0x80`-`0xEF`; set-up only uses the computed timing
+  at `0x0214`-`0x0226`). `0x9D` is read in about 12 more places
+  (`0x05EC`, `0x07F0`-`0x0860`, `0x2274`-`0x2312`), which haven't been traced.
+  So DSC would need PPS programming written by us, the panel's DSC set-up, and
+  checks of every `0x9D` path.
+- **It only helps the bridge-to-panel link.** The host link is 2 x 2.7 Gbps =
+  4.32 Gbps of data. 1080 x 1920 with the Lua blanking (1240 x 1998) at 8 bpc
+  needs 24 bits x 2.48 Mpx per frame, so about 72 Hz is the limit. **80 Hz
+  (198.2 MHz x 24 = 4.76 Gbps) shouldn't fit at 8 bpc**, so the driver probably
+  sends **6 bpc** at about 73-80 Hz (not checked: needs root to read
+  `/sys/kernel/debug/dri/0/eDP-1/output_bpc` or similar). 90 Hz would need a
+  faster host link (HBR2 or 4 lanes; the bridge reports 4 x 5.4 Gbps as its
+  own defaults after a wake, but the board wiring and the APU's eDP lanes
+  haven't been checked) as well as DSC on the panel link.
+- **Verdict: possible, but a large project with two unknowns that need
+  hardware tests (host link speed, then PPS).** Check bpc at 80 Hz first.
+
 ## Preventing the fault instead of correcting it: D-PHY experiments
 
 The restart can't be invisible (sleep-in/out needs ≥ 120 ms), and no readable

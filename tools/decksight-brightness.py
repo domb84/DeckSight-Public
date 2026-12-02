@@ -37,7 +37,7 @@ SINK_CAP, LEVEL, CONTROL, ENABLE = 0x317, 0x320, 0x32E, 0x32F
 OLED_BIT = 0x10
 DPCD_PAGE = 0x13                    # bridge page for DPCD 0x300-0x3FF
 MIN_MILLINITS, MAX_MILLINITS = 1000, 496_000
-MANUAL_BUILD, NATIVE_BUILDS = 0xE1, (0xE2, 0xE3, 0xE4)
+MANUAL_BUILD, NATIVE_BUILDS = 0xE1, (0xE2, 0xE3, 0xE4, 0xE5)
 # Floating DPCD zones, bridge page 0x31: (low, high) registers for zones 0-3.
 # Each value is DPCD address >> 5 (a 32-byte block). Only zones 2 and 3 are
 # ever written, with the values Valve's Galileo firmware writes there.
@@ -45,6 +45,9 @@ ZONE_PAGE = 0x31
 ZONE_REGISTERS = ((0x80, 0x84), (0x88, 0x8C), (0x90, 0x94), (0x98, 0x9C))
 STOCK_ZONES = (0x29, 0x08)          # zones 0 and 1, in both firmwares
 BRIGHTNESS_ZONES = (0x18, 0x19)     # zones 2 and 3: DPCD 0x300-0x33F
+SLEEP_RESULTS = {0x00: "none yet", 0x01: "sent", 0x81: "skipped: command mode",
+                 0x82: "skipped: host in reset", 0x83: "skipped: no stable video",
+                 0x84: "skipped: queue busy", 0x85: "stopped after display off"}
 BL_OFF = 0xD2                       # same register as fix-off (0xD1)
 # Only registers the AMD driver itself uses. 0x32E is tested with bit 0 clear,
 # because bit 0 asks the bridge to apply the level.
@@ -103,16 +106,19 @@ def millinits(percent):
 
 def status(aux, mailbox, out=print):
     out(f"bridge firmware build byte = {mailbox.read8(0x01, 0x99):#04x}"
-        "  (0xde Fix v1, 0xe1 brightness test, 0xe2 native brightness, 0xe3 Fix v2, 0xe4 2.2-curve test)")
+        "  (0xde Fix v1, 0xe1 brightness test, 0xe2 native brightness, 0xe3 Fix v2, 0xe4 2.2-curve test, 0xe5 early sleep test)")
     out(f"switch 0x01:0xB9 = {mailbox.read8(0x01, 0xB9):#04x}  (0x00 all on, 0xd1 fix off, 0xd2 brightness off)")
     out(f"AUX device {aux.path}")
     same = True
     for name, address, length in (("capabilities", SINK_CAP, 1), ("level", LEVEL, 4),
                                   ("transition", LEVEL + 4, 2), ("read-back", 0x326, 8),
-                                  ("control", CONTROL, 1), ("panel enable", ENABLE, 1)):
+                                  ("control", CONTROL, 1), ("panel enable", ENABLE, 1),
+                                  ("early sleep", 0x330, 2)):
         a, b = aux.read(address, length), bridge_bytes(mailbox, address, length)
         same &= a == b
         note = f"  = {int.from_bytes(a, 'little') / 1000:g} nits" if address == LEVEL else ""
+        note += (f"  ({a[0]} sent; last: {SLEEP_RESULTS.get(a[1], hex(a[1]))})"
+                 if address == 0x330 and mailbox.read8(0x01, 0x99) == 0xE5 else "")
         note += "  (OLED: the driver uses AUX brightness)" if address == SINK_CAP and a[0] & OLED_BIT else ""
         out(f"  {name:13}{address:#05x}  AUX {a.hex(' '):24} bridge {b.hex(' '):24}"
             f"{'same' if a == b else 'DIFFERENT'}{note}")

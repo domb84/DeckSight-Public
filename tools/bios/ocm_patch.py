@@ -50,6 +50,12 @@ Experiments (D-PHY settings where r04 differs from the Linux driver):
                       (the driver's panel on/off signal). Never start a
                       restart while it's off, and if it goes off during or
                       after one, restart again for the next video.
+  --sleep-on-panel-off EXPERIMENT (needs --follow-panel-enable): when the
+                      driver clears 0x32F while the fix is idle or cooling
+                      down, send display off and sleep in straight away,
+                      while video is still running, so the bridge's DSI reset
+                      happens with the panel asleep. The restart still runs.
+                      Counters in DPCD 0x330 (sent) and 0x331 (last result).
   --brightness-gamma G  EXPERIMENT (needs --native-brightness): instead of
                       v2's straight line, use a curve for a panel whose light
                       follows level^G, matched to KDE's EDR so normal white
@@ -216,6 +222,12 @@ BL_CONTROL = 0x132E               # DPCD 0x32E: bit 0 = new level (we clear it, 
 BL_CLEAR_BYTES = 15               # 0x320-0x32E: level, transition, read-back, control
 BL_OFF = 0xD2                     # ENABLE value: brightness off (panel restart stays on)
 PANEL_ENABLE = 0x132F             # DPCD 0x32F bit 0: the driver wants the panel on
+# --sleep-on-panel-off: the driver clears 0x32F about 0.1-0.15 s before the
+# video stops (recorded on the Deck). Sleep the panel in that window, so the
+# bridge's DSI reset happens with the panel asleep.
+SLEEP_COUNT = 0x1330              # DPCD 0x330 (zone 3 RAM): number of early sleeps sent
+SLEEP_RESULT = 0x1331             # DPCD 0x331: last attempt, 1 = sent, 0x8N = skipped (N = reason)
+DISPLAY_OFF_TICKS = 20            # display off -> sleep in (r04 waits 64 ms; fix4 20)
 FOLLOW_MS = 1000                  # state A5: panel enabled this long (1130 ms) with no new "video
                                   # stable". On the Deck it came up to about 635 ms after enable
 BL_RECORD = 0xAB                  # restart-table record: send the current level
@@ -475,7 +487,7 @@ def _brightness_asm(gamma=None):
     return poll, routines + table
 
 
-def patch_brightness_init(image: Image, advertise: bool, follow=False):
+def patch_brightness_init(image: Image, advertise: bool, follow=False, sleep=False):
     """At video_init, before the EC is waited for and so before HPD rises:
     open DPCD 0x300-0x33F to the host (stock refuses AUX writes there), clear
     the backlight registers (RAM contents are unknown at power-up) and, if
@@ -489,6 +501,13 @@ def patch_brightness_init(image: Image, advertise: bool, follow=False):
                 mov   dptr, #{PANEL_ENABLE:#06x}
                 mov   a, #0x01
                 movx  @dptr, a""" if follow else ""
+    if sleep:                     # the early-sleep counters start at 0 (RAM is random at power-up)
+        enable += f"""
+                clr   a
+                mov   dptr, #{SLEEP_COUNT:#06x}
+                movx  @dptr, a
+                inc   dptr
+                movx  @dptr, a"""
     zones = "".join(f"""
                 mov   dptr, #{address:#06x}
                 mov   a, #{value:#04x}
@@ -509,7 +528,7 @@ def patch_brightness_init(image: Image, advertise: bool, follow=False):
     return labels
 
 
-def _follow_asm():
+def _follow_asm(sleep=False):
     """--follow-panel-enable: (gate, rest). The gate goes in front of every
     decision in A1, A3 and A4: if the driver has switched the panel off, the
     current video is going away, so wait in A5 for the next "video stable"
@@ -519,19 +538,106 @@ def _follow_asm():
     changes the signal, so it can't trigger itself."""
     follow, ec_timeout = _ticks(FOLLOW_MS), _ticks(EC_TIMEOUT_MS)
 
-    def gate(label):
+    def gate(label, off="sm_off"):
         return f"""mov   dptr, #{PANEL_ENABLE:#06x}
                 movx  a, @dptr
                 jb    acc.0, {label}
-                ljmp  sm_off
+                ljmp  {off}
     {label}:    """
+    # Only idle and cooldown may sleep the panel: in A1-A3 the EC may be using the link.
+    idle = """jnz   sm_a5_done                    ; another state
+                mov   dptr, #0x132f
+                movx  a, @dptr
+                jb    acc.0, sm_a5_done             ; panel still wanted on
+                mov   dptr, #0x01b9
+                movx  a, @dptr
+                xrl   a, #0xd1
+                jz    sm_a5_done                    ; fix-off: stay idle, exactly like v2
+                ljmp  sm_off_sleep""" if sleep else ""
+    not_a5 = "sm_idle" if sleep else "sm_a5_done"
+    idle_label = f"sm_idle:    {idle}" if sleep else ""
+    sleep_asm = f"""
+    sm_off_sleep: mov dptr, #{ENABLE:#06x}          ; fix-off (from A4): v2 goes to A5, without sleeping
+                movx  a, @dptr
+                xrl   a, #{DISABLED:#04x}
+                jz    sm_off_skip
+                lcall panel_sleep
+    sm_off_skip: ljmp sm_off
+
+    ; display off, then sleep in, while the video is still running. Every check
+    ; and wait is bounded; on any failure nothing more is sent (result 0x8N).
+    panel_sleep: mov  r2, #0x81              ; result in R2: wait_tick changes R6/R7
+                mov   dptr, #{DSI_PAGE << 8 | MODE_CFG:#06x}
+                movx  a, @dptr
+                jb    acc.0, ps_result              ; command mode: someone else is busy
+                inc   r2
+                mov   dptr, #{DSI_PAGE << 8 | PWR_UP:#06x}
+                movx  a, @dptr
+                jnb   acc.0, ps_result              ; host in reset
+                inc   r2
+                mov   a, {STREAM_STABLE:#04x}
+                cjne  a, #0x01, ps_result           ; no stable video
+                inc   r2
+                lcall ps_fifo
+                jnz   ps_result                     ; queue never emptied
+                mov   dptr, #{DSI_PAGE << 8 | GEN_HDR:#06x}   ; 05 28: display off
+                mov   a, #0x05
+                lcall ps_send
+                inc   r2
+                lcall ps_fifo
+                jnz   ps_result
+                mov   r0, #{DISPLAY_OFF_TICKS}
+    ps_off_wait: lcall wait_tick
+                djnz  r0, ps_off_wait
+                mov   dptr, #{DSI_PAGE << 8 | GEN_HDR:#06x}   ; 05 10: sleep in
+                mov   a, #0x05
+                lcall ps_send2
+                lcall ps_fifo
+                mov   dptr, #{SLEEP_COUNT:#06x}
+                movx  a, @dptr
+                inc   a
+                movx  @dptr, a
+                mov   r2, #0x01
+    ps_result:  mov   dptr, #{SLEEP_RESULT:#06x}
+                mov   a, r2
+                movx  @dptr, a
+                ret
+
+    ; short DCS write: A = data type at DPTR, then the command byte
+    ps_send:    movx  @dptr, a
+                inc   dptr
+                mov   a, #0x28
+                sjmp  ps_tail
+    ps_send2:   movx  @dptr, a
+                inc   dptr
+                mov   a, #0x10
+    ps_tail:    movx  @dptr, a
+                inc   dptr
+                clr   a
+                movx  @dptr, a
+                inc   dptr
+                movx  @dptr, a
+                ret
+
+    ; wait (bounded) for both generic FIFOs to be empty: A = 0 if they are
+    ps_fifo:    mov   r0, #{FIFO_TICKS}
+    ps_fifo_chk: mov  dptr, #{DSI_PAGE << 8 | CMD_PKT_STATUS:#06x}
+                movx  a, @dptr
+                anl   a, #0x05
+                xrl   a, #0x05
+                jz    ps_fifo_ok
+                lcall wait_tick
+                djnz  r0, ps_fifo_chk
+                mov   a, #0x01
+    ps_fifo_ok: ret
+""" if sleep else ""
     rest = f"""
     sm_off:     mov   r7, #0xa5
                 mov   r6, #{follow >> 8:#04x}
                 mov   r5, #{follow & 0xFF:#04x}
                 lcall set_state
                 ljmp  sm_done
-    sm_a5:      cjne  a, #0xa5, sm_a5_done
+    sm_a5:      cjne  a, #0xa5, {not_a5}
                 mov   dptr, #{DSI_PAGE << 8 | MODE_CFG:#06x}   ; the EC may start its own init here too
                 movx  a, @dptr
                 jnb   acc.0, sm_a5_video
@@ -551,12 +657,13 @@ def _follow_asm():
                 movx  @dptr, a                      ; one is followed by a cooldown, so no loop)
                 ljmp  sm_done
     sm_a5_done: ljmp  sm_done
-    """
+    {idle_label}
+    """ + sleep_asm
     return gate, rest
 
 
-def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False, gamma=None):
-    gate, follow_rest = _follow_asm() if follow else ((lambda label: ""), "")
+def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False, gamma=None, sleep=False):
+    gate, follow_rest = _follow_asm(sleep) if follow else ((lambda label, off=None: ""), "")
     a4_else = "sm_a5_jump" if follow else "sm_done"
     a5_jump = "sm_a5_jump: ljmp  sm_a5" if follow else ""
     after, routines = _brightness_asm(gamma) if brightness else (f"ljmp  {MAIN_LOOP_TARGET:#06x}", "")
@@ -603,7 +710,7 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
                 mov   r7, #0x02                  ; reason 2: after the EC's own init
                 sjmp  sm_restart
     sm_a4:      cjne  a, #0xa4, {a4_else}
-                {gate("sm_a4_on")}lcall expired                    ; A4: cooldown after a restart
+                {gate("sm_a4_on", "sm_off_sleep" if sleep else "sm_off")}lcall expired                    ; A4: cooldown after a restart
                 jb    acc.7, sm_done
                 mov   dptr, #{STATE:#06x}
                 clr   a
@@ -896,7 +1003,9 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
           stop_wait=None, clock_noncontinuous=False, burst=False, clean_reset=False,
           allow_other_base=False, fast_restart=False,
           native_brightness=False, advertise_oled=False,
-          follow_panel_enable=False, brightness_gamma=None) -> Image:
+          follow_panel_enable=False, brightness_gamma=None, sleep_on_panel_off=False) -> Image:
+    if sleep_on_panel_off and not follow_panel_enable:
+        raise PatchError("--sleep-on-panel-off needs --follow-panel-enable")
     if brightness_gamma is not None and not native_brightness:
         raise PatchError("--brightness-gamma needs --native-brightness")
     if brightness_gamma is not None and not 1.0 <= brightness_gamma <= 3.0:
@@ -916,11 +1025,11 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
     restart_labels = None
     if panel_restart:
         restart_labels = patch_panel_restart(image, fast_restart, native_brightness,
-                                             follow_panel_enable, brightness_gamma)          # includes the counters
+                                             follow_panel_enable, brightness_gamma, sleep_on_panel_off)          # includes the counters
     elif probe_counters:
         patch_probe_counters(image)
     if native_brightness:
-        patch_brightness_init(image, advertise_oled, follow_panel_enable)
+        patch_brightness_init(image, advertise_oled, follow_panel_enable, sleep_on_panel_off)
     if stop_wait is not None:
         patch_stop_wait(image, stop_wait)
     if clock_noncontinuous:
@@ -958,6 +1067,8 @@ def main(argv=None):
                         help="tell the driver to use them (needs --native-brightness)")
     parser.add_argument("--follow-panel-enable", action="store_true",
                         help="restart the panel only while the driver has it enabled")
+    parser.add_argument("--sleep-on-panel-off", action="store_true",
+                        help="experiment: sleep the panel as soon as the driver signals it's going off")
     parser.add_argument("--brightness-gamma", type=float, metavar="G",
                         help="experiment: brightness curve for a panel whose light follows level^G")
     parser.add_argument("--stop-wait", type=lambda t: int(t, 0), help="experiment: PHY_STOP_WAIT_TIME")
@@ -975,7 +1086,8 @@ def main(argv=None):
                       clean_reset=args.clean_reset, fast_restart=args.fast_restart,
                       native_brightness=args.native_brightness, advertise_oled=args.advertise_oled,
                       follow_panel_enable=args.follow_panel_enable,
-                      brightness_gamma=args.brightness_gamma)
+                      brightness_gamma=args.brightness_gamma,
+                      sleep_on_panel_off=args.sleep_on_panel_off)
     except PatchError as error:
         sys.exit(f"error: {error}")
     data = bytes(image.data)

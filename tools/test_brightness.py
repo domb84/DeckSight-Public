@@ -147,7 +147,7 @@ class Tests(unittest.TestCase):
         self.assertFalse(tool.set_level(*[Bridge(takes=False)] * 2, 50, quiet, quiet))
 
     def test_set_only_on_the_test_firmware(self):
-        for build in (0x04, 0xDE, 0xDF, 0xE0, 0xE2, 0xE3, 0xE4):
+        for build in (0x04, 0xDE, 0xDF, 0xE0, 0xE2, 0xE3, 0xE4, 0xE5):
             bridge = Bridge(build)
             with self.assertRaises(tool.BrightnessError):
                 tool.set_level(bridge, bridge, 50, quiet, quiet)
