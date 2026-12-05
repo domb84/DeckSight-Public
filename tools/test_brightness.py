@@ -48,6 +48,8 @@ class Bridge:
     def read8(self, page, register):                       # mailbox
         if page == tool.DPCD_PAGE:
             return self.mem.get(0x300 + register, 0)
+        if page == 0x10:                                   # DPCD 0x000-0x0FF
+            return self.mem.get(register, 0)
         return self.regs[page, register]
 
     def write8(self, page, register, value):
@@ -207,6 +209,33 @@ class Tests(unittest.TestCase):
             tool.glob.glob = saved
         self.assertIn("(asleep 0; wakes 7; EC start-ups 2; restarts not sent 3; safety-net wakes 0; light resets 9)",
                       "\n".join(lines))
+        bridge = Bridge(0xEB)
+        for i, v in enumerate((0, 0, 7, 0, 3, 0, 9, 2)):
+            bridge.mem[0x332 + i] = v
+        bridge.mem[0x33D] = 1
+        bridge.mem[0x001], bridge.mem[0x002], bridge.mem[0x100], bridge.mem[0x101] = 0x14, 0xC2, 0x14, 0x82
+        lines = []
+        tool.glob.glob = lambda pattern: []
+        try:
+            tool.status(bridge, bridge, lines.append)
+        finally:
+            tool.glob.glob = saved
+        text = "\n".join(lines)
+        self.assertIn("(asleep 0; wakes 7; EC start-ups 2; restarts not sent 3; safety-net wakes 0; light resets 9)", text)
+        self.assertIn("(advertised 2 lanes x 5.4 Gbps; in use 2 x 5.4; put back 1 times)", text)
+        for release, text in ((0x05, "release 0x05 (FIFOs empty);"),
+                              (0x80, "release 0x80 (EC packets left queued), RELEASED EARLY by something else;")):
+            bridge = Bridge(0xEA)
+            for i, v in enumerate((0, 0, 7, 0, 0, 0, 9, 1, 0, 1, release)):
+                bridge.mem[0x332 + i] = v
+            lines = []
+            tool.glob.glob = lambda pattern: []
+            try:
+                tool.status(bridge, bridge, lines.append)
+            finally:
+                tool.glob.glob = saved
+            self.assertIn(f"(EC start-ups 1; bridge start-ups 1; hold none; {text} asleep 0; wakes 7; "
+                          "restarts not sent 0; safety-net wakes 0; light resets 9)", "\n".join(lines))
 
     def watch(self, bridge, states, seconds=3.0):
         clock, lines = [0.0], []

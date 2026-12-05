@@ -486,6 +486,11 @@ def main():
     ap.add_argument("--bridge", action="store_true",
                     help="after each label, read the bridge's video-path registers (pauses the "
                          "brightness daemon) and report which ones follow the refresh rate")
+    ap.add_argument("--link-check", action="store_true",
+                    help="while each mode is active, run the read-only tools/decksight-link-check.py "
+                         "(saved to ~/decksight-dsc/, labelled with the rate) before asking for a label")
+    ap.add_argument("--link-check-extra", action="store_true",
+                    help="with --link-check: pass --extra (also the bridge's DSC block and PLL page)")
     ap.add_argument("--dry-run", action="store_true", help="show connector, modes and plan only")
     ap.add_argument("--log")
     a = ap.parse_args()
@@ -497,6 +502,8 @@ def main():
             "  QUIT:", "  F/Left = fault appeared but cleared\r\n  QUIT:")
     if a.same_mode and (a.rates or a.h_timings or a.v_timings or a.max_rate_step):
         ap.error("--same-mode sets its own timing; don't combine it with rate or timing options")
+    if a.link_check_extra and not a.link_check:
+        ap.error("--link-check-extra needs --link-check")
     if a.restart != "video" and not a.host_reset:
         ap.error("--restart panel needs --host-reset on-bad or always")
     if a.off_seconds < 0:
@@ -628,6 +635,16 @@ def main():
                 if len(transition) > 1:
                     status += "  via " + "->".join(map(str, transition)) + " Hz"
                 print(status)
+                if a.link_check:
+                    console.write(f"   running the link check at {hz} Hz...\n")
+                    check = subprocess.run(
+                        [sys.executable, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                                      "decksight-link-check.py"), "--label", f"{hz}hz"]
+                        + (["--extra"] if a.link_check_extra else []),
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                    check_file = [line for line in check.stdout.splitlines() if line.startswith("saved to")]
+                    print(check.stdout, end="")
+                    console.write(f"   link check: {check_file[0] if check_file else 'FAILED, see the terminal'}\n")
                 reset_error = None
                 if a.host_reset == "always":
                     reset_error = host_reset(anx, dsi, a.restart)

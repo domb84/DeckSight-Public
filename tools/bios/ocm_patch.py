@@ -85,6 +85,18 @@ Experiments (D-PHY settings where r04 differs from the Linux driver):
                       none of v2's restarts: after the EC's start-up, or video
                       without an "off" first, nothing is sent (counted in DPCD
                       0x336). DPCD 0x339 counts the EC's start-ups.
+  --advertise-hbr2    with --valve-only: the eDP link capability the EC writes
+                      at every bridge power-up (2 lanes x 2.7 Gbps) is put
+                      back to 2 lanes x 5.4 Gbps in the main loop, so the
+                      driver can send 8 bpc at 80 Hz. DPCD 0x33D counts it.
+  --bridge-start      --valve-only, and the bridge owns the panel start-up, as
+                      on Galileo: at the first video start after power-up the
+                      DSI host is held off (PWR_UP = 0), so the EC's start-up
+                      packets reach nothing; when the EC is done: command
+                      mode, release, then the proven start once. Fallbacks
+                      start anyway (reason 5). DPCD 0x33A hold state, 0x33B
+                      bridge start-ups, 0x33C FIFO status at the release
+                      (bit 7: the host had been released early).
   --wake-order A|B    with --wake-after-sleep: the order set at every start-up
                       (the bridge powers off on Game/Desktop switches)
   --brightness-gamma G  EXPERIMENT (needs --native-brightness): instead of
@@ -282,6 +294,23 @@ VALVE_SLEEP_WAIT_TICKS = 107      # 120 ms after sleep in (Galileo 0x78), then c
 # sets up the PHY only at start-up) and none of v2's restarts: a restart asked
 # for while the panel is awake sends nothing (counted in FULL_RESTARTS).
 EC_STARTS = 0x1339                # 8-bit counter: EC panel start-ups seen (state A2)
+# --bridge-start (E10): --valve-only, and the bridge owns the panel start-up, as
+# Galileo does. At the first video start after the bridge powers up, the DSI
+# host is held in reset (PWR_UP = 0) instead of pulsed, so the EC's start-up
+# packets reach nothing; when the EC is done, the bridge switches to command
+# mode, releases the host and sends the proven start once.
+HOLD = 0x133A                     # 0 = none, 1 = armed at power-up, 2 = holding PWR_UP = 0
+BRIDGE_STARTS = 0x133B            # 8-bit counter: start-ups the bridge did itself
+RELEASE_STATUS = 0x133C           # CMD_PKT_STATUS bits 0-6 just after the release (0x05 = FIFOs empty);
+                                  # bit 7 = the host was already running (something released it early)
+HOLD_MS = 2000                    # state A7: held this long with no "video stable": start anyway
+# --advertise-hbr2: the EC's start-up writes DPCD 0x001/0x002 = 0a 82 (2 lanes x
+# 2.7 Gbps); the main loop puts back 2 lanes x 5.4 Gbps (HBR2), with enhanced
+# framing and TPS3 as the bridge's own defaults have. Soak-tested on the Deck
+# by forcing the driver to 2 x 5.4 after a wake: 10 min, 0 symbol errors.
+LINK_CAPS = 0x1001                # DPCD 0x001 MAX_LINK_RATE, 0x002 MAX_LANE_COUNT
+HBR2_CAPS = (0x14, 0xC2)          # 5.4 Gbps; enhanced framing + TPS3 + 2 lanes
+CAPS_FIXES = 0x133D               # 8-bit counter: times the caps were put back (DPCD 0x33D)
 DISPLAY_OFF_TICKS = 20            # display off -> sleep in (r04 waits 64 ms; fix4 20)
 FOLLOW_MS = 1000                  # state A5: panel enabled this long (1130 ms) with no new "video
                                   # stable". On the Deck it came up to about 635 ms after enable
@@ -543,7 +572,7 @@ def _brightness_asm(gamma=None):
 
 
 def patch_brightness_init(image: Image, advertise: bool, follow=False, sleep=False, wake=False,
-                          wake_order="A", linux=False, valve=False, only=False):
+                          wake_order="A", linux=False, valve=False, only=False, start=False, hbr2=False):
     """At video_init, before the EC is waited for and so before HPD rises:
     open DPCD 0x300-0x33F to the host (stock refuses AUX writes there), clear
     the backlight registers (RAM contents are unknown at power-up) and, if
@@ -567,13 +596,23 @@ def patch_brightness_init(image: Image, advertise: bool, follow=False, sleep=Fal
     if wake:                      # order A, not asleep, counters 0
         enable += "".join(f"""
                 inc   dptr
-                movx  @dptr, a""" for _ in range(WAKE_ORDER, (EC_STARTS if only else LIGHT_RESETS if valve else
+                movx  @dptr, a""" for _ in range(WAKE_ORDER, (RELEASE_STATUS if start else EC_STARTS if only else LIGHT_RESETS if valve else
                                          RETRY_WAKES if linux else FULL_RESTARTS) + 1))
         if wake_order == "B":     # the bridge loses power on every Game/Desktop switch and suspend,
             enable += f"""
                 mov   dptr, #{WAKE_ORDER:#06x}
                 mov   a, #0x01
                 movx  @dptr, a"""   # so a runtime setting doesn't last: build it in
+        if hbr2:                  # caps put back since power-up: starts at 0
+            enable += f"""
+                mov   dptr, #{CAPS_FIXES:#06x}
+                clr   a
+                movx  @dptr, a"""
+        if start:                 # hold the host off at the first video start (the EC's)
+            enable += f"""
+                mov   dptr, #{HOLD:#06x}
+                mov   a, #0x01
+                movx  @dptr, a"""
     zones = "".join(f"""
                 mov   dptr, #{address:#06x}
                 mov   a, #{value:#04x}
@@ -768,6 +807,132 @@ def _follow_asm(sleep=False, wake=False, linux=False, valve=False):
     return gate, rest
 
 
+def _write32(address, low):
+    return f"""
+                mov   dptr, #{address:#06x}
+                mov   a, #{low:#04x}
+                movx  @dptr, a
+                clr   a
+                inc   dptr
+                movx  @dptr, a
+                inc   dptr
+                movx  @dptr, a
+                inc   dptr
+                movx  @dptr, a"""
+
+
+def _bridge_start(source, settle, ec_timeout):
+    """--bridge-start: hold the DSI host off while the EC sends its start-up,
+    then start the panel once ourselves (see HOLD)."""
+    mode, power = DSI_PAGE << 8 | MODE_CFG, DSI_PAGE << 8 | PWR_UP
+    hold = _ticks(HOLD_MS)
+
+    def rep(old, new):
+        nonlocal source
+        if source.count(old) != 1:
+            raise PatchError(f"bridge start: patch point not found: {old.strip().splitlines()[0]}")
+        source = source.replace(old, new)
+
+    # video_event_handler's reset: the first one after power-up holds the host off
+    rep(f"""light_reset: mov  dptr, #{ENABLE:#06x}""", f"""light_reset: mov  dptr, #{HOLD:#06x}
+                movx  a, @dptr
+                jz    lr_light
+                cjne  a, #0x01, lr_keep             ; already holding (a recalculation): keep it off
+                mov   dptr, #{ENABLE:#06x}
+                movx  a, @dptr
+                xrl   a, #{DISABLED:#04x}
+                jz    lr_unarm
+                mov   dptr, #{HOLD:#06x}
+                mov   a, #0x02
+                movx  @dptr, a{_write32(power, 0)}
+    lr_keep:    ret
+    lr_unarm:   mov   dptr, #{HOLD:#06x}            ; fix-off: stock, as before
+                clr   a
+                movx  @dptr, a
+                ljmp  {DSI_HOST_RESET:#06x}
+    lr_light:   mov   dptr, #{ENABLE:#06x}""")
+
+    # restart while holding: command mode, release, then the proven start
+    rep(f"""restart:    mov   dptr, #{ASLEEP:#06x}""", f"""restart:    mov   dptr, #{HOLD:#06x}
+                movx  a, @dptr
+                cjne  a, #0x02, rs_unheld
+                clr   a
+                movx  @dptr, a
+                mov   dptr, #{power:#06x}           ; bit 7: something released the host early
+                movx  a, @dptr
+                anl   a, #0x01
+                rr    a
+                mov   r3, a{_write32(mode, 1)}{_write32(power, 1)}
+                mov   dptr, #{DSI_PAGE << 8 | CMD_PKT_STATUS:#06x}   ; anything of the EC's left queued?
+                movx  a, @dptr
+                anl   a, #0x7f
+                orl   a, r3
+                mov   dptr, #{RELEASE_STATUS:#06x}
+                movx  @dptr, a
+                mov   dptr, #{BRIDGE_STARTS:#06x}
+                lcall rs_count
+                mov   r4, #high(restart_table)
+                mov   r5, #low(restart_table)
+                ljmp  rs_next
+    rs_unheld:  mov   dptr, #{ASLEEP:#06x}""")
+
+    # while holding, give the EC up to EC_TIMEOUT_MS to start (normally ~30 ms)
+    block = lambda t: f"""
+                mov   dptr, #{TICK_COUNTER:#06x}
+                movx  a, @dptr
+                add   a, #{t & 0xFF:#04x}
+                mov   dptr, #{DEADLINE:#06x}
+                movx  @dptr, a
+                mov   dptr, #{TICK_COUNTER + 1:#06x}
+                movx  a, @dptr
+                addc  a, #{t >> 8:#04x}
+                mov   dptr, #{DEADLINE + 1:#06x}
+                movx  @dptr, a"""
+    rep(f"""                mov   a, #0xa1
+                movx  @dptr, a{block(settle)}
+    vs_done:    ret""", f"""                mov   a, #0xa1
+                movx  @dptr, a
+                mov   dptr, #{HOLD:#06x}
+                movx  a, @dptr
+                xrl   a, #0x02
+                jz    vs_long{block(settle)}
+    vs_done:    ret
+    vs_long:{block(ec_timeout)}
+                ret""")
+
+    # the EC never finished: start anyway (reason 5), never leave the host held
+    rep(f"""    sm_a2_wait: lcall expired
+                jb    acc.7, sm_done_s2
+""", f"""    sm_a2_wait: lcall expired
+                jb    acc.7, sm_done_s2
+                mov   dptr, #{HOLD:#06x}
+                movx  a, @dptr
+                cjne  a, #0x02, sm_a2_leave
+                mov   r7, #0x05                     ; reason 5: held, and the EC never finished
+                ljmp  sm_restart
+    sm_a2_leave:
+""")
+
+    # idle while holding (no "video stable" yet): A7, start anyway after HOLD_MS
+    rep("""sm_idle0:   jnz   sm_a5_done                    ; another state""", f"""sm_idle0:   cjne  a, #0xa7, sm_idle1
+                ljmp  sm_a7
+    sm_idle1:   jnz   sm_a5_done                    ; another state
+                mov   dptr, #{HOLD:#06x}
+                movx  a, @dptr
+                cjne  a, #0x02, sm_idle2
+                mov   r7, #0xa7                     ; holding: wait for "video stable" (vs_hook
+                mov   r6, #{hold >> 8:#04x}           ; moves A7 to A1), but not for ever
+                mov   r5, #{hold & 0xFF:#04x}
+                lcall set_state
+                ljmp  sm_done
+    sm_a7:      lcall expired
+                jb    acc.7, sm_a5_done
+                mov   r7, #0x05                     ; reason 5: held, and no "video stable" came
+                ljmp  sm_restart
+    sm_idle2:""")
+    return source
+
+
 def wake_records(fast=False, brightness=False, link_reset=True, linux=False):
     """The restart without its first part (display off, sleep in, wait): it
     starts at the switch to command mode. Order B keeps the link reset as
@@ -790,7 +955,7 @@ def wake_records(fast=False, brightness=False, link_reset=True, linux=False):
 
 
 def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False, gamma=None, sleep=False,
-                        wake=False, linux=False, valve=False, only=False):
+                        wake=False, linux=False, valve=False, only=False, start=False, hbr2=False):
     gate, follow_rest = _follow_asm(sleep, wake, linux, valve) if follow else ((lambda label, off=None: ""), "")
     rs_go = f"""rs_go:      mov   dptr, #{ASLEEP:#06x}       ; asleep since the driver's "off": just wake it
                 movx  a, @dptr
@@ -1147,6 +1312,35 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
         if source.count(old) != 1:
             raise PatchError("light reset not found")
         source = source.replace(old, f"""light_reset: mov  dptr, #{ENABLE:#06x}""")
+    if hbr2:          # every main-loop pass, before the state machine
+        old = f"""    sm:         mov   dptr, #{STATE:#06x}"""
+        if source.count(old) != 1:
+            raise PatchError("state machine start not found")
+        source = source.replace(old, f"""    sm:         mov   dptr, #{LINK_CAPS:#06x}       ; advertise 2 x 5.4 Gbps (the EC writes 2.7)
+                movx  a, @dptr
+                xrl   a, #{HBR2_CAPS[0]:#04x}
+                jz    sm_caps2
+                mov   a, #{HBR2_CAPS[0]:#04x}
+                movx  @dptr, a
+                lcall sm_caps_n
+    sm_caps2:   mov   dptr, #{LINK_CAPS + 1:#06x}
+                movx  a, @dptr
+                xrl   a, #{HBR2_CAPS[1]:#04x}
+                jz    sm_state
+                mov   a, #{HBR2_CAPS[1]:#04x}
+                movx  @dptr, a
+                lcall sm_caps_n
+                sjmp  sm_state
+    sm_caps_n:  mov   dptr, #{CAPS_FIXES:#06x}
+                movx  a, @dptr
+                inc   a
+                movx  @dptr, a
+                ret
+    sm_state:   mov   dptr, #{STATE:#06x}""")
+    if start:
+        if not (valve and only and linux):
+            raise PatchError("--bridge-start needs the --valve-only design")
+        source = _bridge_start(source, settle, ec_timeout)
     labels = image.place(source, "panel restart: counters, state machine, restart routine and table")
     if valve:
         for site in VIDEO_EVENT_RESETS:
@@ -1256,7 +1450,13 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
           native_brightness=False, advertise_oled=False,
           follow_panel_enable=False, brightness_gamma=None, sleep_on_panel_off=False,
           wake_after_sleep=False, wake_order="A", proper_wake=False, valve_wake=False,
-          valve_only=False) -> Image:
+          valve_only=False, bridge_start=False, advertise_hbr2=False) -> Image:
+    if advertise_hbr2 and not (valve_only or bridge_start):
+        raise PatchError("--advertise-hbr2 is built on --valve-only (E9)")
+    if bridge_start:
+        if valve_only or valve_wake:
+            raise PatchError("--bridge-start already includes --valve-only")
+        valve_only = True
     if valve_only:
         if valve_wake:
             raise PatchError("--valve-only already includes --valve-wake")
@@ -1301,12 +1501,14 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
     if panel_restart:
         restart_labels = patch_panel_restart(image, fast_restart, native_brightness,
                                              follow_panel_enable, brightness_gamma, sleep_on_panel_off,
-                                             wake_after_sleep, linux, valve_wake, valve_only)   # + counters
+                                             wake_after_sleep, linux, valve_wake, valve_only,
+                                             bridge_start, advertise_hbr2)   # + counters
     elif probe_counters:
         patch_probe_counters(image)
     if native_brightness:
         patch_brightness_init(image, advertise_oled, follow_panel_enable, sleep_on_panel_off,
-                              wake_after_sleep, wake_order, linux, valve_wake, valve_only)
+                              wake_after_sleep, wake_order, linux, valve_wake, valve_only,
+                              bridge_start, advertise_hbr2)
     if stop_wait is not None:
         patch_stop_wait(image, stop_wait)
     if clock_noncontinuous:
@@ -1346,6 +1548,12 @@ def main(argv=None):
                         help="restart the panel only while the driver has it enabled")
     parser.add_argument("--sleep-on-panel-off", action="store_true",
                         help="experiment: sleep the panel as soon as the driver signals it's going off")
+    parser.add_argument("--advertise-hbr2", action="store_true",
+                        help="with --valve-only: advertise 2 x 5.4 Gbps on the eDP link instead of the "
+                             "EC's 2 x 2.7 (DPCD 0x001/0x002, put back in the main loop; count at 0x33D)")
+    parser.add_argument("--bridge-start", action="store_true",
+                        help="--valve-only, and the bridge owns the panel start-up (Galileo): the DSI host "
+                             "is held off while the EC sends its start-up, then the bridge starts the panel once")
     parser.add_argument("--valve-only", action="store_true",
                         help="--valve-wake with the light reset at every video start and none of v2's "
                              "restarts (boot: the EC's start-up only, as r04)")
@@ -1381,7 +1589,8 @@ def main(argv=None):
                       sleep_on_panel_off=args.sleep_on_panel_off,
                       wake_after_sleep=args.wake_after_sleep, wake_order=args.wake_order,
                       proper_wake=args.proper_wake, valve_wake=args.valve_wake,
-                      valve_only=args.valve_only)
+                      valve_only=args.valve_only, bridge_start=args.bridge_start,
+                      advertise_hbr2=args.advertise_hbr2)
     except PatchError as error:
         sys.exit(f"error: {error}")
     data = bytes(image.data)
