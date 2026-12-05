@@ -12,6 +12,9 @@
   watch        read-only: record changes in the panel restart, panel link and
                driver signals to ~/decksight-bridge/watch-*.log. Start it with
                systemd-run so it keeps going across a Game/Desktop switch
+  order A|B    E6 test firmware only: how the panel is woken after an early
+               sleep (A: no link reset, B: link reset as video starts).
+               Back to A at the next power-off
   off / on     stop or allow brightness commands until the next power-off
                ("on" also clears fix-off; "off" leaves the panel restart on)
 
@@ -37,7 +40,8 @@ SINK_CAP, LEVEL, CONTROL, ENABLE = 0x317, 0x320, 0x32E, 0x32F
 OLED_BIT = 0x10
 DPCD_PAGE = 0x13                    # bridge page for DPCD 0x300-0x3FF
 MIN_MILLINITS, MAX_MILLINITS = 1000, 496_000
-MANUAL_BUILD, NATIVE_BUILDS = 0xE1, (0xE2, 0xE3, 0xE4, 0xE5)
+MANUAL_BUILD, NATIVE_BUILDS = 0xE1, (0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9)
+WAKE_BUILD, PROPER_BUILD, VALVE_BUILD, ONLY_BUILD, WAKE_ORDER = 0xE6, 0xE7, 0xE8, 0xE9, 0x332      # E6: 0x332 order (0 A, 1 B), 0x333 asleep, 0x334-0x336 counters
 # Floating DPCD zones, bridge page 0x31: (low, high) registers for zones 0-3.
 # Each value is DPCD address >> 5 (a 32-byte block). Only zones 2 and 3 are
 # ever written, with the values Valve's Galileo firmware writes there.
@@ -104,21 +108,42 @@ def millinits(percent):
     return MIN_MILLINITS + round((MAX_MILLINITS - MIN_MILLINITS) * percent / 100)
 
 
+def set_order(aux, mailbox, order, out=print):
+    build = mailbox.read8(0x01, 0x99)
+    if build != WAKE_BUILD:
+        raise BrightnessError(f"order needs the E6 test firmware (build {build:#04x})")
+    value = b"\x00" if order == "A" else b"\x01"
+    aux.write(WAKE_ORDER, value)
+    ok = aux.read(WAKE_ORDER, 1) == value == bridge_bytes(mailbox, WAKE_ORDER, 1)
+    out(f"wake order {order}" + ("" if ok else ": the value didn't stick. Run unlock, then try again."))
+    return ok
+
+
 def status(aux, mailbox, out=print):
     out(f"bridge firmware build byte = {mailbox.read8(0x01, 0x99):#04x}"
-        "  (0xde Fix v1, 0xe1 brightness test, 0xe2 native brightness, 0xe3 Fix v2, 0xe4 2.2-curve test, 0xe5 early sleep test)")
+        "  (0xde Fix v1, 0xe1 brightness test, 0xe2 native brightness, 0xe3 Fix v2, 0xe4 2.2-curve test, 0xe5 early sleep test, 0xe6 wake order test, 0xe7 proper wake test, 0xe8 Valve design test, 0xe9 Valve-only test)")
     out(f"switch 0x01:0xB9 = {mailbox.read8(0x01, 0xB9):#04x}  (0x00 all on, 0xd1 fix off, 0xd2 brightness off)")
     out(f"AUX device {aux.path}")
     same = True
     for name, address, length in (("capabilities", SINK_CAP, 1), ("level", LEVEL, 4),
                                   ("transition", LEVEL + 4, 2), ("read-back", 0x326, 8),
                                   ("control", CONTROL, 1), ("panel enable", ENABLE, 1),
-                                  ("early sleep", 0x330, 2)):
+                                  ("early sleep", 0x330, 2), ("wake test", WAKE_ORDER, 8)):
         a, b = aux.read(address, length), bridge_bytes(mailbox, address, length)
         same &= a == b
         note = f"  = {int.from_bytes(a, 'little') / 1000:g} nits" if address == LEVEL else ""
         note += (f"  ({a[0]} sent; last: {SLEEP_RESULTS.get(a[1], hex(a[1]))})"
-                 if address == 0x330 and mailbox.read8(0x01, 0x99) == 0xE5 else "")
+                 if address == 0x330 and mailbox.read8(0x01, 0x99) in (0xE5, WAKE_BUILD, PROPER_BUILD, VALVE_BUILD, ONLY_BUILD) else "")
+        build = mailbox.read8(0x01, 0x99)
+        note += (f"  (order {'AB'[a[0]] if a[0] < 2 else hex(a[0])}, asleep {a[1]}; wakes A {a[2]}, B {a[3]}; full restarts {a[4]})"
+                 if address == WAKE_ORDER and build == WAKE_BUILD else "")
+        note += (f"  (asleep {a[1]}; wakes {a[3]}; full restarts {a[4]}; safety-net wakes {a[5]})"
+                 if address == WAKE_ORDER and build == PROPER_BUILD else "")
+        note += (f"  (asleep {a[1]}; wakes {a[2]}; full restarts {a[4]}; safety-net wakes {a[5]}; light resets {a[6]})"
+                 if address == WAKE_ORDER and build == VALVE_BUILD else "")
+        note += (f"  (asleep {a[1]}; wakes {a[2]}; EC start-ups {a[7]}; restarts not sent {a[4]}; "
+                 f"safety-net wakes {a[5]}; light resets {a[6]})"
+                 if address == WAKE_ORDER and build == ONLY_BUILD else "")
         note += "  (OLED: the driver uses AUX brightness)" if address == SINK_CAP and a[0] & OLED_BIT else ""
         out(f"  {name:13}{address:#05x}  AUX {a.hex(' '):24} bridge {b.hex(' '):24}"
             f"{'same' if a == b else 'DIFFERENT'}{note}")
@@ -287,6 +312,7 @@ def main(argv=None):
     sub.add_parser("set", help="send one level by hand (0xE1 firmware only)").add_argument("percent", type=float)
     watcher = sub.add_parser("watch", help="read-only: record changes to a log file")
     watcher.add_argument("--seconds", type=float, default=90)
+    sub.add_parser("order", help="E6 only: wake order A or B").add_argument("order", choices=("A", "B", "a", "b"))
     sub.add_parser("off", help="stop brightness commands until the next power-off")
     sub.add_parser("on", help="allow brightness commands again")
     args = parser.parse_args(argv)
@@ -321,6 +347,8 @@ def main(argv=None):
                   "\nAt least one check FAILED. Don't flash brightness firmware; share this output.")
         elif args.command == "set":
             ok = set_level(aux, mailbox, args.percent)
+        elif args.command == "order":
+            ok = set_order(aux, mailbox, args.order.upper())
         else:
             ok = switch(mailbox, BL_OFF if args.command == "off" else 0x00)
     except (BrightnessError, flash.FlashError, OSError) as error:

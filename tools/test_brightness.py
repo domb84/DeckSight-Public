@@ -153,6 +153,61 @@ class Tests(unittest.TestCase):
                 tool.set_level(bridge, bridge, 50, quiet, quiet)
             self.assertEqual(bridge.writes, [])
 
+    def test_order_only_on_e6_and_reads_back(self):
+        for build in (0xDE, 0xE3, 0xE5):
+            bridge = Bridge(build)
+            with self.assertRaises(tool.BrightnessError):
+                tool.set_order(bridge, bridge, "B", quiet)
+            self.assertEqual(bridge.writes, [])
+        bridge = Bridge(0xE6)
+        self.assertTrue(tool.set_order(bridge, bridge, "B", quiet))
+        self.assertTrue(tool.set_order(bridge, bridge, "A", quiet))
+        self.assertEqual(bridge.writes, [(0x332, b"\x01"), (0x332, b"\x00")])
+        self.assertFalse(tool.set_order(*[Bridge(0xE6, dead=(0x332,))] * 2, "B", quiet))
+
+    def test_status_shows_the_wake_counters_on_e6(self):
+        bridge = Bridge(0xE6)
+        for i, v in enumerate((1, 0, 3, 4, 2)):
+            bridge.mem[0x332 + i] = v
+        lines = []
+        tool.glob.glob, saved = (lambda pattern: []), tool.glob.glob
+        try:
+            tool.status(bridge, bridge, lines.append)
+        finally:
+            tool.glob.glob = saved
+        self.assertIn("(order B, asleep 0; wakes A 3, B 4; full restarts 2)", "\n".join(lines))
+        bridge = Bridge(0xE7)
+        for i, v in enumerate((1, 1, 0, 5, 2, 3)):
+            bridge.mem[0x332 + i] = v
+        lines = []
+        tool.glob.glob = lambda pattern: []
+        try:
+            tool.status(bridge, bridge, lines.append)
+        finally:
+            tool.glob.glob = saved
+        self.assertIn("(asleep 1; wakes 5; full restarts 2; safety-net wakes 3)", "\n".join(lines))
+        bridge = Bridge(0xE8)
+        for i, v in enumerate((0, 1, 6, 0, 2, 1, 4)):
+            bridge.mem[0x332 + i] = v
+        lines = []
+        tool.glob.glob = lambda pattern: []
+        try:
+            tool.status(bridge, bridge, lines.append)
+        finally:
+            tool.glob.glob = saved
+        self.assertIn("(asleep 1; wakes 6; full restarts 2; safety-net wakes 1; light resets 4)", "\n".join(lines))
+        bridge = Bridge(0xE9)
+        for i, v in enumerate((0, 0, 7, 0, 3, 0, 9, 2)):
+            bridge.mem[0x332 + i] = v
+        lines = []
+        tool.glob.glob = lambda pattern: []
+        try:
+            tool.status(bridge, bridge, lines.append)
+        finally:
+            tool.glob.glob = saved
+        self.assertIn("(asleep 0; wakes 7; EC start-ups 2; restarts not sent 3; safety-net wakes 0; light resets 9)",
+                      "\n".join(lines))
+
     def watch(self, bridge, states, seconds=3.0):
         clock, lines = [0.0], []
         feed = iter(states)
