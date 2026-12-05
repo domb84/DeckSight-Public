@@ -1,14 +1,20 @@
-# DeckSight colour and brightness fix: Fix v2
+# DeckSight colour, brightness and 90 Hz fix: Fix v3
 
-Fix v2 is new firmware for the display bridge chip in your Steam Deck. It:
+Fix v3 is new firmware for the display bridge chip in your Steam Deck, plus an
+updated Game Mode script. It:
 
-- **Fixes the green/colour cast and static** by restarting the OLED panel after
-  each refresh-rate change, wake or boot. You'll see a short black blink.
-- **Adds native brightness control.** The graphics driver sends brightness
-  changes to the bridge, as on Valve's OLED Deck, so you no longer need
-  `decksight-brightnessctrl`. Your brightness is sent before the screen turns
-  back on after each blink.
-- **Waits for the driver** to turn the panel on before restarting it.
+- **Fixes the green/colour cast and static** by starting the OLED panel the way
+  Valve's OLED Deck does. When the driver turns the panel off (before a
+  refresh-rate change or sleep), the bridge puts the panel to sleep first. When
+  the new video is stable, it wakes the panel with DeckSight's settings. Each
+  change gets one clean start, with no extra blink.
+- **Keeps native brightness control** from Fix v2. The graphics driver sends
+  brightness changes to the bridge, as on Valve's OLED Deck, so
+  **DeckSight Brightness Control is removed**.
+- **Runs the link from the Deck's processor to the bridge twice as fast**
+  (2 lanes x 5.4 Gbps instead of 2.7), so 80 Hz gets full 8-bit colour and
+  there's room for 81-90 Hz.
+- **Adds 81-90 Hz to Game Mode** with an updated `DeckSight.lua`.
 
 It doesn't change the BIOS.
 
@@ -16,21 +22,21 @@ It doesn't change the BIOS.
 
 All testing was on **one Deck**. This is a community fix with no warranty.
 
-- **Fix v2 is new.** After it was flashed, the user reported that it fixed a
-  black screen when switching from Game Mode to Desktop Mode (seen in a v2 test
-  build). The system log shows one such switch, with no display errors. Its
-  refresh-rate test stopped early: one change was OK and the next wasn't rated.
-- **Earlier v2 test builds:** brightness stayed at 30% with no flashes in 10
-  refresh-rate changes, and all 10 pictures were clean. In a later build, the
-  driver switched to native brightness and Game Mode worked.
-- **Fix v1 has had more testing:** all 40 refresh-rate changes ended with a clean
-  picture, and the blink cleared a brief fault in two of them. Several
-  sleep/wake cycles were fine. Without a fix, about 1 change in 20 stayed bad.
-- **Not fully tested on v2:** repeated mode switches, sleep/wake, cold boots,
-  the screen turning off when idle, and long-term use.
+- **Panel start-up (the `0xE9` design Fix v3 is built on):** 140 of 140
+  refresh-rate changes had the right colours, with no double flash. Game Mode
+  to Desktop Mode switches were all good. Without a fix, about 1 change in 20
+  stayed bad, so 140 good changes in a row would happen by luck about 1 time
+  in 1,100.
+- **Fix v3 itself (`0xEB`):** the boot logo and Game Mode were normal, and the
+  driver confirmed the faster link at every boot. 40 of 40 refresh changes at
+  40-80 Hz were good, and then 40 of 40 at 40-90 Hz with the new script.
+- **The faster link** ran for 10 minutes with video playing, with 0 errors.
+- **90 Hz in Game Mode:** a frame-timing test (`tools/display/decksight-ball.py`)
+  ran at a steady 90 Hz with no missed frames.
+- **Not fully tested yet:** long play sessions at 90 Hz, many sleep/wake
+  cycles, the screen turning off when idle, long-term use and other Decks.
 
-If you'd rather use the version with more testing, see
-[Use Fix v1 instead](#use-fix-v1-instead).
+If you'd rather use an older version, see [Use Fix v2 or v1 instead](#use-fix-v2-or-v1-instead).
 
 **Only for:** a Steam Deck **LCD** with the **DeckSight OLED** and **DeckSight r04
 BIOS**, running **SteamOS**. Don't use it on a stock Deck, an OLED Deck or with
@@ -45,30 +51,31 @@ support. It's been tested on Valve's 7.2.7 kernel.
 - In Desktop Mode, open Konsole. You need this repository and your `sudo`
   password. If the repository is somewhere else, change the path in step 1.
 
-## Flash Fix v2
+## Install Fix v3
 
-> **Already using Fix v1 or another custom image?** Skip step 2. In step 3, set
-> `BACKUP` to your original stock backup instead of using the `ls` line.
+> **Already using Fix v1, v2 or another custom image?** Skip step 2. In step 3,
+> set `BACKUP` to your original stock backup instead of using the `ls` line.
 
-**1. Go to the repository, remove the old panel service and turn off the old
-brightness service.**
+**1. Go to the repository and remove the old services.**
 
 ```
 cd ~/Dev/DeckSight-Public
 sudo bash tools/install-panel-service.sh uninstall
 sudo systemctl disable --now decksight-brightnessctrl
+sudo rm -f /etc/systemd/system/decksight-brightnessctrl.service /var/local/bin/decksight-brightnessctrl
+sudo systemctl daemon-reload
 ```
 
-Fix v1 and v2 do the panel restart in the bridge, so `decksight-panel` isn't
-needed. `uninstall` is safe even if it was never installed, and doesn't touch
-the brightness service. It's also fine if the brightness service isn't
-installed. From now on, the brightness slider won't work until Fix v2 is
-running.
+This removes the old panel service (`decksight-panel`) and DeckSight
+Brightness Control. Fix v3 does both jobs in the bridge. Each line is safe even
+if that service was never installed. If `disable` says the unit doesn't
+exist, that's fine. From now on, the brightness slider won't work until Fix v3
+is running.
 
-**Keep both services off while you use Fix v2.** The old brightness service
-would also try to control the panel. **Installing DeckSight Brightness Control
-again with `install.sh` turns that service back on**, so turn it off again
-afterwards. Turn off `brightness-wrangler` too, if you use it.
+**Don't install DeckSight Brightness Control again.** It would also try to
+control the panel. When you run DeckSight's `install.sh` again (for example, for
+a BIOS update), **untick "DeckSight Brightness Control"**. Turn off
+`brightness-wrangler` too, if you use it.
 
 **2. Back up your bridge firmware** (about 80 seconds).
 
@@ -79,19 +86,20 @@ sudo python3 tools/decksight-bridge-flash.py dump
 It should say `version header 01 06 04` and `valid`. If not, **stop**. Copy the
 backup from `~/decksight-bridge/` to another device and keep it safe.
 
-**3. Build Fix v2 from your backup.**
+**3. Build Fix v3 from your backup.**
 
 ```
 BACKUP=$(ls -t ~/decksight-bridge/bridge-flash-01000-09000-2*.bin | head -1)
-python3 tools/bios/ocm_patch.py "$BACKUP" ~/decksight-bridge/decksight-fix-v2.bin \
-    --version-build 0xE3 --panel-restart --fast-restart \
-    --native-brightness --advertise-oled --follow-panel-enable
+python3 tools/bios/ocm_patch.py "$BACKUP" ~/decksight-bridge/decksight-fix-v3.bin \
+    --version-build 0xEB --panel-restart --fast-restart \
+    --native-brightness --advertise-oled --follow-panel-enable \
+    --valve-only --advertise-hbr2
 ```
 
 The SHA-256 must be exactly:
 
 ```
-0eadeed18b6580e17e10044a25d5e09e54909f96ae6c6e108c170c0505f51998
+198f13183f2cdb9c84331cf9dc4c5f156d96a58a5c97d1687a2809b4b74d2a8f
 ```
 
 If it's different or you see an error, **stop and don't flash**. `is not the
@@ -100,14 +108,26 @@ stock v1.06.04 image` means you didn't use a supported stock backup.
 **4. Flash it** (about 8 minutes, including another backup).
 
 ```
-sudo python3 tools/decksight-bridge-flash.py write ~/decksight-bridge/decksight-fix-v2.bin
+sudo python3 tools/decksight-bridge-flash.py write ~/decksight-bridge/decksight-fix-v3.bin
 ```
 
 Type `FLASH` when asked. The screen may freeze or go dark. **Don't turn off the
 Deck or let it sleep until you see `Done`.** If you see `WRITE FAILED`, **don't
 reboot**. Run the same command again.
 
-**5. Shut down fully.** A restart isn't enough.
+**5. Install the 40-90 Hz Game Mode script.** This keeps a copy of your current
+script first.
+
+```
+mkdir -p ~/.config/gamescope/scripts
+cp -n ~/.config/gamescope/scripts/DeckSight.lua ~/.config/gamescope/scripts/DeckSight.lua.before-fix-v3
+cp Gamescope/DeckSight.lua ~/.config/gamescope/scripts/DeckSight.lua
+```
+
+DeckSight's `install.sh` installs this same script if you tick "Gamescope
+Script".
+
+**6. Shut down fully.** A restart isn't enough.
 
 ```
 sudo systemctl poweroff
@@ -121,97 +141,107 @@ Wait 10 seconds, then turn the Deck on.
 cd ~/Dev/DeckSight-Public
 sudo python3 tools/decksight-bridge-check.py
 sudo python3 tools/decksight-brightness.py status
-sudo python3 tools/decksight-bridge-flash.py fix-status
 ```
 
 You should see:
 
-- `0x01:0x99 = 0xe3`, and `f2` at the end of the ready bytes
+- `0x01:0x99 = 0xeb`, and `f2` at the end of the ready bytes
 - capabilities (`0x317`) is `13`
 - **`max_brightness 496000`** (it was 65535). If it's still 65535, the driver
-  isn't using native brightness. Go back to Fix v1 and turn the old brightness
-  service on again.
-- `switch` is `on`, and `restarts` is at least 1
+  isn't using native brightness. See [Going back](#going-back).
+- the `link caps` line says `advertised 2 lanes x 5.4 Gbps; in use 2 x 5.4;
+  put back 2 times`
 
 Now check these:
 
 1. The brightness slider works in Desktop Mode and Game Mode.
-2. After a refresh-rate change, the picture is clean and the brightness stays
-   the same.
+2. In Game Mode, the refresh-rate slider (Quick Access menu, Performance)
+   goes up to 90. After each change the picture is clean and the brightness
+   stays the same.
 3. The picture comes back when you switch between Game Mode and Desktop Mode,
    and after sleep.
 
-## Use Fix v1 instead
+**Optional 90 Hz test:** in Desktop Mode, open Steam, choose Games > Add a
+Non-Steam Game to My Library > Browse, and pick
+`tools/display/decksight-ball.py` (set the file type to all files). Start it in
+Game Mode and set the refresh rate to 90. The large top number should say 90 and
+the lower number should stay at 0, both in green. B or Start quits. A log is
+saved in `~/decksight-dsc/`.
 
-Fix v1 fixes the colour fault but still needs the old brightness service. It
-can also miss a panel restart if the video turns on, off and on again quickly.
-That's the likely cause of the black screen in a v2 test build, but it hasn't
-been seen with v1.
+## Use Fix v2 or v1 instead
 
-Follow the same steps, but in step 3 use this build command:
+**Fix v2** has native brightness too, but it corrects the colour fault with a
+second start (a short black blink) instead of starting the panel once. It uses
+the slower link and stops at 80 Hz. **Fix v1** also needs DeckSight Brightness
+Control.
+
+Follow the same steps, but in step 3 use one of these build commands:
+
+```
+python3 tools/bios/ocm_patch.py "$BACKUP" ~/decksight-bridge/decksight-fix-v2.bin \
+    --version-build 0xE3 --panel-restart --fast-restart \
+    --native-brightness --advertise-oled --follow-panel-enable
+```
+
+SHA-256 `0eadeed18b6580e17e10044a25d5e09e54909f96ae6c6e108c170c0505f51998`.
 
 ```
 python3 tools/bios/ocm_patch.py "$BACKUP" ~/decksight-bridge/decksight-fix-v1.bin \
     --version-build 0xDE --panel-restart --fast-restart
 ```
 
-Its SHA-256 must be:
+SHA-256 `c4cd7ba27c5ce8fd19131a23525ccf396271832b3dbf03ae9687a56de0db54dc`.
+
+In step 4, flash that file. In step 5, use the 40-80 Hz script instead:
 
 ```
-c4cd7ba27c5ce8fd19131a23525ccf396271832b3dbf03ae9687a56de0db54dc
+cp Gamescope/DeckSight-80hz.lua ~/.config/gamescope/scripts/DeckSight.lua
 ```
 
-In step 4, flash `decksight-fix-v1.bin`. **Before step 5**, set the brightness
-service to start again:
-
-```
-sudo systemctl enable decksight-brightnessctrl
-```
-
-Then shut down fully and turn the Deck on. To check Fix v1, run:
-
-```
-cd ~/Dev/DeckSight-Public
-sudo systemctl stop decksight-brightnessctrl
-sudo python3 tools/decksight-bridge-check.py
-sudo python3 tools/decksight-bridge-flash.py fix-status
-sudo systemctl start decksight-brightnessctrl
-```
-
-`0x01:0x99` should be `0xde`, the ready bytes should end in `f2`, and `restarts`
-should be at least 1.
+For **Fix v1**, also put DeckSight Brightness Control back before step 6 (see
+[Going back](#going-back)). On Fix v1 the ready bytes end in `f2` and
+`0x01:0x99` is `0xde`. On Fix v2 it is `0xe3`, and you check
+`max_brightness 496000` as above.
 
 ## Going back
+
+- **Putting DeckSight Brightness Control back** (the stock firmware and Fix v1
+  both need it):
+
+  ```
+  cd ~/Dev/DeckSight-Public
+  sudo install -m 755 -T decksight-brightnessctrl/decksight-brightnessctrl /var/local/bin/decksight-brightnessctrl
+  sudo install -m 644 -T decksight-brightnessctrl/decksight-brightnessctrl.service /etc/systemd/system/decksight-brightnessctrl.service
+  sudo systemctl daemon-reload
+  sudo systemctl enable decksight-brightnessctrl
+  ```
+
+  DeckSight's `install.sh` does the same if you tick "DeckSight Brightness
+  Control". `enable` without `--now` starts it at the next boot, after the new
+  firmware is running.
 
 - **Back to the stock bridge firmware** (uses your newest stock backup from
   step 2):
 
   ```
   cd ~/Dev/DeckSight-Public
-  sudo systemctl disable --now decksight-brightnessctrl
   sudo python3 tools/decksight-bridge-flash.py restore
+  cp Gamescope/DeckSight-80hz.lua ~/.config/gamescope/scripts/DeckSight.lua
   ```
 
-  **Once it says `Done`**, set the old brightness service to start again (stock
-  firmware and Fix v1 both need it), then shut down:
+  **Once it says `Done`**, put DeckSight Brightness Control back (above), then
+  shut down with `sudo systemctl poweroff` and power on. Stock firmware doesn't
+  fix the colour fault, so to use the old software fix again, install the panel
+  service and set it to start at boot: `sudo bash
+  tools/install-panel-service.sh install` then `sudo bash
+  tools/install-panel-service.sh enable`.
 
-  ```
-  sudo systemctl enable decksight-brightnessctrl
-  sudo systemctl poweroff
-  ```
-
-  Then power on. Stock firmware doesn't fix the colour fault, so to use the old
-  software fix again, install the panel service and set it to start at boot:
-  `sudo bash tools/install-panel-service.sh install` then
-  `sudo bash tools/install-panel-service.sh enable`.
-
-- **Back to Fix v1:** follow [Use Fix v1 instead](#use-fix-v1-instead), using your
-  original stock backup. Remember to turn the brightness service back on.
+- **Back to Fix v2 or v1:** follow [Use Fix v2 or v1 instead](#use-fix-v2-or-v1-instead),
+  using your original stock backup.
 
 - **Switch the fix off until the next power-off**, e.g. to compare:
   `sudo python3 tools/decksight-bridge-flash.py fix-off` (`fix-on` turns it
-  back on). On Fix v1, stop `decksight-brightnessctrl` first. On Fix v2, you can
-  instead pause brightness changes with `sudo python3
+  back on). You can instead pause brightness changes with `sudo python3
   tools/decksight-brightness.py off` (`on` turns them back on). These two share
   one switch, so use only one at a time.
 
@@ -223,16 +253,11 @@ should be at least 1.
 
   ```
   cd ~/Dev/DeckSight-Public
-  sudo systemctl disable --now decksight-brightnessctrl
   sudo python3 tools/decksight-bridge-flash.py restore --recovery
   ```
 
-  **Once it says `Done`**, run:
-
-  ```
-  sudo systemctl enable decksight-brightnessctrl
-  sudo systemctl poweroff
-  ```
+  **Once it says `Done`**, put DeckSight Brightness Control back (above) and
+  shut down with `sudo systemctl poweroff`.
 
   As a last resort, `sudo python3 tools/decksight-bridge-flash.py
   bios-restore-request` followed by a reboot asks the BIOS to re-flash the
@@ -266,25 +291,28 @@ should be at least 1.
   first 4 KB of the bridge's flash (empty on the Deck we checked).
 - **What the new firmware is:** the bridge's stock Analogix firmware
   (v1.06.04, the same image your BIOS carries), plus about 3 KB of new code
-  and data (mostly the brightness table), four 3-byte redirects into it, a changed version byte and a new CRC.
-  Every changed byte is listed by `--audit` when you build it. The new code:
-  - notices each time the bridge reports "video stable" (refresh-rate change,
-    wake, boot);
-  - at boot/wake, waits until the EC has finished its own panel start-up;
-  - then runs a shorter version of the panel restart that DeckSight's panel service used to run
-    from Linux: display off, sleep in, re-send DeckSight's panel init, reset the
-    bridge's DSI transmitter around the switch to video, and turn the display
-    on once video is flowing. You see this as a short black blink (about
-    0.3 seconds).
-  - at start-up, lets the driver use the AMD brightness registers (DPCD
-    `0x300`-`0x33F`) and tells it that this is an OLED with brightness control
-  - turns the driver's brightness level into the panel's brightness command,
-    within the old service's range (`0x280`-`0x900`), and sends it when the
-    panel link is ready. In a restart, it goes out just before display-on.
-  - won't start a panel restart while the driver has the panel turned off. If
-    that happens around a restart, it waits for the next video signal.
-  - The bridge reports version **1.6.E3** (stock is 1.6.04), and keeps a few
-    status counters you can read with `fix-status`.
+  and data (mostly the brightness table), a few 3-byte redirects into it, a
+  changed version byte and a new CRC. Every changed byte is listed by
+  `--audit` when you build it. The new code:
+  - when the driver turns the panel off (before a refresh-rate change or
+    sleep): display off, then sleep in, as Linux and Valve's OLED Deck do;
+  - when video starts again, resets the bridge's DSI output gently (power bit
+    only), as Valve's OLED Deck firmware does;
+  - when the video is stable: sleep out, DeckSight's panel init, video,
+    brightness, display on;
+  - if the panel is still asleep 0.5 seconds after the driver turned it on,
+    wakes it again;
+  - at boot, wake from suspend and Game Mode/Desktop Mode switches the bridge
+    loses power, and the EC starts the panel as before;
+  - lets the driver use the AMD brightness registers (DPCD `0x300`-`0x33F`),
+    tells it that this is an OLED with brightness control, and turns the
+    driver's level into the panel's brightness command within the old
+    service's range (`0x280`-`0x900`);
+  - tells the driver the link can run at 2 lanes x 5.4 Gbps. The EC writes
+    2.7 Gbps at each bridge power-up, and the bridge puts 5.4 back within
+    about a millisecond, before the driver reads it;
+  - reports version **1.6.EB** (stock is 1.6.04), and keeps status counters
+    you can read with `tools/decksight-brightness.py status`.
 
 The stock firmware image isn't distributed here: you build the new image from
 **a backup of your own bridge**, and the builder refuses unless the backup is
@@ -292,18 +320,13 @@ exactly the stock v1.06.04 image.
 
 ## Known limitations
 
-- Fix v2 **corrects** the colour fault but doesn't prevent it, so you may
-  briefly see wrong colours before the blink.
-- In the emulator, the screen is black for about 0.28 seconds, and the restart
-  finishes about 0.4 seconds after the bridge reports stable video. The whole
-  switch can take longer. The driver adds its own OLED power delays (100-150 ms
-  in mainline Linux), and their effect on the blink hasn't been measured.
-- If the panel is turned back on but the bridge reports no new video for about
-  1.1 seconds, it uses a backup restart. `fix-status` shows `panel switched
-  back on, but no new video event was seen` if that was the latest restart.
-- A video restart during the roughly 0.5-second cooldown is still ignored if
-  the driver didn't turn the panel off. If the picture stays bad, change the
-  refresh rate or put the Deck to sleep and wake it.
+- 90 Hz is about the limit at 1080 x 1920. The bridge handles about 200 million
+  pixels a second, and 90 Hz with the script's short blanking uses 199.6
+  million. Higher rates would need bridge changes that haven't been made.
+- If the panel's EC start-up at boot, wake or a Game Mode/Desktop Mode switch
+  ever shows the colour fault, Fix v3 won't correct it (Fix v2 would). It
+  hasn't been seen in testing. A refresh-rate change or sleep and wake clears
+  it.
 - Brightness levels are estimates because the panel's light output hasn't been
   measured. At boot and wake, the screen may briefly be brighter before your
   setting is applied.
@@ -314,11 +337,14 @@ exactly the stock v1.06.04 image.
 
 ## More detail
 
-- [BRIDGE-FIX-HISTORY.md](BRIDGE-FIX-HISTORY.md): how we got to Fix v1 and v2,
-  including what didn't work.
+- [BRIDGE-FIX-HISTORY.md](BRIDGE-FIX-HISTORY.md): how we got to Fix v1, v2 and
+  v3, including what didn't work.
 - [BRIDGE-FIRMWARE.md](BRIDGE-FIRMWARE.md): technical details and test log.
 - [GREEN-CAST-FINDINGS.md](GREEN-CAST-FINDINGS.md): how we traced the fault.
 - Tools: `tools/decksight-bridge-flash.py` (backup, flash and restore),
-  `tools/decksight-brightness.py` (brightness checks and recorder) and
+  `tools/decksight-brightness.py` (brightness and status checks),
+  `tools/decksight-link-check.py` (eDP and DSI link report),
+  `tools/display/decksight-ball.py` (Game Mode frame-timing test) and
   `tools/bios/ocm_patch.py` (image builder). Their tests are in
-  `tools/test_bridge_flash.py`, `tools/test_brightness.py` and `tools/bios/test_ocm_*.py`.
+  `tools/test_bridge_flash.py`, `tools/test_brightness.py`,
+  `tools/test_link_check.py` and `tools/bios/test_ocm_*.py`.

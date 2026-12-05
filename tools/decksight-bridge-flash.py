@@ -123,7 +123,8 @@ FLASH_LIMIT = 0x10000
 CRC_OFFSET = OCM_SIZE - 4
 VERSION_OFFSET = 0x100
 SERVICES = ("decksight-brightnessctrl.service", "decksight-panel.service")
-NATIVE_BRIGHTNESS_BUILDS = (0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9)      # images built with --native-brightness
+NATIVE_BRIGHTNESS_BUILDS = (0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB)      # images built with --native-brightness
+HBR2_BUILD = 0xEB                   # Fix v3: eDP advertised as 2 x 5.4 Gbps; needs the 40-90 Hz Lua
 STOCK_IMAGE = "/home/deck/Dev/rea-work/bios/ocm_stock.bin"   # extracted from the BIOS (developer copy)
 STOCK_SHA256 = "ee18a7cee281ffc31587f989445ad49b16579b64a6519a5c625a39b293aba9cf"   # stock OCM v1.06.04
 SECONDS_PER_OP = 77.5 / (1024 * 14)   # measured: full dump, 14 mailbox ops per chunk
@@ -816,10 +817,13 @@ def run_write(image, simulate_from=None, recovery=False):
         mailbox.close()
     print("\nDone. Shut the Deck down completely, then power it on, so the bridge loads the new firmware.")
     if image[0x102] in NATIVE_BRIGHTNESS_BUILDS:
-        print("This image sets the brightness itself: keep decksight-brightnessctrl DISABLED.")
+        print("This image sets the brightness itself: DeckSight Brightness Control must stay removed "
+              "(see BRIDGE-FIX.md step 1).")
     else:
         print("If brightness control isn't running afterwards: sudo systemctl enable --now decksight-brightnessctrl")
-    print("Fix v1 and v2 don't need decksight-panel. To remove it: sudo bash tools/install-panel-service.sh uninstall")
+    if image[0x102] == HBR2_BUILD:
+        print("For 81-90 Hz in Game Mode: cp Gamescope/DeckSight.lua ~/.config/gamescope/scripts/DeckSight.lua")
+    print("Fix v1-v3 don't need decksight-panel. To remove it: sudo bash tools/install-panel-service.sh uninstall")
     print("(Only the stock bridge firmware needs it, for the older software fix.)")
     return 0
 
