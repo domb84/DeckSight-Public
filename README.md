@@ -1,5 +1,10 @@
 # DeckSight-Public
  DeckSight BIOS and utillities
+
+> **Colour shift / green cast, brightness and 90 Hz fix (Fix v3):** a community fix in
+> the display bridge's firmware. It also adds native brightness control (replacing DeckSight
+> Brightness Control) and 81-90 Hz in Game Mode. Install and roll-back steps: [BRIDGE-FIX.md](BRIDGE-FIX.md).
+> How we got there: [BRIDGE-FIX-HISTORY.md](BRIDGE-FIX-HISTORY.md). Background: [README2.md](README2.md).
  
 ## Preferred Method
 - Go to https://www.shadetechnik.com/decksight-bios-inst, download the DeckSight.desktop.download file and follow the instructions. That is a downloader script that will automate the process of downloading the

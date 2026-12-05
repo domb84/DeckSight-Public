@@ -1,0 +1,1145 @@
+# Updating the ANX bridge firmware ourselves — feasibility
+
+Static reverse engineering of the stock LCD BIOS (F7A0133), DeckSight r04, the
+OLED Deck's BIOS (Galileo F7G0112) and their EC firmware, followed by the
+hardware test log. **The current release is Fix v3
+(`0xEB` = the `0xE9` design + 2 x 5.4 Gbps eDP, with the 40-90 Hz
+`Gamescope/DeckSight.lua`); Fix v2 (`0xE3`) and Fix v1 (fix4, `0xDE`) are the
+fallbacks**: see
+[BRIDGE-FIX.md](BRIDGE-FIX.md) to flash it and
+[BRIDGE-FIX-HISTORY.md](BRIDGE-FIX-HISTORY.md) for a summary. Sections say what
+was tested on hardware; the early feasibility sections are static analysis. Addresses are in the files named; helper scripts live
+in `~/Dev/rea-work/` (not in the repo).
+
+## Summary
+
+- The bridge (ANX7580 family) runs its own 32 KB 8051 firmware ("OCM") from
+  its own SPI flash. The BIOS carries a copy (FFS `9043a177-…`, identical in
+  stock and r04) and a DXE driver (`ANX7580OCMflash`) that can write it.
+- **No signature anywhere in that chain.** The image has a CRC-32 that we can
+  generate. UEFI Secure Boot and the Insyde capsule signature cover the BIOS
+  image, not the bridge's flash. Writing the bridge never touches the BIOS.
+- The BIOS **does not re-flash the bridge on its own.** It only does so when
+  CMOS byte `0xF9` is 1 **and** the EC is stuck waiting for the bridge to
+  report ready. A custom image that reports ready survives reboots and BIOS
+  updates.
+- Linux already reaches the bridge through the EC's ANX mailbox (our tools use
+  it), and that mailbox has the 8-bit read/write the flash protocol needs.
+- The OLED Deck's bridge firmware is the same code base as ours **plus a
+  panel driver** (it sends the panel's DCS commands itself). That's the
+  template for what we'd add.
+
+## How the BIOS flashes the bridge (`ANX7580OCMflash`, ED63405E-…)
+
+Gate (all must hold):
+
+1. Extended CMOS (`0x72/0x73`) byte `0xF9` == 1. The driver clears it at once.
+   Nothing else in the BIOS or ACPI sets it (searched all modules; ACPI only
+   reads it as `IUA3`/`CMF9`).
+2. EC display state `0x0FD2` is 4 or 5 (read through `0xFE700FD2`), i.e. the
+   EC is looping "wait for bridge ready".
+
+Then:
+
+1. Set EC `0x03F9` bit 2 (the EC's bridge code checks it and stays off the bus).
+2. Halt the bridge MCU: page `0x01` reg `0x89 |= 0x40`; page `0x31` reg `0x40 &= ~0x20`.
+3. Erase 4 KB sectors `0x1000`–`0x8FFF` (the OCM's 32 KB; flash `0x0000–0x0FFF`
+   is never touched).
+4. Program in 32-byte chunks, reading each back and comparing.
+5. Restore page `0x31` reg `0x40`, clear `0x03F9` bit 2, reset the machine (`0xCF9 = 0x0E`).
+
+Bridge flash controller (page `0x01`): `0x36 = 0x06` write enable, `0x33` command
+(`0x40` set-up, `0x01` program, `0x02` read, `0x20` sector erase), `0x0F/0x10`
+address high/low, `0x32 = 0x1F` length 32, data buffer `0x00–0x1F`, `0x37 = 0x20`
+erase size. Register addressing: page = block | (register >> 8), then the low
+byte. That's the same scheme the EC mailbox uses (page `0xC0` = DSI).
+
+Transport: the driver talks to the bridge through I2EC (`0x2E/0x2F`, SuperIO
+regs `0x10/0x11/0x12`) into an EC hardware block at `0xCE00` (command at
+`CE01`, status `CE0B`, buffers `CE80`/`CEB0`), which the EC firmware never
+references. Most likely an IT5570 I2C engine; not identified.
+
+## The EC side
+
+- EC state 5 (`F31B`) reads bridge block 1 and continues only if the first
+  byte is `0xF0` or `0xF2`; otherwise state 4 and retry. That loop is the
+  BIOS's "re-flash allowed" condition.
+- EC mailbox `0x0BA4` (physical `0xFE700BA4`), serviced only in display states
+  `0x16`/`0x19`: command low nibble 1 = READ8, 2 = WRITE8, 3 = READ32,
+  4 = WRITE32; bit 7 = busy. Slave = page, offset = register.
+
+## The image
+
+- Header at code `0x100`: version. Stock `01 06 04`, Galileo `04 02 02`. The
+  OCM copies it into page `0x01` regs `0x98/0x99`.
+- **CRC-32** (poly `0x04C11DB7`, reflected input, init `0xFFFFFFFF`, output not
+  reflected, no final XOR) over `0x0000–0x7FFB`, stored big-endian at `0x7FFC`.
+  Verified on both stock and Galileo images. Neither OCM contains CRC code, so
+  the bridge's mask ROM is presumably the checker (inferred).
+- Stock OCM uses `0x0000–0x3E11`; about 16 KB is free for additions.
+
+## Is the bridge the only thing we'd have to change?
+
+It depends on which BIOS stays on the Deck.
+
+**Keep DeckSight r04, add a better bridge firmware (smallest change).** r04
+already supplies DeckSight's EDID, DPCD, panel timing table and panel DCS
+init through the EC. A custom OCM only needs to add what Galileo's does: on
+host power-up (DPCD `SET_POWER` = 1): DSI reset → full panel init → video →
+display-on; on power-down: display-off → sleep-in. That's the firmware form
+of our boot service. Nothing else changes.
+
+**Go back to the stock Valve BIOS.** Then the stock EC pushes the LCD's EDID
+(800×1280), the LCD's DPCD and timing tables, and **an LCD init sequence to
+the OLED** (`display_id` from a GPIO picks table `0x6E55` or `0x6CC5`; both
+contain `0x36` address mode, `0x39` idle-on and `0x3A` pixel format writes
+that would upset the OLED). A custom OCM would have to override the EDID,
+DPCD, timing table and re-initialise the panel after the EC's LCD sequence,
+while the EC is also driving the same DSI host. Possible in principle, but a
+much bigger and more fragile 8051 project. The payoff would be normal Valve
+BIOS updates.
+
+## Secure boot and checksums
+
+| Check | Covers | Affects a bridge flash? |
+|---|---|---|
+| Insyde capsule RSA-SHA256 + Authenticode | the BIOS image | no (BIOS not modified) |
+| UEFI Secure Boot | OS boot loaders | no |
+| EC firmware checksum (`0x1F7FE`) | EC image | no (EC not modified) |
+| Bridge read-back compare | each 32-byte chunk | yes, our tool must do it |
+| OCM CRC-32 at `0x7FFC` | bridge image | yes, we can generate it |
+| EC "ready" byte | bridge running | yes, keep the stock handshake code |
+
+## Recovery if a flash goes wrong
+
+- Image doesn't boot or never reports ready → EC loops in 4/5 → set CMOS
+  `0xF9 = 1` from Linux and reboot → the BIOS restores the stock OCM. Needs
+  Linux access without the internal display (USB-C display or SSH).
+- Image boots and reports ready but the picture is wrong → the BIOS won't
+  help; re-flash stock with our tool (same access requirement).
+
+## Read path: proven on hardware (2026-11-29)
+
+`tools/decksight-bridge-flash.py dump` reads the bridge flash through the EC
+mailbox with the BIOS's read sequence (address `0x0F/0x10/0x31`, length `0x32`,
+`0x33 = 0x02`, wait for `0x05` bit 7, data `0x60–0x7F`). 8-bit and 32-bit reads
+agree. The full OCM (`0x1000–0x8FFF`) read in 77.5 s (423 B/s); CRC valid and
+**byte-identical to the BIOS copy** (v1.06.04). The OLED was unaffected and the
+controller status stayed `0xF2`, consistent with the OCM running from RAM.
+
+## Write path (built, simulator-tested, not yet run on hardware)
+
+`tools/decksight-bridge-flash.py write IMAGE` / `restore` follows the BIOS
+sequence exactly: halt MCU (`0x01:0x89 |= 0x40`, `0x31:0x40 &= ~0x20`), unprotect
+(`0x4B |= 1`, WREN, WRSR `0x00`), erase the eight 4 KB sectors `0x1000–0x8FFF`,
+protect, unprotect, program each 32-byte chunk (WREN, address, length, data
+`0x11–0x30`, wait, `0x33 = 0x01`) with an immediate read-back compare, protect
+(WRSR `0xFC`, `0x4B &= ~1`), full read-back compare, restore `0x31:0x40`. It
+takes a fresh backup first, needs a typed `FLASH`, and blocks sleep/shutdown
+with `systemd-inhibit`. Writes are allowlisted per register and value, and
+erase/program addresses are confined to `0x1000–0x8FFF`. About 62,000 mailbox
+operations, roughly 6 minutes. `--simulate` runs the whole sequence on a model
+that enforces write-enable, protection and erase-before-program.
+
+Findings that shaped it:
+
+- EC `0x03F9` bit 2 (set by the BIOS while flashing) is a power-side flag the
+  EC derives from its own GPIOs; no display or mailbox code reads it. The tool
+  leaves it alone.
+- In idle state `0x16` the EC's display handler does nothing (a bare `ret`);
+  in idle the EC only touches the bridge for mailbox commands.
+- A failed mailbox transfer is retried by the EC on every tick until it
+  succeeds (the busy bit stays set). So a command is never abandoned: on a
+  timeout the tool waits for the EC to drain, then stops.
+- ACPI's panel methods (`WDBV`, `CABC`, `GAMA`, … on `VFCD`) use the same
+  mailbox, but nothing in ACPI calls them and this kernel's `steamdeck` driver
+  exposes no attributes for them. The only other mailbox users are
+  `decksight-brightnessctrl` and `decksight-panel`, which must be stopped.
+- The OCM's own flash routines run only on ISP commands written to DPCD
+  `0x52D` over AUX. That's a second, Analogix-native update path (not used),
+  and it means the OCM runs from RAM, not from the flash.
+- If a write fails part-way, the old firmware keeps running from RAM: don't
+  reboot, run the command again (tested in the simulator).
+
+Live read-only results (2026-11-29): bridge flash `0x0000–0x0FFF` is all
+`0xFF` (empty). Registers before any write: `0x01:0x05 = 0xF2`,
+`0x01:0x4B = 0x18`, `0x01:0x89 = 0x00`, `0x31:0x40 = 0x3C` (bit 5 set, the one the
+BIOS clears; confirms page `0x31` works through the mailbox), `0x01:0x38 = 0x00`.
+
+## Recovery path: force the EC idle, then use the mailbox
+
+If the bridge firmware is broken, the EC loops in display states 4/5 waiting
+for the ready byte, and the mailbox (serviced only in `0x16`/`0x19`) stops
+working. `--recovery` writes `0x16` to EC `0x0FD2` (state 4/5 only, refused
+otherwise). The idle handler is a bare `ret`, so the EC stays there and services
+the mailbox again. Checked against the real r04 EC code in the emulator: a
+never-ready bridge loops 4↔5 indefinitely; after the override, READ8/WRITE8
+complete, reach the bridge, and the EC stays idle (`tools/test_bridge_flash.py`,
+class `Recovery`). The bridge is powered and answering I2C in state 5 (the EC
+reads it there). This is the planned recovery for a failed write; the BIOS's
+CMOS-flag path remains a second fallback.
+
+### Rejected: the BIOS driver's I2EC transport
+
+The BIOS driver reaches the bridge through SuperIO `0x2E/0x2F` → D2 → an EC I2C
+engine at `0xCE00` (acquire `0x1060 = 0x10/0x80`, `0xCE00 = 1`, `0xCC00 = 0x80`;
+transfer registers `CE01–CE0B`, buffers `CE80`/`CEB0`; bridge behind I2C `0x47`
+page select and `0x43` registers). Live pure reads (2026-11-29) showed I2EC does
+read EC memory (`0x0FD2 = 0x19`), but the engine block is **live at runtime**:
+`i2ec-survey` saw 38 bytes in `0xCC00`/`0xCE00–0xCEFF` change within one second,
+in patterns that look like battery/charger data, and the "busy" byte non-zero.
+It is very likely the EC's own SMBus engine (reached indirectly by the EC
+firmware). Taking it over at runtime could disrupt battery/charger traffic,
+and the BIOS's release (zeros) would leave it misconfigured until the EC
+resets, which a reboot doesn't do. The tool keeps `i2ec-status` and
+`i2ec-survey` as read-only diagnostics and never acquires the engine.
+
+## Write path: proven on hardware (2026-11-29)
+
+`restore` (stock image over the stock image) completed on the Deck; after a
+full power-off and power-on the bridge reports `0x16 0x04`, ready `0xF2`, and
+`verify` shows the flash byte-identical to stock. The only register that
+differs from before: `0x01:0x4B`, which has read `0x18`, `0x10` and `0x08` on
+three boots. The tool only writes bit 0, so bits 3/4 are status bits that vary
+between boots (not the flash protection, which stayed the same).
+
+## Building our own images
+
+`tools/bios/ocm_patch.py BASE OUT [patches] --audit` starts from the stock
+v1.06.04 image (checked by SHA-256 `ee18a7ce…`; the BIOS copy and a dump of the
+bridge are identical), applies named patches, recomputes the CRC and lists
+every changed byte. With no patches it reproduces stock exactly.
+`tools/bios/asm8051.py` is a small 8051 assembler for writing patches in
+assembly; its encodings match Rizin's disassembly for 84 instruction forms.
+Stock uses `0x0000–0x3E11`, so `0x3E20–0x7FFB` (about 16.5 KB) is free.
+
+First image: `--version-build 0xD5` changes only header byte `0x102` (reported
+as bridge `0x01:0x99`; `0x100/0x101` are also published as DPCD `0x50A/0x50B`, so
+they stay stock) plus the CRC. If the bridge runs it, `decksight-bridge-check.py`
+shows `0x16 0xD5`, which proves the bridge accepts images we build.
+
+## First custom image: runs on hardware (2026-11-29)
+
+`ocm-v1.06.D5-test.bin` (stock with header byte `0x102 = 0xD5`, CRC recomputed)
+was written with `write`; after a full power cycle the bridge reports
+`0x16 0xD5`, ready `0xF2`, `verify` is byte-identical, and the display works.
+So the bridge's boot ROM accepts images we build, and the full chain
+(build → flash from Linux → boot → roll back) works on hardware.
+
+## Stock OCM map for patches (v1.06.04)
+
+| What | Where | Notes |
+|---|---|---|
+| reset → `main` | `0x3414` → `0x37D7` | Keil C; `SP = 0xEF`, so the stack is only `0xF0–0xFF` |
+| main loop | `0x382A: lcall 0x3057; lcall 0x3779; sjmp 0x382A` | hook: redirect the `lcall 0x3779` at `0x382D` and tail-jump to `0x3779` (no extra stack). `0x3779` takes no register arguments |
+| scheduler / timers | `0x3057`; video-event handler `0x1101` (via `0x0FDC` from `0x30FC`) | |
+| Timer 0 ISR | vector `0x000B` → `0x29F9` | reloads `TH0:TL0 = 0xE5A2` (6750 counts; 1.000 ms if 27 MHz / 4, unverified) and counts down 16-bit soft timers in IRAM (`0x18:19`, `0x12:13`, `0x10:11`, `0x14:15`, …) |
+| busy delay | `0x3DAB` (R7 × 9 × 256 `djnz`) | uncalibrated; use the timer tick instead |
+| DSI host reset | `0x2AF3` (`PWR_UP` 0→1 …) | called on stream-stable (`0x60C0` bit 0, at `0x112B`) and recalculate (`0x22F0` bit 1, at `0x116B`), plus `0x209C`, `0x29F6`, `0x3A53` |
+| EC notifications | `0x0190` (`INT_NOTIFY_MCU0`) + soft interrupt `0xA044 \|= 1` | recalculate sets bit 2 at `0x1171` |
+| free code | `0x3E20–0x7FFB` | |
+| free IRAM | `0x1E`, `0x1F` | the firmware never switches register banks (only PSW write is bank 0 in the T0 ISR) |
+| free page-1 regs | e.g. `0x01:0xC0–0xEF` | unreferenced by the OCM and the EC table (avoid `0x00–0x8F`: flash controller, `0x89` MCU control) |
+
+Valve's Galileo firmware waits only a short busy loop (`0x001E`, 25 × `djnz`)
+after each DCS packet instead of polling the DSI command FIFO.
+
+Diagnostic image `--probe-counters` (`ocm-v1.06.D6-probe.bin`): the Timer 0
+vector points to `inc 0x1e; ljmp 0x29f9` (no stack, no flags); the main-loop
+hook folds that into 16-bit counters at `0x01:0xE0/E1` (ticks) and `0xE2/E3`
+(loop passes) and tail-jumps to `0x3779`. `decksight-bridge-flash.py counters`
+reads them twice. It measures the real tick length and proves injected code
+runs.
+
+## The fix: `--panel-restart` (first image `ocm-v1.06.D7-fix1.bin`)
+
+The bridge firmware runs the boot service's proven sequence itself after every
+"video stable", in step with the video start. The record table is generated
+from `decksight-dsi-restart.py`'s own `steps("panel", host_reset=True)`: display
+off, 64 ms, sleep in, 150 ms, command mode, r04 panel init, `PWR_UP = 0`, 5 ms,
+video mode, `PWR_UP = 1`, then video mode and host running are always restored.
+
+- Trigger: the stock "video stable" routine `0x3C1F` ends at `0x3C43` with the
+  EC interrupt; that now jumps to `vs_hook`, which raises the same interrupt and
+  arms the fix (state `A1`, deadline now + settle).
+- State machine in the main-loop hook: `A1` → if the EC switches the DSI host
+  to command mode it is doing its own init (boot/wake; emulated r04 EC: command
+  mode +29 ms after VIDEO_STABLE, back to video at +118 ms) → `A2` wait for
+  video → `A3` short pause → restart (reason 2). If no EC init within the
+  settle time → restart (reason 1, a mode change). `A4` = cooldown, so a restart
+  can never retrigger itself. If the EC never finishes, it gives up.
+- Restart routine: only if the DSI host is in video mode and running; waits
+  (bounded) for the generic FIFOs to empty after each packet plus one tick of
+  pacing; delays are 4 Timer 0 ticks per stated ms until the tick is measured.
+- Stack: Timer 0 hook adds none; main-loop path at most +6 bytes (checked in
+  the emulator); stock routines keep their depth (tail jumps).
+- Page 1 `0xE0–0xE9`: ticks, loop passes, state, deadline, restart count, last
+  reason (bit 7 = not attempted), switch (`0xD1` = off). If those registers
+  aren't storage, it never triggers (tested). `decksight-bridge-flash.py
+  fix-status`, `fix-off`, `fix-on`.
+- Emulator tests (`tools/bios/test_ocm_patch.py`): the DSI writes equal the
+  proven sequence and every delay is long enough; refusal outside video mode;
+  mode-change, EC-init, EC-stuck, switched-off, cooldown and not-storage
+  scenarios; `vs_hook` keeps the stock interrupt and R0–R7/B.
+
+Known limits: the brightness daemon's DCS (`0x51`) goes through the EC to the
+same DSI host and could interleave with a restart (rare; same as with the boot
+service), and each restart sets the table's brightness until the daemon
+reapplies it. Running the boot service at the same time would restart twice:
+disable it while testing the firmware fix.
+
+## fix2 on hardware (2026-11-29)
+
+`ocm-v1.06.D8-fix2.bin` (fix registers at `0x01:0xB9–0xC2`; fix1's `0xE0–0xE9` do
+not hold values) runs: counters advance, **Timer 0 tick = 1.13 ms** (885
+ticks/s; consistent with 24 MHz / 4 = 1.125 ms, not 27 MHz), main loop
+≈ 1586 passes/s. After boot: 4 restarts, last reason "mode change", state
+idle, so the boot's several video starts each triggered one restart with the
+cooldown in between. With `DELAY_SCALE = 4` the delays are ~4.5x the stated
+ms; a tick is longer than 1 ms, so `DELAY_SCALE = 1` already honours every
+stated delay.
+
+Never write page 1 `0x80–0x8F`: writing `0x5A` to `0x01:0x80` stopped the bridge
+answering I2C until a power cycle (system-control block; `0x89` is the MCU-halt
+control).
+
+## fix2 test results and fix3 (2026-11-29)
+
+fix2 on the Deck: `drm_modecycle -n 40 --settle 4 --cleared` gave **40/40 ok**
+(baseline without a fix ≈ 5% bad, 8/162); `fix-status` showed 39 restarts
+(mode change). Sleep/wake tests fine; after a wake: 1 restart "after the EC's
+own init". User-visible: the switch is instant, then black, then static, then
+the picture resyncs.
+
+fix3 (`ocm-v1.06.D9-fix3.bin`): display-on (`0x29`) moved from the end of the
+init (sent in command mode, so the lit panel shows its memory as static) to
+after the switch to video plus 40 ms, as Valve's Galileo firmware orders it;
+`DELAY_SCALE = 1` (1 tick = 1.13 ms ≥ 1 ms); settle 282 ms instead of 1.13 s.
+Waits ≈ 360 ms per restart instead of ≈ 1.4 s.
+
+## fix3 on hardware (2026-11-29)
+
+`drm_modecycle -n 40 --settle 2 --cleared`: **37 ok, 3 cleared, 0 bad** (the
+3 showed the fault briefly before the bridge's restart fixed it). No static;
+the restart blink is much shorter. Sleep/wake fine. The boot service is not
+needed with this firmware (it was disabled for all fix tests).
+
+## fix4 = Fix v1: shorter blink (`--fast-restart`)
+
+`ocm-v1.06.DE-fix4.bin` (`c4cd7ba2…`; build with `--version-build 0xDE
+--panel-restart --fast-restart`). It differs from fix3 by three wait values
+(plus the version byte and CRC), and the fix3 build is unchanged.
+
+| Emulated with 1.13 ms ticks | fix3 | fix4 |
+|---|---|---|
+| Settle after `VIDEO_STABLE` (ticks) | 250 | 100 |
+| Wait after display-off / sleep-in (ticks) | 64 / 150 | 20 / 108 |
+| Display-off to display-on | 380 ms | 282 ms |
+| `VIDEO_STABLE` to display-on | 662 ms | 396 ms |
+
+- Excludes any blank time before the bridge reports `VIDEO_STABLE`.
+- fix4 sleep-in to sleep-out: 124 ms (at least 120 needed). Sleep-out to
+  display-on: 134 ms. The 60 ms sleep-out wait (Linux: 120) and the 40 ms
+  wait before display-on are unchanged.
+- The EC starts its own panel init 29 ms after `VIDEO_STABLE` in the emulator;
+  the settle is 113 ms. If the EC takes longer than that on hardware, the two
+  sequences could overlap, so test boot and sleep/wake.
+- A DSI reset during a restart or its cooldown still does not trigger another
+  restart. The shorter settle makes a late second reset more likely to land
+  there, so test for faults that remain.
+
+### fix4 on hardware (2026-11-29)
+
+`0x99 = 0xde`, ready `f2`. With the fix on, `drm_modecycle -n 40 --settle 2
+--cleared` (`20261129-201027.jsonl`) gave **38 ok, 2 cleared, 0 bad**.
+`fix-status` went from 3 to 44 restarts (40 switches plus, most likely, the
+return to the desktop), and the last reason was a mode change. The user
+reported several sleep/wake cycles as fine (number not recorded). Repeated
+cold boots were not tested separately. Blink times are emulated, not measured.
+Released as **Fix v1**.
+
+## Native brightness (released in Fix v2, `0xE3`)
+
+Replaces `decksight-brightnessctrl`. This is how Galileo handles brightness:
+the bridge reports OLED and AUX backlight support in DPCD `0x317`. The AMD
+driver then writes the level in millinits to `0x320` and sets `0x32E` bit 0,
+and the bridge sends DCS `0x51`. Emulated Galileo levels follow
+`4094 * (nits / 1000) ^ (1 / 2.2)`. Those values are for Valve's panels and
+aren't used here. The driver behaviour was checked in mainline Linux 7.2, not
+Valve's kernel.
+
+| Image | Options added to Fix v1 | SHA-256 |
+|---|---|---|
+| `0xE1` | `--native-brightness`: handles levels, but doesn't tell the driver | `3f10d41c…` |
+| `0xE2` | also `--advertise-oled`: sets `0x317 = 0x13` | `71de7359…` |
+
+Apart from the version and CRC, they differ only in the code that sets `0x317`.
+`0xDF` and `0xE0` were earlier builds without the DPCD zones below. They were
+never flashed and shouldn't be.
+
+**DPCD zones (2026-11-29).** On Fix v1, the read-only check passed: `0x317` and
+`0x320`-`0x32F` read 0 over AUX and in the bridge. The first test write to
+`0x320` failed with `EIO`. The kernel returns `EIO` for a refused write, but
+other AUX errors can cause it too. The chip header calls `0x3180`-`0x318C`
+`FLOATING_DPCD_ZONE_0/1`. Stock (`0x3033`) sets zones 0-1 to `0x29` and `0x08`.
+Galileo (`0x45CF`) sets the same two, then zones 2-7 (`0x3190`-`0x31BC`) to
+`0x18`, `0x19`, `0x1B`, `0x2A`, `0x2B` and `0x2C`.
+
+Each value appears to be a DPCD address >> 5, i.e. a 32-byte block: `0x29` =
+`0x520` (which includes stock's ISP controls at `0x52D`), `0x18` = `0x300`
+(includes `0x317`) and `0x19` = `0x320` (includes the brightness registers).
+The images set only zones 2 and 3.
+
+**Confirmed on the Deck (Fix v1, no flashing):** zones 0-1 read `0x0029` and
+`0x0008`; zones 2-3 read `0x0202` and `0x0203` before the change. After `unlock`
+set zones 2-3 to `0x0018` and `0x0019`, `regtest` passed for `0x320`-`0x325`,
+`0x32E`, `0x317` and `0x32F`. Each AUX write appeared in the bridge's matching
+page `0x13` register, and the original values were put back. Before `unlock`,
+only the `0x320` write had been tried (`EIO`). Both zones were set together, so
+the exact block boundaries weren't tested.
+`decksight-brightness.py unlock` writes the same values at runtime, until
+power-off, and only if zones 0-1 match, so the idea can be tested on Fix v1
+without flashing.
+
+**`0xE1` on the Deck (2026-11-29):** after a full power-off, the firmware had
+set zones 2-3 itself. Manual levels of 50, 10, 100 and 30 % were all taken, and
+the user saw the brightness change. At 30 % (149.5 nominal nits), 10 refresh
+switches were all ok (`20261129-211948.jsonl`). Restarts went from 3 to 14: 10
+switches plus, most likely, the return to the desktop. The stored level was
+unchanged and control was 0. The user saw it stay at 30 % with no flashes. It
+woke from sleep brighter, as expected, because nothing resends the level.
+
+**`0xE2` on the Deck (2026-11-29): the AMD driver switched to AUX brightness.**
+After a power-off, `0x317` = `0x13` and `max_brightness` = 496000 (it was
+65535), matching the predicted range for this EDID. Linux brightness was 173600
+(35 %). Without any `set` command, the bridge had level 169.763 nits and control
+0, so the driver sent a level and the bridge took it. That's slightly below the
+straight-line value (174.25 nits). sysfs still reports a non-linear scale, so the
+driver's custom brightness curve is the likely reason. The driver also wrote
+`0x32F` = 1. It hasn't been seen writing 0 before video stops.
+
+Later in the same boot, after four sleep/wakes with no display errors in the
+kernel log, the Linux brightness was 30 % and the bridge had 145.8 nits with
+control 0. The bridge had been powered off since then: one restart, "after the
+EC's own init". So a level was sent after the last wake, but it isn't known
+whether the driver restored it or the slider moved. A refresh run ended early
+(`20261129-214403.jsonl`, two switches, one labelled ok). Restarts went from 1
+to 4, and the level was unchanged afterwards. DPCD reported a maximum of 4 x 5.4 Gbps
+while running 2 x 2.7. That's the known value after a wake, already seen with
+stock bridge firmware, so it isn't from `0xE2`. Still to test: a full refresh
+run, and the user's checks in both modes, with the light sensor and at wake.
+
+- **Start-up:** `0x200A` runs before the wait for the EC's table, while HPD is
+  still forced low. It sets DPCD zones 2-3, clears `0x320`-`0x32E`, whose contents are unknown at
+  power-up, and sets `0x317` in `0xE2`. The zero read-back makes the driver use
+  its own saved value.
+- **Updates:** checked on each main-loop pass. A level is sent only when the
+  fix is idle or in cooldown (never in A1-A3), the stream is stable (IRAM
+  `0x66` = 1), the DSI host is running in video mode, and both FIFOs are
+  empty. Otherwise it stays pending. The request bit is cleared before the
+  level is read, so an update during a send isn't lost. The stack stays within
+  the existing limit.
+- **Restarts:** the level is sent just before display-on, so the panel doesn't
+  light up at the init table's full brightness. If no level has been set, the
+  restart sends exactly what Fix v1 does. The EC's own init at boot and wake
+  still sends `0x0900` until the bridge's restart.
+- **Limits:** level 0 is ignored. Everything else maps to `0x280`-`0x900` with
+  a straight line over 1-496 nits, the driver's range for the r04 EDID and
+  about the same feel as the old service. Light output has not been measured.
+- **Off switch:** `0xD2` in `0x01:0xB9` until power-off. This register is shared
+  with `fix-off` (`0xD1`), so only one can be off at a time.
+- **Not used yet:** DPCD `0x32F`, the possible early warning.
+- **Tools:** `tools/decksight-brightness.py` (`status`, `zones`, `unlock`,
+  `regtest`, `set`, `off`, `on`). `set` only works on `0xE1`. Tests: `tools/test_brightness.py` and
+  `NativeBrightness` in `tools/bios/test_ocm_patch.py`.
+
+### Black screen on Game Mode -> Desktop with `0xE2`, and `0xE3` (2026-11-29)
+
+**Symptom (user, `0xE2`):** Game Mode worked, but the OLED went black on every
+switch to Desktop Mode, until a sleep/wake. The user doesn't think it happened
+before. The kernel log had no amdgpu errors. A gamescope crash was logged once,
+but nothing links it to the black screen.
+
+**Recording** (`watch-20261129-220211.log`, read-only, about 50 ms per sample,
+pasted up to 168 s of the 180 s). Two earlier changes turned DPCD `0x32F` off
+and on once, and each got a normal restart. The Desktop switch did it twice:
+
+| Seconds | Event |
+|---|---|
+| 29.73 | panel signal off; sink out of sync about 0.1 s later |
+| 31.04 / 31.09 | signal on, then **off again** |
+| 31.14 | state `A1` for the first video |
+| 31.25-31.55 | sink out of sync, but the restart is running |
+| 31.60 | signal on again |
+| 31.65-32.20 | restart finished; cooldown `A4` |
+
+`restarts` didn't rise after that. So the restart ran for video that was already
+going away, and the second `VIDEO_STABLE` was ignored. If a later DSI reset
+cleared the queue, the display-on command (`0x29`) may have been lost, but that
+wasn't observed. **Fix v1 has the same weakness** (`E2` didn't change the state
+machine), but this exact timing has only been recorded on `E2`.
+
+**Early warning:** in all three changes, `0x32F` went to 0 about 0.1-0.15 s
+before `SINK_STATUS` dropped. That roughly matches mainline's 150 ms
+`OLED_PRE_T11_DELAY`. It's promising for sleeping the panel before the DSI
+reset, but needs finer timing.
+
+**`0xE3` = Fix v2** (`--follow-panel-enable`, SHA-256 `0eadeed1…`, emulator-tested,
+then flashed) is `E2` plus:
+
+- Start-up sets `0x32F` to 1, so BIOS and boot video still get restarts until
+  the driver says otherwise.
+- In `A1`, `A3` and `A4`, if `0x32F` bit 0 is 0, go to the new state `A5`. From
+  there, the next `VIDEO_STABLE` goes to `A1`, and EC command mode goes to `A2`. If
+  the signal is on for `FOLLOW_MS` (1000 ticks, 1130 ms) with no new
+  `VIDEO_STABLE`, do a backup restart (reason 3).
+- It checks the signal's level, not a change. An off period that starts during
+  the blocking restart is seen afterwards, as long as it outlasts the restart.
+  The shortest recorded was about 0.5 s; a restart takes about 0.3-0.4 s. The
+  restart never writes `0x32F`, so it can't trigger itself.
+- The backup restart skips the cooldown. The first version waited 500 ticks
+  and then used it, and **the replay showed the same failure** when the second
+  video came late. The recording allows up to about 635 ms after the signal.
+
+**`0xE3` on the Deck (2026-11-29):** the user reports that the black screen is
+fixed. In that boot up to 22:28, the log shows one Game -> Desktop switch, with
+no sleep or amdgpu errors after it. No recording was made on `0xE3`, so the new
+states weren't seen on hardware. A refresh run ended early
+(`20261129-222628.jsonl`): two changes, with one labelled ok and the other not
+labelled. The last restart reason was 1, a normal mode change. Still to test:
+more mode switches, sleep/wake, cold boots, the screen turning off when idle and
+a full refresh run.
+
+`FollowPanelEnable` replays the recording. `E2` misses the second video whenever
+it arrives in the cooldown. `E3` restarts for it at every time tested, including
+longer restarts and much later video. Other tests cover normal switches, boot,
+wake, long off periods, repeated toggles and loops.
+
+### Brightness curve and KDE's EDR: `0xE4` (2026-11-30, emulator-tested, not flashed)
+
+With Fix v2, KDE 6.7.3's EDR starts for a PQ video (ffplay, `tools/hdr/edr_check.py`):
+at 40 %, sysfs brightness rose from 198401 to 496000 in about 3 s, then came
+back down. **The user saw a white window get brighter during the video, then
+dim again when it stopped.** KWin expects light to follow `(0.04 + b) / 1.04`
+at slider position `b`, and darkens everything else to match. Getting brighter
+means the panel's light rose by more than KWin's 2.36x. Ignoring the driver's
+curve, v2's straight line (about `0x51A` to `0x900`) only does that if light
+rises faster than about level^1.5. **The real exponent hasn't been measured**;
+2.2 is what Valve's bridge uses for its own panels.
+
+`0xE4` (SHA-256 `87a4c2ef…`) is Fix v2 plus `--brightness-gamma 2.2`. Only the
+brightness table, version byte and CRC differ. The limits are still
+`0x280`-`0x900`. On a 2.2 panel, the model keeps white within 2 % at every
+5 % step from 5 to 100 % (v2: up to about +52 %). If the real exponent is 1.8,
+white would dim by 4-18 % at 10-80 %. On a 2.2 panel, the same slider position
+is also brighter than on v2: about +36 % at 10 %, +54 % at 20-30 %, +48 % at
+40 % and +14 % at 80 %.
+
+The first highlights clip had no peak brightness, so KWin assumed 10,000 nits
+and its tone mapping put 1,000 nits at 0.95x normal white. That explains why no
+patch looked brighter than white, so that run says nothing about highlights.
+The clips now include their peak. `exact.mp4` (400 nits) fits in the headroom
+at 40 %, so KWin shouldn't compress it.
+
+## Early panel sleep: `0xE5` (2026-12-02, emulator-tested, NOT to be flashed)
+
+Superseded by `0xE6`: E5 sleeps the panel early and then still runs the full
+restart (two fixes stacked), which doesn't tell us which order is right.
+
+
+`--sleep-on-panel-off` (needs `--follow-panel-enable`). `0xE5` (SHA-256
+`b010f464…`) is Fix v2 plus this option. On `0xE2`, DPCD `0x32F` dropped
+about 0.1-0.15 s before `SINK_STATUS`, while video was still running. So when
+the driver clears `0x32F` with the fix idle or cooling down, `0xE5` sends
+`05 28` (display off), waits 20 ticks and sends `05 10` (sleep in). The DSI
+reset that follows happens with the panel asleep, closer to Valve's order.
+Fix v2's restart still runs when video comes back, so faults are still
+corrected.
+
+- It only sends in idle or `A4`, never in `A1`-`A3` where the EC may be using the
+  link, and only with video mode, the host running, `0x66` = 1 and empty
+  FIFOs. All waits are bounded. Result codes in DPCD `0x331`: 1 = sent, `0x81`
+  command mode, `0x82` host in reset, `0x83` no stable video, `0x84` FIFO
+  busy, `0x85` stopped after display off. `0x330` counts sleeps sent. Both
+  are shown by `decksight-brightness.py status`.
+- With `fix-off`, it sends nothing and behaves exactly like v2 (tested).
+- The stack stays within the existing limit, and the v1 and v2 builds are
+  unchanged. `SleepOnPanelOff` reruns every `FollowPanelEnable` test, including
+  the replay of the recorded Desktop switch: it sleeps once, then restarts once
+  for the second video.
+- **What to measure:** v2 showed the fault briefly before the blink cleared it
+  in 2-3 of 40 changes ("cleared"). If the panel is asleep during the reset,
+  those brief faults should stop and each switch should be one continuous
+  black. This does NOT yet test whether the full restart is still needed;
+  that's a later build with a lighter wake-up.
+
+## One sequence, two wake orders: `0xE6` (2026-12-02, emulator-tested, not flashed)
+
+`--wake-after-sleep` (needs `--sleep-on-panel-off`). Image
+`ocm-v1.06.E6-wake-order-test.bin`, SHA-256 `355f07de…`. Instead of E5's
+early sleep plus a full restart, the panel gets one sequence, as on Linux and
+Valve's OLED bridge: when the driver turns the panel off (`0x32F` = 0), sleep
+it (`28`, 20 ms, `10`); when video is stable again, **only wake it**: the restart
+table from "command mode" on (`9C`, `11`, 60 ms, the init, video, level, `29`).
+So there is no second display-off/sleep-in. The panel sleeps for at least
+120 ms before sleep-out (tested on the recorded Desktop switch).
+
+Two wake orders, chosen at runtime (DPCD `0x332`, `decksight-brightness.py
+order A|B`, back to A at power-off):
+
+- **A** (default): no link reset (`PWR_UP`) at the switch to video, like the
+  EC's own wake-up path, which went bad 3 times in 20.
+- **B**: the DSI host reset (`PWR_UP` 0, 5 ms, 1) as video starts, which every
+  v1/v2 restart has had (201 of 201 good where known).
+
+If the panel wasn't put to sleep by us first (start-up, wake from suspend where
+the EC does its own init, or video without an "off"), it does v2's full
+restart, so those paths are unchanged. **E6 doesn't correct faults on the wake
+path**: a bad wake stays bad, which is the point of the test. Counters:
+`0x333` asleep, `0x334` wakes A, `0x335` wakes B, `0x336` full restarts (8-bit),
+shown by `status`. `WakeAfterSleep` reruns every earlier test; v1, v2 and E5
+build unchanged.
+
+## Panel start-up commands compared (2026-12-02)
+
+All three are for the Chipone ICNA3512. The Odin 2 Portal Android set-up is
+from AYN's device tree in LineageOS
+(`dsi-panel-icna3512-1080p-dsc-cmd.dtsi`, `timing@4`, 60 Hz).
+
+| | DeckSight r04 (the EC; Fix v1/v2 repeat it) | Linux mainline | Odin 2 Portal Android |
+|---|---|---|---|
+| Hardware reset | none (no reset line control known) | 20/20/20 ms pulse | 1/0/1, 20 ms each |
+| Wait after sleep out (`11`) | **60 ms** | 120 ms | 120 ms |
+| `48` (DSI mode) | `03` | `20` (165 Hz) | `00` at 60/90 Hz, `20` at 165 Hz, `30` at 144/120 Hz; comment: "HFR_MODE ..., DSI_MODE = Command Mode - Through GRAM" |
+| `53` (write control display) | **`69`** | `E0` | `E0` |
+| DSC | turned off (`07` packets) | on: PPS packet | on: vendor `C6`/`C7`-`C9` (10 bpc, 10 bpp, one 1080 x 20 slice) |
+| Tearing effect | `34`, `44 00 10`, `35` | `35 00` | `35` |
+| Page `0x0F` reg `CE` | not set | `22` | `52` |
+| Other vendor writes | page 2 `ED 00 30`; page 1 `B4 10 00 00 03 10` | none | PWM/HBM area (page 7 `E5`), CE, edge, contrast, HDR, HDR dimming, SLR and paper mode (page 14), `BC Control 2` (page 5), `Timing Control 1` and PWM control, which change with refresh rate |
+| Unlock `FD` relocked | no | no | yes (`FD A5 A5`) |
+| Display on | then video | after PPS + 20 ms | then wait 120 ms |
+| Brightness (`51`) | `09 00` = `0x900` (6 bytes) | through the backlight device (max 4096) | Android max 3515 |
+
+The meanings come only from the vendor's comments. Nothing is from a
+datasheet.
+
+- `48 03`: the Android comment suggests the low bits select the DSI mode. `03`
+  is probably video mode (DeckSight runs video mode); the high bits select
+  high-frame-rate modes.
+- `53`: AYN's ICNA3520 device tree (same family, Odin 2 Thor / Odin 3)
+  describes its `53 E0` as "HBM_MODE = HBM1, BCTL = On, BC_DIM_EN = Off,
+  BC_DC_EN = Off, HBM_EN = Off". Those are five fields in one byte, but **the
+  bit positions aren't given**. `E0` = `1110 0000`, so HBM_MODE and BCTL are in
+  bits 7-5, and BC_DIM_EN, BC_DC_EN and HBM_EN are 0 somewhere in bits 4-0. In
+  standard MIPI DCS, bit 5 is BCTL, bit 3 is display dimming and bit 2 is
+  backlight. If Chipone follows that, r04's **`69` = `0110 1001`** has a
+  different HBM_MODE in bits 7-6, BCTL on, **dimming on (bit 3)**, and bit 0
+  set (HBM_EN or BC_DC_EN?). All of this is inferred. Dimming on would make
+  the panel fade brightness changes, which matters for EDR's quick changes,
+  and a set HBM/DC bit could affect peak brightness or PWM. **Test it while
+  watching, not blind.** The ICNA3520's `48` comments: `00` = normal, `10` = HF1
+  mode, DSI_MODE = through GRAM. So r04's `03` is probably a different
+  DSI_MODE (video) in the low bits.
+- The 60 ms sleep-out wait is shorter than both others use (120 ms). Commands
+  sent while the controller is still starting up are a possible factor in bad
+  starts (not tested).
+- The Android picture-enhancement registers (CE, edge, contrast, SLR, paper
+  mode) aren't set by DeckSight, so they're at the controller's defaults or
+  were set some other way. They may affect colour and sharpness.
+- **Suggested order for tests, one change at a time, through
+  `decksight-panel-dcs.py` on a running panel or as a firmware build:**
+  (1) 120 ms after sleep out in the restart table, (2) `53 E0`, (3) `CE 22`.
+  Don't copy the Android PWM/HBM or timing blocks: they're tied to
+  that device's command mode and refresh rates.
+
+**E6 result on the Deck (2026-12-04): failed.** Order A gave colour faults
+when Game mode started and on Desktop switches, and after a few switches the
+screen went black and stayed black (hard reset). The runtime order setting
+never reached order B: **the bridge loses power on every Game/Desktop switch
+and suspend**, so DPCD RAM settings and counters reset each time. The
+emulator found how a black screen can last: after our sleep, a restart that
+is skipped (`rs_skip`: link not running) leaves the panel asleep, and nothing
+wakes it until the next video event.
+
+## Proper wake: `0xE7` (2026-12-05, emulator-tested, not flashed)
+
+`--proper-wake`. Image `ocm-v1.06.E7-proper-wake.bin`, SHA-256 `07cbad0e…`.
+It does one sequence per Game/Desktop switch or refresh change, in the
+Linux/Valve order, with nothing to set at runtime:
+
+- Driver turns the panel off (`0x32F` = 0): display off, **50 ms** (Linux),
+  sleep in.
+- Video stable again: wake with the link reset as video starts (E6's order B,
+  now built in): command mode, `9C`, sleep out, **120 ms** (Linux; r04 60),
+  the init, link reset, video, level, display on.
+- **Safety net (new state `A6`):** if the panel is still asleep 0.5 s after
+  the driver wants it on, wake it again (reason 4), and keep retrying. Counted
+  in DPCD `0x337`. 60 random event timelines with skipped wakes all end awake.
+- Boot and wake from suspend are unchanged: the EC's own init, then v2's
+  full restart. The boot logo has never shown the fault.
+
+`ProperWake` reruns every earlier test. v1, v2 and E6 build unchanged.
+`status` shows `asleep`, `wakes`, `full restarts` and `safety-net wakes`.
+
+## What the OLED Deck's bridge does at a video start (REA/Rizin, 2026-12-05)
+
+Stock (LCD and r04 share the same bridge firmware): `video_event_handler`
+(`0xFDC`) calls `dsi_host_reset` (`0x2AF3`) on every "stream stable" (`0x60C0`
+bit 0, call at `0x112B`) and every recalculation (`0x116B`). That routine
+pulses `PWR_UP` **and rewrites `PHY_RSTZ` (`0xA0` = `0F C0 10 00`) and
+`LPCLK_CTRL` (`0x94` = 1)**, under a panel that is still running.
+
+Galileo (F7G0112): its handler (`0x2776`) calls `0x0026` (vertical blanking
+from the incoming height) and `0x5F1C`, which **only pulses `PWR_UP`**.
+`0xA0`/`0x94` are written only in its full DSI set-up `0x0844`, called once
+from the start-up path (`0x2C1B`, after the panel start-up `0x5FBE`). And by
+then the panel is asleep with the link in command mode: on `0x32F` off it
+sends `28`, `10`, waits 120 ms and switches to command mode (`0x531E`).
+
+## Valve design: `0xE8` (2026-12-05, emulator-tested, not flashed)
+
+`--valve-wake`. Image `ocm-v1.06.E8-valve-design.bin`, SHA-256 `8c4b8c06…`.
+It copies the Galileo design onto DeckSight's own panel settings:
+
+- `0x32F` off: display off, 50 ms, sleep in, **120 ms, command mode**.
+- While asleep, `video_event_handler`'s reset (both call sites redirected) is
+  **`PWR_UP` 0 → 1 only**. When awake (boot, wake from suspend, fix-off) it is
+  stock `dsi_host_reset`, so boot is unchanged. Counter: DPCD `0x338`.
+- Video stable: sleep out, 120 ms, DeckSight's init, video, level, display on,
+  with **no extra reset** (E6's order A table).
+- Command mode while asleep is ours: the EC checks in A1/A5 and the restart's
+  "video mode" check are skipped while asleep (the EC only inits after the
+  bridge powers up, which clears the flag).
+- E7's safety net (0.5 s, reason 4).
+
+`ValveWake` reruns every earlier test. v2 and E7 build unchanged. `status`
+shows `asleep`, `wakes`, `full restarts`, `safety-net wakes`, `light resets`.
+
+## Valve only: `0xE9` (2026-12-05, flashed and tested on the Deck)
+
+`--valve-only`. Image `ocm-v1.06.E9-valve-only.bin`, SHA-256 `a5993e7b…`.
+E8 without any of v2's corrections, so the panel only ever gets one start:
+
+- The reset at **every** video start is the light one (`PWR_UP` only), as on
+  Galileo, which sets up the PHY only at start-up. `video_init`'s own reset
+  (`0x209C`) is stock, so the bridge's start-up is unchanged. Fix-off goes
+  back to stock.
+- **No v2 restarts.** A restart asked for while the panel is awake (after the
+  EC's start-up at boot, wake or a Game/Desktop switch, or video without an
+  "off" first) sends nothing; it's counted in `0x336`. Boot is the EC's
+  start-up alone, as on r04.
+- Sleep, command mode, wake and the safety net as E8.
+- DPCD `0x339` counts the EC's start-ups, so a fault can be traced to our wake
+  or to the EC path.
+
+**Result on the Deck (2026-12-05):** colours right on every change, and no
+double flash. 40 refresh changes (`drm_modecycle.py -n 40 --settle 2
+--cleared`) were all good; Game/Desktop switches were good too. `status` after
+the refresh changes: 43 sleeps, 43 wakes, 181 light resets, 1 EC start-up,
+1 restart not sent, 0 safety-net wakes. After a switch the counters had
+started again (the bridge loses power): 1 EC start-up, 9 light resets, no
+fault. r04 faulted on 5 of 102 refresh changes, so 40 good ones is a strong
+start, but not yet proof (about a 1 in 8 chance at that rate); a longer run,
+more switches and sleep/wakes are still to do.
+A second run (`-n 100 --settle 0.5 --cleared`) was also all good: 140 of 140
+in total, which would happen by luck at r04's rate only about 1 time in 1,100.
+Game/Desktop switches were all good as well. **E9 is the reference build** from
+here on; later builds are compared against it.
+
+If the EC start-up path ever faults on E9, see E10 below (built, then
+dropped): the bridge owns the start-up as on Galileo.
+
+## Bridge start-up: `0xEA` / E10 (2026-12-05, DROPPED: never flashed, kept for information)
+
+`--bridge-start`. Image `ocm-v1.06.EA-bridge-start.bin`, SHA-256 `40d87d45…`.
+E9 plus the one remaining difference from Galileo: the bridge, not the EC,
+starts the panel.
+
+**Dropped before testing.** It adds about 0.2-0.3 s of black to every boot,
+wake and Game/Desktop switch (the EC's start-up runs to the end, then the
+bridge's own start), and E9 already showed no faults on any path tested. E9
+stays the reference. The option, its tests and the status fields remain, in
+case E9 ever faults on the EC start-up path (EC start-ups going up at a
+fault), which is the one problem E10 would address.
+
+- At power-up (boot, wake, every Game/Desktop switch) the bridge arms a hold
+  (DPCD `0x33A` = 1).
+- At the first video start, instead of the light reset it holds the DSI host
+  in reset (`PWR_UP` = 0, `0x33A` = 2). The EC then sends its whole start-up
+  (display off, sleep in, command mode, init, display on) into a host that
+  sends nothing, so the panel stays dark and untouched.
+- When the EC is done (command mode, then back to video, then 100 ms), the
+  bridge switches to command mode, releases the host and sends the proven
+  start once: Fix v1/v2's sequence (sleep out, init, video, level, display on).
+- Fallbacks, so the host is never left held: no EC start within 1 s of video
+  stable (reason 1), the EC never finishing within 1 s (reason 5), or no
+  "video stable" within 2 s of the hold (state A7, reason 5). Each ends in the
+  same single start.
+- Fix-off at the first video start: stock reset, no hold.
+- Everything after start-up (sleep, wake, light resets, safety net) is E9.
+
+Why it should be safe for the EC: in the emulator with the real r04 EC code
+(`test_ec_takeover.py`), the EC's panel start-up only reads three bridge
+status registers (`0x01:05`, `0x90`, `0x91`) and never the DSI host; its panel
+packets are one-way writes to `GEN_HDR`, `GEN_PLD_DATA` and `MODE_CFG`. It
+reaches its idle state, not its failure state `0x18`.
+
+Not known until it runs on the Deck:
+
+- whether the DSI host drops packets written while it is held (Linux's
+  dw-mipi-dsi driver configures it with `PWR_UP` = 0, so register writes are
+  accepted). `0x33C` records the FIFO status at the release: `0x05` means
+  empty, so the EC's packets were dropped. Anything else means they were
+  queued and were sent at the release (a double start).
+- whether anything else in the stock firmware releases the host during the
+  hold. Bit 7 of `0x33C` is set if so.
+
+`status` shows: EC start-ups, bridge start-ups, the hold state and the
+release status, plus E9's counters.
+
+## The panel's datasheet (closest match, 2026-12-02)
+
+No datasheet for DeckSight's own panel is public. The closest is **Hongguang
+HG070FH002** (7" 1080 x 1920 AMOLED, **ICNA3512**, FT3519 touch, module
+89.13 x 160.91 mm; the Linux driver gives the Odin 2 Portal panel as 160 x 89
+mm, and says "some Tianma panels"). It is likely the same glass family,
+**not confirmed** to be ours.
+
+| | Min | Typ | Max |
+|---|---|---|---|
+| Normal white (nits) | 720 | 800 | 880 |
+| HBM white (nits) | 900 | 1000 | 1100 |
+| Gamma (grey 16-240) | 2.0 | 2.2 | 2.4 |
+| VDDI (logic) | 1.65 V | 1.8 V | 1.95 V |
+| VCI (analogue) | 2.65 V | 3.0 V | 3.6 V |
+| VBAT (on-module EL PMIC) | 4.0 V | 4.2 V | 4.8 V |
+
+Colour (CIE 1931, typ): white 0.310/0.316, red 0.682/0.315, green
+0.240/0.716, blue 0.138/0.046; "NTSC 100 %"; contrast 100,000:1. No 0x51
+setting-to-nits table. So Shade Technik's 800 nits is this panel's typical
+normal-mode white; which `0x51` value reaches it isn't stated. The measured
+gamma 2.36 is inside the 2.0-2.4 tolerance.
+
+Main FPC, 39 pins (connector OK-F302-39115):
+
+| Pins | Signal |
+|---|---|
+| 1-3, 9, 12, 15, 18, 21, 24, 27, 32 | GND |
+| 4-8 | VBAT (EL PMIC supply) |
+| 10, 11, 39 | not used |
+| 13/14 | D3 P/N |
+| 16/17 | D0 P/N (bidirectional: DCS reads) |
+| 19/20 | CLK P/N |
+| 22/23 | D1 P/N |
+| 25/26 | D2 P/N |
+| 28 | **RST** (display reset) |
+| 29 | VDDI |
+| 30 | VCI |
+| 31 | TE (tearing effect out) |
+| 33-38 | touch: AVDD, DVDD, SDA, SCL, RESET, INT |
+
+The panel makes its own OLED voltages (ELVDD/ELVSS) from VBAT, so the board
+only supplies VBAT, VDDI and VCI. **RST is a real pin.** Linux, AYN's Android
+and (by its init) Valve all pulse it before the init; nothing in r04 that we
+know of does. Who drives it on DeckSight (the bridge, the EC, or a fixed
+pull-up) is unknown and the next thing to find.
+
+## Display stream compression (DSC) on the panel link (2026-12-02, feasibility)
+
+- **The panel supports it**: Android runs the ICNA3512 with DSC at 10 bpc and
+  10 bpp, one 1080 x 20 slice per line, in command mode.
+- **The stock bridge firmware has partial support**: `SW_PANEL_INFO_1` bit 1
+  becomes IRAM `0x9D` = 2 (`f_0666`, `0x06C0`). Emulating set-up with DSC on
+  changes only `0x0148` (0 to `0x15`), PLL `0x7010` (`0x40` to 0) and DSI
+  `0xC0F0` (1). It doesn't change any DSI timing and **doesn't program the PPS
+  registers** (page `0x02` `0x80`-`0xEF`; set-up only uses the computed timing
+  at `0x0214`-`0x0226`). `0x9D` is read in about 12 more places
+  (`0x05EC`, `0x07F0`-`0x0860`, `0x2274`-`0x2312`), which haven't been traced.
+  So DSC would need PPS programming written by us, the panel's DSC set-up, and
+  checks of every `0x9D` path.
+- **It only helps the bridge-to-panel link.** The host link is 2 x 2.7 Gbps =
+  4.32 Gbps of data. 1080 x 1920 with the Lua blanking (1240 x 1998) at 8 bpc
+  needs 24 bits x 2.48 Mpx per frame, so about 72 Hz is the limit. **80 Hz
+  (198.2 MHz x 24 = 4.76 Gbps) shouldn't fit at 8 bpc**, so the driver probably
+  sends **6 bpc** at about 73-80 Hz (not checked: needs root to read
+  `/sys/kernel/debug/dri/0/eDP-1/output_bpc` or similar). 90 Hz would need a
+  faster host link (HBR2 or 4 lanes; the bridge reports 4 x 5.4 Gbps as its
+  own defaults after a wake, but the board wiring and the APU's eDP lanes
+  haven't been checked) as well as DSC on the panel link.
+- **Mainline Linux (2026-06)** runs the Odin 2 Portal at 165 Hz with DSC 1.1,
+  8 bpc, 8 bpp (3:1), 2 slices of 540 x 20, sent as a PPS packet after
+  `48 20`. The panel accepts both 8 bpc DSC and uncompressed RGB888 (r04).
+- DSC on the panel link alone **gains nothing**: the 2 x 2.7 Gbps host link is
+  the limit, and the DSI link already carries what the host link delivers.
+  Higher rates need the host link first (HBR2, or eDP DSC passed through
+  the bridge, which the stock firmware has no sign of). It doesn't relate to
+  the colour fault.
+- **Verdict: possible, but a large project with two unknowns that need
+  hardware tests (host link speed, then PPS).** Check bpc at 80 Hz first.
+
+### Measured on the Deck (2026-12-05, `tools/decksight-link-check.py`, read-only)
+
+Runs at Desktop 60 Hz, Game mode timings at 60 and 80 Hz (`drm_modecycle.py
+--link-check`), and after a sleep/wake. Files in `~/decksight-dsc/`.
+
+- **eDP link: 2 x 2.7 Gbps in every case** (driver: current, verified and
+  reported all `2 0xa`). 80 Hz needs 4.76 Gbps at 8 bpc against 4.32 Gbps,
+  so it can only be 6 bpc (debugfs `output_bpc` printed only "Maximum: 8").
+  8 bpc ends at about 73 Hz (Lua timings) / 75 Hz (EDID timings); 10 bpc at
+  about 58-60 Hz.
+- **DSI: lane clock follows the pixel clock.** `VID_HLINE` = 931 in every mode;
+  0.87-0.89 Gbps per lane at 60 Hz, 1.19 at 80 Hz, always RGB888
+  (`DPI_COLOR_CODING` 5), so the bridge expands 6 bpc input to 8 bpc. DSI
+  timing registers are identical at 60 and 80 Hz.
+- **After a wake only DPCD `0x001`/`0x002` change**: `0a 82` (2 lanes, 2.7) to
+  `14 c4` (4 lanes, 5.4, TPS3), the bridge's own defaults; at boot r04's EC
+  table writes `0a 82`. The driver keeps the link it verified at boot. The
+  extended block `0x2200` always reads `14 19 c4 c1` (rev 1.4, a non-standard
+  rate byte `0x19`, 4 lanes) and is ignored (`0x00E` bit 7 is 0).
+- **The eDP DSC capability block is filled in but switched off**: `0x060` =
+  0 (no DSC), but `0x061`-`0x06C` = `12 00 00 00 00 01 00 00 01 02 00 08`
+  (DSC 1.2, block prediction, RGB, 8 bpc, slice width up to 2560); FEC
+  capability `0x090` = `0x0F`. Unchanged after a wake. Whether a DSC decoder
+  exists behind it is unknown.
+- Bridge DSC parameter block (page `0x02` `0x80`-`0xEF`): all zero. Page
+  `0x70` `0x00`-`0x1F`: `15 .. 08 .. 40 .. c0` at offsets 0, 8, `0x0C`,
+  `0x10`. XDATA `0x0148` = 0 (DSC off). DSI vendor registers `0xF0`-`0xFC` = 0.
+- No PSR, no VRR range.
+
+### HBR2 trains on the Deck (2026-12-05, `tools/decksight-hbr2-test.py`)
+
+After a sleep/wake (bridge advertising `14 c4`), amdgpu's debugfs
+`link_settings` was set to `2 0x14`: the link retrained at **2 x 5.4 Gbps**,
+both lanes locked and aligned (`0x202`-`0x204` = `77 00 01`), DPCD `0x100` =
+`14 82`. Switched back to 2 x 2.7 after 20 s with no problem. The only kernel
+message was the usual HDCP "DTM TA is not initialized" line. The
+picture looked normal. **10-minute run with video (`--watch 10`): 0 symbol
+errors on both lanes, link locked at every 2 s reading**, normal picture by
+eye, clean switch back. 4 lanes not tried (not needed).
+
+The driver's "verified" link stayed 2 x 2.7, and that is what it uses to
+choose colour depth for a mode. To get 8 bpc at 80 Hz, the bridge has to
+advertise 5.4 Gbps at boot, before the driver first reads it (r04's EC table
+writes 2.7).
+
+### E9 + HBR2: `0xEB` (2026-12-05, flashed and tested on the Deck)
+
+`--valve-only --advertise-hbr2`. Image `ocm-v1.06.EB-e9-hbr2.bin`, SHA-256
+`198f1318…`. E9 unchanged, plus: at every bridge power-up the EC writes the eDP
+link capability (DPCD `0x001`/`0x002`) as `0a 82` (2 lanes x 2.7 Gbps); the
+bridge's main loop, which runs about every millisecond, puts back `14 c2`
+(2 lanes x 5.4 Gbps, enhanced framing, TPS3), the combination soak-tested
+above. It counts each fix in DPCD `0x33D` (expect 2 per power-up: one per
+byte). Option A agreed with the user: this also applies to the boot logo's
+link. Expected gain: 80 Hz at 8 bpc instead of 6 bpc; the eDP side has room
+up to about 145 Hz at 8 bpc.
+
+`status` shows the advertised link, the link in use and the count. Every E9
+emulator test still passes on it.
+
+**Result on the Deck:** boot logo and Game mode normal. `status`: advertised
+`14 c2`, in use 2 x 5.4, put back 2 times. The driver now verifies
+2 x 5.4 Gbps at boot (`link_settings` current, verified and reported all
+`2 0x14`), so 80 Hz has room for 8 bpc (4.76 of 8.64 Gbps). 40 refresh changes
+(40-80 Hz) all good at 2 x 5.4; E9's counters as before (46 sleeps and wakes,
+197 light resets, 0 safety-net wakes). DSI unchanged: 1.19 Gbps per lane at
+80 Hz.
+
+### Above 80 Hz on E11: the bridge's pixel clock is the limit (2026-12-05)
+
+Single modesets with `drm_modecycle.py` on `0xEB` (eDP 2 x 5.4 Gbps):
+
+| Mode | Timings (H fp/sync/bp, V fp/sync/bp) | Pixel clock | DSI per lane | Result |
+|---|---|---|---|---|
+| 80 Hz | Lua 48/32/80, 3/14/61 | 198.2 MHz | 1.19 Gbps | good |
+| 85 Hz | Lua | 210.6 MHz | 1.26 | picture doubled side by side, bright line down the middle |
+| 90 Hz | Lua | 223.0 MHz | 1.34 | black |
+| 80 Hz | 8/32/40, Lua V | 185.4 MHz | 1.19 | good |
+| 85 Hz | 8/32/40, Lua V | 197.0 MHz | 1.26 | **good** |
+| 90 Hz | 8/16/16, 3/14/43 | 199.6 MHz | 1.33 | **good** |
+
+85 Hz failed at 210.6 MHz and worked at 197 MHz with the same DSI rate, so
+the limit is the bridge's pixel clock (between 199.6 and 210.6 MHz), not the
+DSI link (1.33 Gbps per lane works). The doubled picture fits a bridge that
+switches to two pixels per clock above about 200 MHz while its output side
+still expects one; a firmware setting for that mode has not been looked for.
+Short blanking costs nothing on the panel side, because the bridge sends the
+panel its own DSI timing (HSA 1, HBP 18, VSA 1, VBP 15, VFP 20) whatever the
+host sends.
+
+**Released as Fix v3 (2026-12-05).** 40 refresh changes at 40-90 Hz with these
+timings were all good. `Gamescope/DeckSight.lua` now offers 40-90 Hz with them
+(the original is kept as `Gamescope/DeckSight-80hz.lua`). In Game mode,
+`tools/display/decksight-ball.py` (an SDL2 frame-timing test added as a
+non-Steam game) ran at a steady 90 Hz with no missed frames. Not yet done: a
+long soak at 90 Hz.
+
+Room above 90 Hz at 1080 x 1920: none with one pixel per clock (120 Hz needs
+249 MHz for the active pixels alone). A two-pixels-per-clock mode in the
+bridge would move the limit to the DSI lanes (about 1.73 Gbps per lane at
+120 Hz, against 1.33 tested). DSC on the DSI link would cut that by about 3.
+
+## Preventing the fault instead of correcting it: D-PHY experiments
+
+The restart can't be invisible (sleep-in/out needs ≥ 120 ms), and no readable
+register distinguishes a good from a bad panel state, so avoiding the blink
+means preventing the bad state when the DSI link restarts. Two never-tested
+settings differ from the Linux driver for this panel family:
+
+| | r04 (stock OCM) | Linux | Where the OCM sets it |
+|---|---|---|---|
+| `PHY_STOP_WAIT_TIME` (DSI `0xA4` bits 8–15) | 0 | `0x20` | DSI set-up `0x0103`: built from the lane count with other bytes 0, written via `0x3832` at `0x03E8` (only writer) |
+| `LPCLK_CTRL` (`0x94`) | 1 (continuous HS clock) | 3 (automatic clock lane) | set-up `0x0103` (`mov 0x45,#0x01` at `0x064F`) **and** DSI reset `0x2AF3` (`mov 0x38,#0x01` at `0x2BB7`) |
+
+Found by tracing the emulated set-up (`0x0103`: the DSI/D-PHY set-up, called
+at start-up and after the timing recalculation `0x213F` on mode changes) for
+writes to `0xC094`/`0xC0A4`, then reading the call sites with REA's Rizin.
+The emulated set-up writes `PHY_TMR_LPCLK_CFG = 0x0039002F` (non-zero clock
+lane timers) and `PHY_TMR_CFG = 0x00180026`.
+
+`ocm_patch.py --stop-wait N` / `--clock-noncontinuous` (emulator-tested
+against the real set-up and reset routines). Test images, each with the fix
+included (switch it off with `fix-off` to measure the natural fault rate):
+`ocm-v1.06.DA-stopwait.bin` (stop-wait `0x20`), `ocm-v1.06.DB-noncontinuous.bin`.
+Plan: 150 refresh switches each with the fix off; baseline ≈ 5% bad, so 0 in
+150 would be strong evidence (≈ 1 in 2000 by chance).
+
+## Rebuilding the firmware from source
+
+`tools/bios/ocm_source.py generate BASE OUT.asm` turns the stock v1.06.04
+image into labelled assembly that `ocm_source.py build` (our `asm8051.py`)
+assembles back **byte-identical**. The source is derived from Analogix's
+firmware, so it is generated locally (e.g. into `~/decksight-bridge/source/`)
+and not committed; our names and comments are in
+`tools/bios/ocm_annotations.py`, which is.
+
+- `dis8051.py`: table-driven disassembler for all 255 defined opcodes, in the
+  syntax `asm8051.py` reads (every opcode round-trips; matches Rizin's
+  decoding across all 9,191 instructions of the image apart from naming).
+- Discovery: recursive traversal from the reset/interrupt vectors; Keil
+  `?C?CCASE` (`0x1B2D`) and `?C?ICASE` (`0x1A98`) inline switch tables, a Keil
+  `ljmp` switch table and the Keil `?C?COPY` table of 16 `sjmp` (`0x17E5`) are
+  decoded. Anything not proven to be code is kept as data, so the rebuild is
+  exact either way.
+- Current result: 8,855 instructions, **96.9 % of the 15,890 used bytes are
+  code**, 104 functions (24 named so far), no traversal conflicts. The rest
+  is data: debug strings, a bit-mask table, a register table at `0x3936`,
+  switch tables.
+- `ocm_patch.py` on the source-built image produces the same fix3
+  (`fc2896e3…`) as on the original; `tools/bios/test_ocm_source.py` checks all
+  of this.
+
+Found on the way: `dsi_setup` (`0x0103`) runs at start-up, and on later video
+starts only when bridge reg `0x01:0x92` bit 2 is set (`porch_recalc`,
+`0x289C`, called from `video_stable_notify`). Stop-wait is only written by
+`dsi_setup` and nothing overwrites it, so it holds; the clock lane is also
+written by `dsi_host_reset` on every video start, which `--clock-noncontinuous`
+patches too.
+
+## Combined prevention image: B2 + C (`ocm-v1.06.DC-b2c.bin`)
+
+Built to give the best single chance of preventing the fault (fix3's restart
+is still inside; switch it off with `fix-off` to measure):
+
+- **Burst** (`--burst`): the OCM reads `SW_PANEL_INFO_1` (`0x01:0xB1`, from the
+  EC's table) at `0x06A3` in `f_0666`; a zero-stack stub forces trans_mode 2
+  and writes it back, so `video_init`'s later read sees it too and it survives
+  sleep (the EC re-sends the table, the stub runs again). Emulator: running
+  `f_0666` + `dsi_setup` gives `VID_MODE_CFG = 0x3F02`, matching the earlier
+  hardware burst test (`0x3F01` without).
+- **Non-continuous clock** (`--clock-noncontinuous`), which burst makes room
+  for: estimated blanking per line ≈ 121 byte clocks in non-burst vs ≈ 308 in
+  burst, against ≈ 166 for the clock- and data-lane LP/HS transitions.
+- **Stop-wait `0x20`** (`--stop-wait`).
+- **Clean reset** (`--clean-reset`): `dsi_host_reset` holds the core in reset for
+  2 ticks between `PWR_UP` 0 and 1, and requests the HS clock only once
+  `PHY_STATUS` shows the clock lane and all four data lanes stopped (bits 2, 4,
+  7, 9, 11; bounded at 20 ticks). Earlier captures showed the stock reset
+  already stops all lanes and a 5 ms hold didn't prevent faults, so this part
+  adds little beyond stop-wait; non-continuous clock is the main bet.
+
+Checks: no interrupt handler can reach `dsi_host_reset` (instruction-level
+reachability), so the tick waits always run with the timer ticking; the
+patched reset never goes deeper on the stack than the stock one; write order,
+hold time and bounded wait are emulator-tested.
+
+### Hardware results (2026-11-29): neither image prevents the fault
+
+| image | contents (plus fix3's restart) | result |
+|---|---|---|
+| `DC` | burst, stop-wait `0x20`, clean reset, **non-continuous clock** | no picture on the OLED (Game Mode and desktop) |
+| `DD` (`5af7298e…`) | the same with the **continuous** clock | picture fine; restart off: cross-feed on switch 2 |
+
+- The only functional difference between DC and DD is `LPCLK_CTRL` 3 → 1
+  (`0x0651`, `0x2BB9`; the version byte and CRC also differ). So in this
+  combination the non-continuous clock caused the blank screen. Why is not
+  known: the panel may need the clock in video mode, or the clock-lane timers
+  may be wrong. `DB` (non-continuous without burst) was never flashed. The
+  Odin 2's use of this clock mode is in command mode, so it isn't evidence for
+  video mode.
+- DD, `fix-off` (`20261129-172226.jsonl`): ok, cross-feed ×2, static ×6, then
+  stopped. Bad states persist, so these are **not 8 independent faults**: the
+  run has 1 onset in 2 switches that started from a good picture. At the
+  baseline onset rate (8/162, about 5 %) at least one in two happens about
+  10 % of the time, so this shows DD does not prevent the fault, **not** that
+  it is worse. Why cross-feed became static is unknown.
+- Use onsets, not total bad labels, in any comparison. A single onset is
+  enough to reject prevention.
+- The clean-reset wait was only checked in the emulator. There are no
+  hardware readings showing whether it saw the stop state or timed out. The
+  earlier 5 ms hold (host tool) also failed to prevent faults.
+
+## Galileo vs stock on a video restart (static analysis + emulation, 2026-11-29)
+
+Not tested on a Galileo Deck. The event handlers match almost step for step
+(stock `0x1115`, Galileo `0x2776`): both reset the DSI host on stream stable
+(`0x60C0` bit 0) and on recalculate (`0x22F0` bit 1). Differences:
+
+| | stock | Galileo |
+|---|---|---|
+| Reset | `0x2AF3`: `PWR_UP` 0 -> 1, then rewrites `PHY_RSTZ` and `LPCLK_CTRL` with the values set-up already wrote | `0x5F1C`: `PWR_UP` 0 -> 1 only |
+| Vertical blanking | no update before the stream-stable reset | `0x0026` runs first: if the height read from `0x2080`/`0x2084` (inferred: incoming vtotal) changed, VFP = height - fixed lines, written to `0x0223`/`0x0224` and DSI `VID_VFP_LINES` (`0xC05C`), between setting and clearing `0xA01C` bit 3 |
+| Panel off/on | none | `0x531E` follows DPCD `0x32F` bit 0 (Linux: `DP_SOURCE_BACKLIGHT_ENABLE`) |
+
+- **Vertical blanking** (emulated with 1936 fixed lines): 1956 -> 1998 writes
+  VFP 62; an unchanged height writes nothing. A height below the fixed lines
+  wraps, so a port needs bounds. Live r04 readings keep VFP at 20. This is not
+  needed for the fault: `--same-mode` faulted with both totals at 1956.
+- **Panel off/on** (emulated): clearing the bit sends `28`, `10`, a `0x78` delay
+  argument, then command mode. Setting it, with DPCD `0x205` == 3 and the stream
+  stable, sends `11`, the Samsung init, video mode, brightness, then `29`.
+  Linux v6.12 `dce110_blank_stream` normally turns the eDP backlight off, which
+  writes `0x32F` on sinks that report OLED/AUX backlight. Valve's kernel and
+  Galileo's actual refresh-change path have not been checked.
+  **This corrects the earlier claim that the Galileo OCM runs its panel init
+  only at start-up.** (Only the Samsung path through `0x531E` was emulated.)
+- **The extra reset writes are a weak lead.** The host tool's reset is also
+  `PWR_UP` only and still faulted (2/54), though it also switches through
+  command mode. Copying `0x5F1C` alone is therefore unlikely to be the fix.
+
+## Open questions before writing anything to the bridge
+
+1. Does the EC mailbox keep working while `0x03F9` bit 2 is set and the
+   bridge MCU is halted? If not, the tool must use the BIOS's I2EC path.
+2. Does the OCM execute from flash (XIP)? If so, even reading the flash while
+   it runs could crash it (recoverable by reboot). The BIOS halts it first.
+3. Mask ROM CRC behaviour (inferred, not observable statically).
+4. What lives in bridge flash `0x0000–0x0FFF` (must never be written).
+
+## Inferences checked
+
+- XDATA `0x1600` = DPCD `0x600` (`SET_POWER`): page↔XDATA mapping holds for
+  three independent anchors (page `0x01` notify/version, page `0xC0` DSI, page
+  `0x10+` DPCD writes from the EC); Galileo writes eDP rev `0x03` to
+  `0x1700` = DPCD `0x700`. **Confirmed live** (`tools/decksight-bridge-check.py`,
+  2026-11-29): internal panel AUX (`/dev/drm_dp_aux0`) DPCD_REV `0x12`,
+  SET_POWER `0x01`, eDP rev `0x01` = bridge `0x10:00`, `0x16:00`, `0x17:00`.
+- Running bridge firmware reports version `0x16 0x04` (regs `0x01:0x98/99`),
+  matching the BIOS copy's header `01 06 04` (version only, not a byte compare).
+- The EC's ready check reads bridge `0x01:0x05`; live value `0xF2`. Live
+  `0x01:0x01..0x05` = `00 00 03 00 f2`. A custom image must keep setting it.
+- What schedules Galileo's panel init: **corrected above**; `0x531E` can run it
+  each time DPCD `0x32F` bit 0 is set again, as well as any start-up path. On host
+  power-down it sends `0x28`; on power-up it resets the DSI host and notifies
+  the EC. Our stock OCM has the same `SET_POWER` monitor but sends the panel
+  nothing (zero DSI packet-register references vs 124 in Galileo's).
