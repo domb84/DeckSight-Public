@@ -31,27 +31,26 @@ Detailed working notes: [GREEN-CAST-FINDINGS.md](GREEN-CAST-FINDINGS.md) and
 
 ## Current status of the colour fault
 
-**Fix v2 is in the display bridge's own firmware. It also adds native
-brightness, replacing `decksight-brightnessctrl`: see
-[BRIDGE-FIX.md](BRIDGE-FIX.md)** to flash it, or
-[BRIDGE-FIX-HISTORY.md](BRIDGE-FIX-HISTORY.md) for how we got there.
+**Fix v3 is in the display bridge's own firmware. It also has native
+brightness, replacing `decksight-brightnessctrl`, and a faster link that
+allows 81-90 Hz in Game Mode: see [BRIDGE-FIX.md](BRIDGE-FIX.md)** to install
+it, or [BRIDGE-FIX-HISTORY.md](BRIDGE-FIX-HISTORY.md) for how we got there.
 
-- **Fix v2 is new and has had less testing.** Its panel restart builds on Fix v1's.
-  The guide lists what has been tested and how to use v1 instead.
-- With Fix v1 on one Deck, 40 out of 40 refresh-rate switches ended with a clean picture
+- **Fix v3 starts the panel once, the way Valve's OLED Deck does:** the panel
+  sleeps before the bridge's video output resets and wakes once the new video is
+  stable. On one Deck, 140 of 140 refresh-rate changes had the right colours with
+  no double flash, and Game/Desktop switches were all good.
+- Fix v2 and v1 instead correct a bad start with a second panel start. With Fix v1,
+  40 out of 40 refresh-rate switches ended with a clean picture
   (2 showed the fault for a moment before it cleared), and sleep/wake was fine.
   Without a fix, about 5% of mode changes (8 of 162) stayed bad.
-- It needs no BIOS change and no background service: after every video start
-  the bridge itself runs the panel restart that `tools/decksight-panel-service.py`
-  used to run from Linux, waiting for the EC's own init at boot and wake.
-- It corrects a bad start rather than preventing it, with a short black blink
-  (about 0.3 seconds in the emulator) after each refresh-rate change, wake or boot.
-- Both versions have only been tested on one Deck, and long-term use hasn't been tested.
+- No version needs a BIOS change or a background service.
+- All versions have only been tested on one Deck, and long-term use hasn't been tested.
 - Full technical record: [BRIDGE-FIRMWARE.md](BRIDGE-FIRMWARE.md).
 
 The earlier software fix, `tools/decksight-panel-service.py` (installed with
 `tools/install-panel-service.sh`), still works for anyone who doesn't want to
-flash the bridge. With Fix v1 or v2, uninstall it:
+flash the bridge. With Fix v1, v2 or v3, uninstall it:
 `sudo bash tools/install-panel-service.sh uninstall`.
 
 ### Likely root cause

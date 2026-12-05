@@ -2,8 +2,10 @@
 
 Static reverse engineering of the stock LCD BIOS (F7A0133), DeckSight r04, the
 OLED Deck's BIOS (Galileo F7G0112) and their EC firmware, followed by the
-hardware test log. **The current release is Fix v2
-(`0xE3`); Fix v1 (fix4, `0xDE`) is the fallback**: see
+hardware test log. **The current release is Fix v3
+(`0xEB` = the `0xE9` design + 2 x 5.4 Gbps eDP, with the 40-90 Hz
+`Gamescope/DeckSight.lua`); Fix v2 (`0xE3`) and Fix v1 (fix4, `0xDE`) are the
+fallbacks**: see
 [BRIDGE-FIX.md](BRIDGE-FIX.md) to flash it and
 [BRIDGE-FIX-HISTORY.md](BRIDGE-FIX-HISTORY.md) for a summary. Sections say what
 was tested on hardware; the early feasibility sections are static analysis. Addresses are in the files named; helper scripts live
@@ -744,9 +746,56 @@ in total, which would happen by luck at r04's rate only about 1 time in 1,100.
 Game/Desktop switches were all good as well. **E9 is the reference build** from
 here on; later builds are compared against it.
 
-Next, if the EC path ever faults, E10: the bridge owns the start-up as on Galileo (hold `PWR_UP` = 0 while
-the EC sends its start-up, then start the panel once ourselves), after
-emulator tests with the real EC code.
+If the EC start-up path ever faults on E9, see E10 below (built, then
+dropped): the bridge owns the start-up as on Galileo.
+
+## Bridge start-up: `0xEA` / E10 (2026-12-05, DROPPED: never flashed, kept for information)
+
+`--bridge-start`. Image `ocm-v1.06.EA-bridge-start.bin`, SHA-256 `40d87d45…`.
+E9 plus the one remaining difference from Galileo: the bridge, not the EC,
+starts the panel.
+
+**Dropped before testing.** It adds about 0.2-0.3 s of black to every boot,
+wake and Game/Desktop switch (the EC's start-up runs to the end, then the
+bridge's own start), and E9 already showed no faults on any path tested. E9
+stays the reference. The option, its tests and the status fields remain, in
+case E9 ever faults on the EC start-up path (EC start-ups going up at a
+fault), which is the one problem E10 would address.
+
+- At power-up (boot, wake, every Game/Desktop switch) the bridge arms a hold
+  (DPCD `0x33A` = 1).
+- At the first video start, instead of the light reset it holds the DSI host
+  in reset (`PWR_UP` = 0, `0x33A` = 2). The EC then sends its whole start-up
+  (display off, sleep in, command mode, init, display on) into a host that
+  sends nothing, so the panel stays dark and untouched.
+- When the EC is done (command mode, then back to video, then 100 ms), the
+  bridge switches to command mode, releases the host and sends the proven
+  start once: Fix v1/v2's sequence (sleep out, init, video, level, display on).
+- Fallbacks, so the host is never left held: no EC start within 1 s of video
+  stable (reason 1), the EC never finishing within 1 s (reason 5), or no
+  "video stable" within 2 s of the hold (state A7, reason 5). Each ends in the
+  same single start.
+- Fix-off at the first video start: stock reset, no hold.
+- Everything after start-up (sleep, wake, light resets, safety net) is E9.
+
+Why it should be safe for the EC: in the emulator with the real r04 EC code
+(`test_ec_takeover.py`), the EC's panel start-up only reads three bridge
+status registers (`0x01:05`, `0x90`, `0x91`) and never the DSI host; its panel
+packets are one-way writes to `GEN_HDR`, `GEN_PLD_DATA` and `MODE_CFG`. It
+reaches its idle state, not its failure state `0x18`.
+
+Not known until it runs on the Deck:
+
+- whether the DSI host drops packets written while it is held (Linux's
+  dw-mipi-dsi driver configures it with `PWR_UP` = 0, so register writes are
+  accepted). `0x33C` records the FIFO status at the release: `0x05` means
+  empty, so the EC's packets were dropped. Anything else means they were
+  queued and were sent at the release (a double start).
+- whether anything else in the stock firmware releases the host during the
+  hold. Bit 7 of `0x33C` is set if so.
+
+`status` shows: EC start-ups, bridge start-ups, the hold state and the
+release status, plus E9's counters.
 
 ## The panel's datasheet (closest match, 2026-12-02)
 
@@ -827,6 +876,108 @@ pull-up) is unknown and the next thing to find.
   the colour fault.
 - **Verdict: possible, but a large project with two unknowns that need
   hardware tests (host link speed, then PPS).** Check bpc at 80 Hz first.
+
+### Measured on the Deck (2026-12-05, `tools/decksight-link-check.py`, read-only)
+
+Runs at Desktop 60 Hz, Game mode timings at 60 and 80 Hz (`drm_modecycle.py
+--link-check`), and after a sleep/wake. Files in `~/decksight-dsc/`.
+
+- **eDP link: 2 x 2.7 Gbps in every case** (driver: current, verified and
+  reported all `2 0xa`). 80 Hz needs 4.76 Gbps at 8 bpc against 4.32 Gbps,
+  so it can only be 6 bpc (debugfs `output_bpc` printed only "Maximum: 8").
+  8 bpc ends at about 73 Hz (Lua timings) / 75 Hz (EDID timings); 10 bpc at
+  about 58-60 Hz.
+- **DSI: lane clock follows the pixel clock.** `VID_HLINE` = 931 in every mode;
+  0.87-0.89 Gbps per lane at 60 Hz, 1.19 at 80 Hz, always RGB888
+  (`DPI_COLOR_CODING` 5), so the bridge expands 6 bpc input to 8 bpc. DSI
+  timing registers are identical at 60 and 80 Hz.
+- **After a wake only DPCD `0x001`/`0x002` change**: `0a 82` (2 lanes, 2.7) to
+  `14 c4` (4 lanes, 5.4, TPS3), the bridge's own defaults; at boot r04's EC
+  table writes `0a 82`. The driver keeps the link it verified at boot. The
+  extended block `0x2200` always reads `14 19 c4 c1` (rev 1.4, a non-standard
+  rate byte `0x19`, 4 lanes) and is ignored (`0x00E` bit 7 is 0).
+- **The eDP DSC capability block is filled in but switched off**: `0x060` =
+  0 (no DSC), but `0x061`-`0x06C` = `12 00 00 00 00 01 00 00 01 02 00 08`
+  (DSC 1.2, block prediction, RGB, 8 bpc, slice width up to 2560); FEC
+  capability `0x090` = `0x0F`. Unchanged after a wake. Whether a DSC decoder
+  exists behind it is unknown.
+- Bridge DSC parameter block (page `0x02` `0x80`-`0xEF`): all zero. Page
+  `0x70` `0x00`-`0x1F`: `15 .. 08 .. 40 .. c0` at offsets 0, 8, `0x0C`,
+  `0x10`. XDATA `0x0148` = 0 (DSC off). DSI vendor registers `0xF0`-`0xFC` = 0.
+- No PSR, no VRR range.
+
+### HBR2 trains on the Deck (2026-12-05, `tools/decksight-hbr2-test.py`)
+
+After a sleep/wake (bridge advertising `14 c4`), amdgpu's debugfs
+`link_settings` was set to `2 0x14`: the link retrained at **2 x 5.4 Gbps**,
+both lanes locked and aligned (`0x202`-`0x204` = `77 00 01`), DPCD `0x100` =
+`14 82`. Switched back to 2 x 2.7 after 20 s with no problem. The only kernel
+message was the usual HDCP "DTM TA is not initialized" line. The
+picture looked normal. **10-minute run with video (`--watch 10`): 0 symbol
+errors on both lanes, link locked at every 2 s reading**, normal picture by
+eye, clean switch back. 4 lanes not tried (not needed).
+
+The driver's "verified" link stayed 2 x 2.7, and that is what it uses to
+choose colour depth for a mode. To get 8 bpc at 80 Hz, the bridge has to
+advertise 5.4 Gbps at boot, before the driver first reads it (r04's EC table
+writes 2.7).
+
+### E9 + HBR2: `0xEB` (2026-12-05, flashed and tested on the Deck)
+
+`--valve-only --advertise-hbr2`. Image `ocm-v1.06.EB-e9-hbr2.bin`, SHA-256
+`198f1318…`. E9 unchanged, plus: at every bridge power-up the EC writes the eDP
+link capability (DPCD `0x001`/`0x002`) as `0a 82` (2 lanes x 2.7 Gbps); the
+bridge's main loop, which runs about every millisecond, puts back `14 c2`
+(2 lanes x 5.4 Gbps, enhanced framing, TPS3), the combination soak-tested
+above. It counts each fix in DPCD `0x33D` (expect 2 per power-up: one per
+byte). Option A agreed with the user: this also applies to the boot logo's
+link. Expected gain: 80 Hz at 8 bpc instead of 6 bpc; the eDP side has room
+up to about 145 Hz at 8 bpc.
+
+`status` shows the advertised link, the link in use and the count. Every E9
+emulator test still passes on it.
+
+**Result on the Deck:** boot logo and Game mode normal. `status`: advertised
+`14 c2`, in use 2 x 5.4, put back 2 times. The driver now verifies
+2 x 5.4 Gbps at boot (`link_settings` current, verified and reported all
+`2 0x14`), so 80 Hz has room for 8 bpc (4.76 of 8.64 Gbps). 40 refresh changes
+(40-80 Hz) all good at 2 x 5.4; E9's counters as before (46 sleeps and wakes,
+197 light resets, 0 safety-net wakes). DSI unchanged: 1.19 Gbps per lane at
+80 Hz.
+
+### Above 80 Hz on E11: the bridge's pixel clock is the limit (2026-12-05)
+
+Single modesets with `drm_modecycle.py` on `0xEB` (eDP 2 x 5.4 Gbps):
+
+| Mode | Timings (H fp/sync/bp, V fp/sync/bp) | Pixel clock | DSI per lane | Result |
+|---|---|---|---|---|
+| 80 Hz | Lua 48/32/80, 3/14/61 | 198.2 MHz | 1.19 Gbps | good |
+| 85 Hz | Lua | 210.6 MHz | 1.26 | picture doubled side by side, bright line down the middle |
+| 90 Hz | Lua | 223.0 MHz | 1.34 | black |
+| 80 Hz | 8/32/40, Lua V | 185.4 MHz | 1.19 | good |
+| 85 Hz | 8/32/40, Lua V | 197.0 MHz | 1.26 | **good** |
+| 90 Hz | 8/16/16, 3/14/43 | 199.6 MHz | 1.33 | **good** |
+
+85 Hz failed at 210.6 MHz and worked at 197 MHz with the same DSI rate, so
+the limit is the bridge's pixel clock (between 199.6 and 210.6 MHz), not the
+DSI link (1.33 Gbps per lane works). The doubled picture fits a bridge that
+switches to two pixels per clock above about 200 MHz while its output side
+still expects one; a firmware setting for that mode has not been looked for.
+Short blanking costs nothing on the panel side, because the bridge sends the
+panel its own DSI timing (HSA 1, HBP 18, VSA 1, VBP 15, VFP 20) whatever the
+host sends.
+
+**Released as Fix v3 (2026-12-05).** 40 refresh changes at 40-90 Hz with these
+timings were all good. `Gamescope/DeckSight.lua` now offers 40-90 Hz with them
+(the original is kept as `Gamescope/DeckSight-80hz.lua`). In Game mode,
+`tools/display/decksight-ball.py` (an SDL2 frame-timing test added as a
+non-Steam game) ran at a steady 90 Hz with no missed frames. Not yet done: a
+long soak at 90 Hz.
+
+Room above 90 Hz at 1080 x 1920: none with one pixel per clock (120 Hz needs
+249 MHz for the active pixels alone). A two-pixels-per-clock mode in the
+bridge would move the limit to the DSI lanes (about 1.73 Gbps per lane at
+120 Hz, against 1.33 tested). DSC on the DSI link would cut that by about 3.
 
 ## Preventing the fault instead of correcting it: D-PHY experiments
 

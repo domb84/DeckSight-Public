@@ -1,4 +1,4 @@
-# How we got to Fix v1 and Fix v2
+# How we got to Fix v1, v2 and v3
 
 **Fix v1** (build `0xDE`, called **fix4** in the technical notes) fixes the
 colour fault by restarting the panel. **Fix v2** (build `0xE3`) adds native
@@ -178,7 +178,40 @@ one was OK and the other wasn't rated. Both this run and an earlier short one on
 meant, so we haven't counted them as results. Repeated mode switches, sleep/wake,
 cold boots, idle screen-off and long-term use still need testing on Fix v2.
 
+## 7. Fix v3: one start, a faster link and 90 Hz
+
+Fix v2 repaired a bad panel start with a second one. Valve's OLED Deck
+firmware showed another way: put the panel to sleep **before** the bridge
+resets its video output, reset only the output's power bit, and wake the panel
+once when the new video is stable. Builds `0xE6` to `0xE8` tried this in steps
+in the emulator. `0xE9` kept only Valve's design and dropped v2's second
+start. On the Deck, 140 of 140 refresh changes had the right colours with no
+double flash, and Game/Desktop switches were all good.
+
+`0xEA` let the bridge own the panel start-up at power-up, as on the OLED Deck.
+It was dropped before testing, because it adds about 0.2-0.3 seconds of black
+to every boot, wake and switch, and `0xE9` showed no faults there.
+
+While looking at compression (DSC), the link from the APU to the bridge turned
+out to be the first limit: the EC tells the driver it is 2 lanes x 2.7 Gbps, so
+80 Hz only had room for 6-bit colour. A test with amdgpu's debug settings
+showed the link trains at 5.4 Gbps, with 0 errors in 10 minutes of video.
+`0xEB` (`0xE9` plus `--advertise-hbr2`) puts the 5.4 Gbps capability back
+after the EC writes 2.7, at every power-up. The driver then uses 5.4 Gbps from
+boot.
+
+With the faster link, the next limit is the bridge's pixel clock, at about
+200 MHz: 85 Hz at 210.6 MHz showed a doubled picture. Shorter blanking fits
+90 Hz into 199.6 MHz, and 40 of 40 refresh changes at 40-90 Hz were good.
+`0xEB` and the 40-90 Hz Game Mode script were released together as Fix v3.
+
 ## What's next
+
+- **720p:** the panel may be able to scale a 1280 x 720 picture itself. That
+  would need far fewer pixels per frame, so higher refresh rates might fit
+  under the bridge's limit.
+- **Compression (DSC)** between the bridge and the panel, which would also be
+  needed for 120 Hz and above at full resolution.
 
 Fix v2 repairs the colour fault but doesn't prevent it. In all three changes in
 the `0xE2` recording, the panel signal turned off about 0.1-0.15 seconds
@@ -190,6 +223,10 @@ running.
 
 ## Technical details
 
+- **Fix v3 SHA-256:** `198f13183f2cdb9c84331cf9dc4c5f156d96a58a5c97d1687a2809b4b74d2a8f`
+- **Fix v3 build options:** `--version-build 0xEB --panel-restart --fast-restart
+  --native-brightness --advertise-oled --follow-panel-enable --valve-only
+  --advertise-hbr2`
 - **Fix v2 SHA-256:** `0eadeed18b6580e17e10044a25d5e09e54909f96ae6c6e108c170c0505f51998`
 - **Fix v2 build options:** `--version-build 0xE3 --panel-restart --fast-restart
   --native-brightness --advertise-oled --follow-panel-enable`
