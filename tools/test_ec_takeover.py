@@ -226,6 +226,21 @@ class TakeoverTests(unittest.TestCase):
 
         return m, override.Display(Page(m), m.wait, m.now, send_dpcy, retrain, log)
 
+    def test_ec_start_up_never_reads_the_dsi_host(self):
+        # Bridge firmware E10 holds the DSI host in reset while the EC sends its
+        # start-up. That is only safe if the EC never reads the host back: it
+        # reads three bridge status registers, and its panel packets are
+        # one-way register writes (GEN_HDR 0x70, GEN_PLD_DATA 0x6C, MODE_CFG 0x34).
+        m, _ = self.machine()
+        reads = []
+        original = m._read
+        m.cpu.hooks[0xF082] = lambda cpu: (reads.append((cpu.reg(5), cpu.reg(3))), original(cpu))
+        m.dpcy()
+        self.assertTrue(m.finish())
+        self.assertNotIn(0x18, m.states)
+        self.assertEqual(set(reads), {(0x01, 0x05), (0x01, 0x90), (0x01, 0x91)})
+        self.assertEqual({register for register, _ in m.blocks}, {0x70, 0x6C, 0x34, 0xFF})
+
     def test_tool_profiles_are_exactly_the_expected_tables(self):
         self.assertEqual(override.PROFILES, {"control": R04, "burst": BURST, "rate60": RATE60})
         self.assertEqual([(a, b) for a, b in zip(R04, RATE60) if a != b],

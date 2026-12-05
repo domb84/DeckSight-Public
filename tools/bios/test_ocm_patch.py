@@ -10,6 +10,7 @@ also cross-checked against Rizin's 8051 disassembler (84 instruction forms).
 
 import hashlib
 import os
+import random
 import sys
 import unittest
 
@@ -704,6 +705,8 @@ class FollowPanelEnable(NativeBrightness):
             def restart(c):
                 c.xdata[ocm_patch.ASLEEP] = 0        # what rs_go does (unused before --wake-after-sleep)
                 c.xdata[0xC034] = 0                  # what rs_end does: video mode
+                c.xdata[ocm_patch.HOLD] = 0          # what a held restart does (unused before E10)
+                c.xdata[0xC004] = 1                  # rs_end: host running
                 begin = state["ticks"]
                 state["ticks"] += self.RESTART_TICKS
                 apply_until(state["ticks"])
@@ -1516,6 +1519,225 @@ class ValveOnly(ValveWake):
         with self.assertRaises(ocm_patch.PatchError):
             ocm_patch.build(self.stock, panel_restart=True, fast_restart=True, native_brightness=True,
                             advertise_oled=True, follow_panel_enable=True, valve_only=True, valve_wake=True)
+
+
+class AdvertiseHbr2(ValveOnly):
+    """--valve-only --advertise-hbr2 (E11): every E9 test, plus the eDP link
+    capability put back to 2 x 5.4 Gbps after the EC writes 2 x 2.7."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        image = ocm_patch.Image(cls.stock)
+        cls.labels = ocm_patch.patch_panel_restart(image, True, True, True, None, True, True, True, True, True,
+                                                   False, True)
+        cls.data = image.finish()
+
+    def loop_pass(self, cpu):
+        cpu.hooks[ocm_patch.MAIN_LOOP_TARGET] = lambda c: None
+        cpu.call(self.labels["loop_hook"], 200_000)
+
+    def test_main_loop_puts_back_hbr2_after_the_ec_writes_hbr(self):
+        cpu, _ = self.machine(instructions_per_tick=400)
+        cpu.xdata[0x1001], cpu.xdata[0x1002] = 0x0A, 0x82            # what the EC writes
+        self.loop_pass(cpu)
+        self.assertEqual((cpu.xdata[0x1001], cpu.xdata[0x1002]), ocm_patch.HBR2_CAPS)
+        self.assertEqual(cpu.xdata[ocm_patch.CAPS_FIXES], 2)
+        self.loop_pass(cpu)                                           # nothing to do now
+        self.assertEqual(cpu.xdata[ocm_patch.CAPS_FIXES], 2)
+        cpu.xdata[0x1001] = 0x0A                                      # the EC again (next power-up)
+        self.loop_pass(cpu)
+        self.assertEqual((cpu.xdata[0x1001], cpu.xdata[0x1002], cpu.xdata[ocm_patch.CAPS_FIXES]),
+                         (0x14, 0xC2, 3))
+
+    def test_caps_are_fixed_even_while_the_state_machine_is_busy(self):
+        for state in (0xA1, 0xA2, 0xA3, 0xA5, 0xA6):
+            with self.subTest(state=state):
+                cpu, _ = self.machine(instructions_per_tick=400)
+                cpu.xdata[ocm_patch.STATE] = state
+                cpu.xdata[0x1001], cpu.xdata[0x1002] = 0x0A, 0x82
+                self.loop_pass(cpu)
+                self.assertEqual((cpu.xdata[0x1001], cpu.xdata[0x1002]), ocm_patch.HBR2_CAPS)
+
+    def test_start_up_clears_the_caps_counter(self):
+        data = bytes(ocm_patch.build(self.stock, panel_restart=True, fast_restart=True, native_brightness=True,
+                                     advertise_oled=True, follow_panel_enable=True, valve_only=True,
+                                     advertise_hbr2=True).data)
+        cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = bytearray(b"\xa5" * 0x10000)
+        cpu.call(data[ocm_patch.INIT_CALL + 1] << 8 | data[ocm_patch.INIT_CALL + 2], 10_000)
+        self.assertEqual(list(cpu.xdata[0x1330:0x133B]), [0] * 10 + [0xA5])
+        self.assertEqual(cpu.xdata[ocm_patch.CAPS_FIXES], 0)
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, panel_restart=True, fast_restart=True, native_brightness=True,
+                            advertise_oled=True, follow_panel_enable=True, advertise_hbr2=True)
+
+    def test_only_the_two_caps_bytes_and_the_counter_change(self):
+        e9 = ocm_patch.build(self.stock, panel_restart=True, fast_restart=True, native_brightness=True,
+                             advertise_oled=True, follow_panel_enable=True, valve_only=True)
+        e11 = ocm_patch.build(self.stock, panel_restart=True, fast_restart=True, native_brightness=True,
+                              advertise_oled=True, follow_panel_enable=True, valve_only=True, advertise_hbr2=True)
+        self.assertNotEqual(bytes(e9.data), bytes(e11.data))
+        cpu, _ = self.machine(instructions_per_tick=400)
+        cpu.xdata[0x1001], cpu.xdata[0x1002] = 0x0A, 0x82
+        cpu.xdata.log.clear()
+        self.loop_pass(cpu)
+        touched = {address for _, address, _ in cpu.xdata.log if address < 0xC000}
+        self.assertTrue(touched <= {0x1001, 0x1002, ocm_patch.CAPS_FIXES,
+                                    ocm_patch.TICK_COUNTER, ocm_patch.TICK_COUNTER + 1,
+                                    ocm_patch.LOOP_COUNTER, ocm_patch.LOOP_COUNTER + 1}, touched)
+
+
+class BridgeStart(ValveOnly):
+    """--bridge-start (E10): every E9 test (nothing is held unless armed at
+    power-up), plus the bridge owning the panel start-up."""
+
+    HOLD = 0
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        image = ocm_patch.Image(cls.stock)
+        cls.labels = ocm_patch.patch_panel_restart(image, True, True, True, None, True, True, True, True, True,
+                                                   True)
+        cls.data = image.finish()
+
+    def machine(self, *args, **kwargs):
+        cpu, state = super().machine(*args, **kwargs)
+        cpu.xdata[ocm_patch.HOLD] = self.HOLD
+        if self.HOLD == 2:
+            cpu.xdata[0xC004] = 0                           # host held in reset
+        cpu.xdata.log.clear()
+        return cpu, state
+
+    def test_first_video_start_holds_the_host_off(self):
+        self.HOLD = 1
+        cpu, _ = self.machine(instructions_per_tick=400)
+        cpu.call(self.labels["light_reset"], 100_000)
+        self.assertEqual(self.dsi_writes(cpu), [(0x04, 0)])           # no release
+        self.assertEqual((cpu.xdata[ocm_patch.HOLD], cpu.xdata[ocm_patch.LIGHT_RESETS]), (2, 0))
+        cpu.call(self.labels["light_reset"], 100_000)                 # a recalculation while held
+        self.assertEqual(self.dsi_writes(cpu), [(0x04, 0)])
+        self.assertEqual(cpu.xdata[ocm_patch.HOLD], 2)
+
+    def test_fix_off_at_the_first_video_start_is_stock(self):
+        self.HOLD = 1
+        cpu, _ = self.machine(instructions_per_tick=400)
+        cpu.hooks[0x3DAB] = lambda c: None
+        cpu.hooks[0x1BB5] = lambda c: None
+        cpu.xdata[ocm_patch.ENABLE] = ocm_patch.DISABLED
+        cpu.xdata[0x0149] = 0x00
+        cpu.xdata.log.clear()
+        cpu.call(self.labels["light_reset"], 3_000_000)
+        self.assertTrue({0x04, 0xA0, 0x94} <= {r for r, _ in self.dsi_writes(cpu)})
+        self.assertEqual(cpu.xdata[ocm_patch.HOLD], 0)
+        self.assertEqual(cpu.xdata[0xC004], 1)
+
+    def test_release_is_command_mode_then_host_then_the_proven_start(self):
+        self.HOLD = 2
+        cpu, state = self.machine(instructions_per_tick=400)
+        cpu.call(self.labels["restart"], 40_000_000)
+        writes = self.dsi_writes(cpu)
+        self.assertEqual(writes[:2], [(0x34, 1), (0x04, 1)])         # no video before the init
+        v2 = FollowPanelEnable("test_restart_never_triggers_itself")
+        FollowPanelEnable.setUpClass()
+        other, _ = v2.machine(instructions_per_tick=400)
+        other.call(FollowPanelEnable.labels["restart"], 40_000_000)
+        self.assertEqual(writes[2:], [(r & 0xFF, v) for _, r, v in v2.registers(other.xdata.log)])
+        self.assertEqual(self.dcs(writes)[:4], [0x28, 0x10, 0x9C, 0x11])
+        self.assertEqual(self.dcs(writes)[-1], 0x29)
+        x = cpu.xdata
+        self.assertEqual((x[ocm_patch.HOLD], x[ocm_patch.BRIDGE_STARTS], x[ocm_patch.RELEASE_STATUS]), (0, 1, 5))
+        self.assertEqual((x[ocm_patch.FULL_RESTARTS], x[ocm_patch.RESTARTS]), (0, 1))
+        self.assertEqual((x[0xC034], x[0xC004]), (0, 1))
+        self.assertLessEqual(state["max_sp"], 0xEF + 4)
+        cpu, _ = self.machine(instructions_per_tick=400)
+        cpu.xdata[0xC004] = 1                               # something released it early
+        cpu.call(self.labels["restart"], 40_000_000)
+        self.assertEqual(cpu.xdata[ocm_patch.RELEASE_STATUS], 0x85)
+
+    def test_power_up_gets_one_start_after_the_ec(self):
+        self.HOLD = 2
+        events = [(100, "stable"), (130, "ec-start"), (220, "ec-end")]
+        restarts = self.replay(events, 4000)
+        self.assertEqual([r[2] for r in restarts], [2])
+        self.assertGreater(restarts[0][0], 220)
+        self.assertEqual(self.cpu.xdata[ocm_patch.EC_STARTS], 1)
+        self.assertEqual((self.cpu.xdata[ocm_patch.HOLD], self.final_state), (0, 0))
+
+    def test_a_late_ec_is_still_waited_for(self):
+        events = [(100, "stable"), (700, "ec-start"), (800, "ec-end")]
+        self.assertEqual([r[2] for r in self.replay(events, 4000)][0], 1)    # E9 would give up at ~213 ms
+        self.HOLD = 2
+        restarts = self.replay(events, 4000)
+        self.assertEqual([r[2] for r in restarts], [2])
+        self.assertGreater(restarts[0][0], 800)
+
+    def test_no_ec_start_ends_the_hold_after_the_ec_timeout(self):
+        self.HOLD = 2
+        restarts = self.replay([(100, "stable")], 5000)
+        self.assertEqual([r[2] for r in restarts], [1])
+        self.assertTrue(100 + ocm_patch.EC_TIMEOUT_MS <= restarts[0][0] <= 100 + 1.2 * ocm_patch.EC_TIMEOUT_MS)
+        self.assertEqual(self.cpu.xdata[ocm_patch.HOLD], 0)
+
+    def test_an_ec_that_never_finishes_ends_the_hold(self):
+        self.HOLD = 2
+        restarts = self.replay([(100, "stable"), (130, "ec-start")], 5000)
+        self.assertEqual([r[2] for r in restarts], [5])
+        self.assertEqual((self.cpu.xdata[ocm_patch.HOLD], self.final_state), (0, 0))
+
+    def test_no_video_stable_ends_the_hold(self):
+        self.HOLD = 2
+        restarts = self.replay([], 5000)
+        self.assertEqual([r[2] for r in restarts], [5])
+        self.assertTrue(ocm_patch.HOLD_MS <= restarts[0][0] <= 1.2 * ocm_patch.HOLD_MS)
+        self.assertEqual((self.cpu.xdata[ocm_patch.HOLD], self.final_state), (0, 0))
+        restarts = self.replay([(1500, "stable"), (1530, "ec-start"), (1620, "ec-end")], 5000)
+        self.assertEqual([r[2] for r in restarts], [2])               # A7 hands over to A1
+
+    def test_driver_off_during_the_hold_still_ends_with_one_start(self):
+        self.HOLD = 2
+        events = [(50, "off"), (100, "stable"), (130, "ec-start"), (220, "ec-end"), (900, "on")]
+        restarts = self.replay(events, 5000)
+        self.assertEqual(len(restarts), 1)
+        self.assertGreater(restarts[0][0], 900)
+        self.assertEqual((self.cpu.xdata[ocm_patch.HOLD], self.final_state), (0, 0))
+
+    def test_random_power_up_timelines_never_end_held(self):
+        rng = random.Random(10)
+        for n in range(60):
+            self.HOLD = 2
+            events, t = [], rng.randrange(0, 400)
+            if rng.random() < 0.8:
+                events.append((t, "stable"))
+            if rng.random() < 0.8:
+                t += rng.randrange(5, 900)
+                events.append((t, "ec-start"))
+                if rng.random() < 0.9:
+                    events.append((t + rng.randrange(50, 300), "ec-end"))
+            for _ in range(rng.randrange(0, 3)):
+                t += rng.randrange(50, 1500)
+                events.append((t, rng.choice(["off", "on", "stable"])))
+            events.append((t + 100, "on"))
+            with self.subTest(n=n, events=events):
+                restarts = self.replay(events, t + 6000)
+                self.assertGreaterEqual(len(restarts), 1)
+                self.assertEqual(self.cpu.xdata[ocm_patch.HOLD], 0)
+                self.assertEqual(self.cpu.xdata[ocm_patch.BRIDGE_STARTS], 0)   # hook stands in for restart
+
+    def test_start_up_arms_the_hold_and_clears_its_counters(self):
+        data = bytes(ocm_patch.build(self.stock, panel_restart=True, fast_restart=True, native_brightness=True,
+                                     advertise_oled=True, follow_panel_enable=True, bridge_start=True).data)
+        cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = bytearray(b"\xa5" * 0x10000)
+        cpu.call(data[ocm_patch.INIT_CALL + 1] << 8 | data[ocm_patch.INIT_CALL + 2], 10_000)
+        self.assertEqual(list(cpu.xdata[0x1330:0x133E]), [0] * 10 + [1, 0, 0, 0xA5])
+        for bad in (dict(valve_only=True), dict(valve_wake=True)):
+            with self.assertRaises(ocm_patch.PatchError):
+                ocm_patch.build(self.stock, panel_restart=True, fast_restart=True, native_brightness=True,
+                                advertise_oled=True, follow_panel_enable=True, bridge_start=True, **bad)
 
 
 @unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
