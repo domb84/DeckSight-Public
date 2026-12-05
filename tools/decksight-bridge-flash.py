@@ -20,11 +20,19 @@ Read-only commands:
                        offsets Valve's firmware uses; never 0x80-0x8F)
 
 Writing commands (each asks you to type FLASH first):
+  install-v3           Fix v3 in one step: remove DeckSight Brightness Control,
+                       decksight-panel and brightness-wrangler, flash
+                       firmware/decksight-fix-v3.bin (--build: build it here
+                       from your stock backup instead), install the 40-90 Hz
+                       Gamescope/DeckSight.lua (your old one is kept as
+                       DeckSight.lua.before-fix-v3)
   write IMAGE          erase and program the OCM region with IMAGE
   restore              write the stock image extracted from the BIOS
   write IMAGE --simulate   run the whole write sequence on a simulated bridge
   bios-restore-request set CMOS 0xF9 = 1 so the BIOS re-flashes the stock OCM
                        on the next boot (only acts if the bridge is not ready)
+  --no-backup          (install-v3, write, restore) don't save the firmware
+                       read before writing; it is still read, to compare
 
 Recovery (--recovery on dump/verify/write/restore):
   If the bridge firmware is broken, the EC loops in display states 4/5 and the
@@ -129,6 +137,22 @@ PROBE_BUILDS = (0xEC, 0xED, 0xEE, 0xEF)   # E12-E15 tests: Fix v3 + panel reads 
 BROKEN_BUILDS = {0xEE: "E14 loses the end of every wake (black screen after boot and switches): use E15 (0xef)"}
 STOCK_IMAGE = "/home/deck/Dev/rea-work/bios/ocm_stock.bin"   # extracted from the BIOS (developer copy)
 STOCK_SHA256 = "ee18a7cee281ffc31587f989445ad49b16579b64a6519a5c625a39b293aba9cf"   # stock OCM v1.06.04
+
+# install-v3
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+FIX_V3_IMAGE = os.path.join(REPO, "firmware", "decksight-fix-v3.bin")
+FIX_V3_SHA256 = "198f13183f2cdb9c84331cf9dc4c5f156d96a58a5c97d1687a2809b4b74d2a8f"
+FIX_V3_OPTIONS = dict(version_build=0xEB, panel_restart=True, fast_restart=True, native_brightness=True,
+                      advertise_oled=True, follow_panel_enable=True, valve_only=True, advertise_hbr2=True)
+FIX_V3_LUA = os.path.join(REPO, "Gamescope", "DeckSight.lua")
+LUA_KEEP_SUFFIX = ".before-fix-v3"
+PANEL_SCRIPT = os.path.join(HERE, "install-panel-service.sh")
+BRIGHTNESSCTRL_FILES = ("/etc/systemd/system/decksight-brightnessctrl.service",
+                        "/var/local/bin/decksight-brightnessctrl", "/usr/local/bin/decksight-brightnessctrl")
+PANEL_FILES = ("/etc/systemd/system/decksight-panel.service", "/var/local/lib/decksight-panel",
+               "/var/lib/decksight-panel")
+WRANGLER_FILES = (".config/systemd/user/brightness-wrangler.service", ".local/bin/brightness-wrangler.sh")
 SECONDS_PER_OP = 77.5 / (1024 * 14)   # measured: full dump, 14 mailbox ops per chunk
 
 
@@ -762,7 +786,24 @@ def cmd_verify(args):
     return 0 if data == image else 1
 
 
-def run_write(image, simulate_from=None, recovery=False):
+def inhibit_sleep():
+    """Re-run this command under systemd-inhibit (once), so nothing suspends or
+    powers off the Deck while the bridge flash is being written."""
+    if os.environ.get("DECKSIGHT_BRIDGE_INHIBITED") == "1":
+        return
+    env = dict(os.environ, DECKSIGHT_BRIDGE_INHIBITED="1")
+    command = ["systemd-inhibit", "--what=sleep:idle:shutdown:handle-power-key:handle-suspend-key:"
+               "handle-hibernate-key:handle-lid-switch", "--who=decksight-bridge-flash",
+               "--why=Writing the display bridge firmware", "--mode=block",
+               sys.executable] + sys.argv
+    os.execvpe("systemd-inhibit", command, env)
+
+
+def run_write(image, simulate_from=None, recovery=False, save_backup=True, confirmed=False, notes=True):
+    """Write image to the bridge. save_backup=False (--no-backup) still reads the
+    current firmware, to compare and to skip an identical write, but doesn't save
+    it. confirmed=True: the caller already asked for FLASH. notes=False: leave
+    the follow-up advice to the caller."""
     if simulate_from is not None:
         flash = bytearray(b"\xff" * FLASH_LIMIT)
         flash[OCM_BASE:OCM_END] = simulate_from
@@ -784,28 +825,32 @@ def run_write(image, simulate_from=None, recovery=False):
         return 0 if ok and untouched else 1
 
     require_root()
-    if os.environ.get("DECKSIGHT_BRIDGE_INHIBITED") != "1":
-        env = dict(os.environ, DECKSIGHT_BRIDGE_INHIBITED="1")
-        command = ["systemd-inhibit", "--what=sleep:idle:shutdown:handle-power-key:handle-suspend-key:"
-                   "handle-hibernate-key:handle-lid-switch", "--who=decksight-bridge-flash",
-                   "--why=Writing the display bridge firmware", "--mode=block",
-                   sys.executable] + sys.argv
-        os.execvpe("systemd-inhibit", command, env)
+    inhibit_sleep()
+    if not save_backup:
+        warn_no_stock_backup()
     mailbox = Mailbox()
     try:
         preflight(mailbox, recovery)
         writer = FlashWriter(mailbox)
-        print("Reading the current bridge firmware for a backup...")
+        print("Reading the current bridge firmware" + (" for a backup..." if save_backup else " to compare..."))
         current = writer.read(OCM_BASE, OCM_SIZE, progress=make_progress(time.monotonic()))
         print()
-        path = save(current, f"bridge-flash-01000-09000-before-write-{timestamp()}.bin")
-        print(f"Backup saved: {path}\n  {describe_image(current)}; "
-              f"{'valid' if not check_image(current) else 'NOT a valid image'}")
+        state = f"{describe_image(current)}; {'valid' if not check_image(current) else 'NOT a valid image'}"
+        if save_backup:
+            path = save(current, f"bridge-flash-01000-09000-before-write-{timestamp()}.bin")
+            print(f"Backup saved: {path}\n  {state}")
+        else:
+            path = "not saved (--no-backup)"
+            print(f"Current firmware (not saved, --no-backup): {state}")
         print("New image:  ", describe_image(image))
         print("Current vs new:", compare(current, image))
-        confirm("\nThis erases and rewrites the bridge firmware (flash 0x1000-0x8FFF).\n"
-                "The internal display may freeze or go dark until you power-cycle the Deck.\n"
-                "Do not suspend, shut down or touch the power button until it finishes.")
+        if current == image:
+            print("\nThe bridge already has this firmware: nothing to write.")
+            return 0
+        if not confirmed:
+            confirm("\nThis erases and rewrites the bridge firmware (flash 0x1000-0x8FFF).\n"
+                    "The internal display may freeze or go dark until you power-cycle the Deck.\n"
+                    "Do not suspend, shut down or touch the power button until it finishes.")
         began = time.monotonic()
         try:
             writer.write_image(image, progress=make_progress(began))
@@ -817,6 +862,12 @@ def run_write(image, simulate_from=None, recovery=False):
         print(f"\n  written and verified in {time.monotonic() - began:.1f} s")
     finally:
         mailbox.close()
+    if notes:
+        print_write_notes(image)
+    return 0
+
+
+def print_write_notes(image):
     print("\nDone. Shut the Deck down completely, then power it on, so the bridge loads the new firmware.")
     if image[0x102] in NATIVE_BRIGHTNESS_BUILDS:
         print("This image sets the brightness itself: DeckSight Brightness Control must stay removed "
@@ -829,7 +880,14 @@ def run_write(image, simulate_from=None, recovery=False):
         print("For 81-90 Hz in Game Mode: cp Gamescope/DeckSight.lua ~/.config/gamescope/scripts/DeckSight.lua")
     print("Fix v1-v3 don't need decksight-panel. To remove it: sudo bash tools/install-panel-service.sh uninstall")
     print("(Only the stock bridge firmware needs it, for the older software fix.)")
-    return 0
+
+
+def warn_no_stock_backup():
+    if not (os.path.exists(STOCK_IMAGE) or stock_backup()):
+        print("WARNING: --no-backup, and there is no stock bridge backup in ~/decksight-bridge.\n"
+              "  'restore' needs one to go back to the stock firmware. Without one, going back means\n"
+              "  'bios-restore-request' (only works while the bridge isn't starting) or another Deck's backup.\n"
+              "  To make one, run this without --no-backup while the stock firmware is still on the bridge.")
 
 
 def cmd_write(args):
@@ -843,7 +901,7 @@ def cmd_write(args):
         start = read_file(args.simulate_from) if args.simulate_from else bytes(
             random.Random(1).randrange(256) for _ in range(OCM_SIZE))
         return run_write(image, simulate_from=start)
-    return run_write(image, recovery=args.recovery)
+    return run_write(image, recovery=args.recovery, save_backup=not args.no_backup)
 
 
 def stock_backup():
@@ -872,7 +930,155 @@ def cmd_restore(args):
         sys.exit("Refusing: " + "; ".join(problems))
     if args.simulate:
         return run_write(image, simulate_from=bytes(random.Random(2).randrange(256) for _ in range(OCM_SIZE)))
-    return run_write(image, recovery=args.recovery)
+    return run_write(image, recovery=args.recovery, save_backup=not args.no_backup)
+
+
+def sha256(data):
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+def fix_v3_image(build=False):
+    """The Fix v3 image: the copy in the repository, or (build=True) built here
+    from the stock image with ocm_patch.py. Either way it must match FIX_V3_SHA256."""
+    if not build:
+        if not os.path.exists(FIX_V3_IMAGE):
+            sys.exit(f"{FIX_V3_IMAGE} is missing: update the repository, or use --build.")
+        image, source = read_file(FIX_V3_IMAGE), os.path.relpath(FIX_V3_IMAGE, REPO)
+    else:
+        base = STOCK_IMAGE if os.path.exists(STOCK_IMAGE) else stock_backup()
+        if base is None:
+            sys.exit("--build needs a stock bridge backup in ~/decksight-bridge: run 'dump' on the stock "
+                     "firmware first, or leave out --build to use the repository's copy.")
+        sys.path.insert(0, os.path.join(HERE, "bios"))
+        import ocm_patch
+        try:
+            image = ocm_patch.build(read_file(base), **FIX_V3_OPTIONS).finish()
+        except ocm_patch.PatchError as error:
+            sys.exit(f"Building Fix v3 from {base} failed: {error}")
+        source = f"built from {base}"
+    if sha256(image) != FIX_V3_SHA256:
+        sys.exit(f"Refusing: the Fix v3 image ({source}) has SHA-256 {sha256(image)}, expected {FIX_V3_SHA256}.")
+    problems = check_image(image)
+    if problems:
+        sys.exit("Refusing: " + "; ".join(problems))
+    return image, source
+
+
+def old_services(home):
+    """What install-v3 would remove (only things that are there)."""
+    found = []
+    if any(os.path.exists(p) for p in BRIGHTNESSCTRL_FILES) or service_active("decksight-brightnessctrl.service"):
+        found.append(("brightnessctrl", "DeckSight Brightness Control (decksight-brightnessctrl)"))
+    if any(os.path.exists(p) for p in PANEL_FILES) or service_active("decksight-panel.service"):
+        found.append(("panel", "the old panel service (decksight-panel)"))
+    if any(os.path.exists(os.path.join(home, p)) for p in WRANGLER_FILES):
+        found.append(("wrangler", "brightness-wrangler (your user service)"))
+    return found
+
+
+def run_quiet(command):
+    done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return done.returncode, done.stdout.strip()
+
+
+def remove_old_services(found, uid, home):
+    keys = {key for key, _ in found}
+    if "brightnessctrl" in keys:
+        run_quiet(["systemctl", "disable", "--now", "decksight-brightnessctrl.service"])
+        for p in BRIGHTNESSCTRL_FILES:
+            if os.path.exists(p):
+                os.remove(p)
+        run_quiet(["systemctl", "daemon-reload"])
+        print("  removed DeckSight Brightness Control")
+    if "panel" in keys:
+        rc, output = run_quiet(["bash", PANEL_SCRIPT, "uninstall"])
+        if rc:
+            sys.exit(f"Removing decksight-panel failed (nothing was flashed):\n{output}")
+        print("  removed decksight-panel")
+    if "wrangler" in keys:
+        user = os.environ["SUDO_USER"]
+        bus = f"/run/user/{uid}"
+        run_quiet(["runuser", "-u", user, "--", "env", f"XDG_RUNTIME_DIR={bus}",
+                   f"DBUS_SESSION_BUS_ADDRESS=unix:path={bus}/bus",
+                   "systemctl", "--user", "disable", "--now", "brightness-wrangler.service"])
+        for p in WRANGLER_FILES:
+            if os.path.exists(os.path.join(home, p)):
+                os.remove(os.path.join(home, p))
+        print("  removed brightness-wrangler")
+
+
+def install_lua(uid, gid, home):
+    """Copy the 40-90 Hz Game Mode script into place, keeping the user's current
+    one as DeckSight.lua.before-fix-v3 (only the first time). Returns a summary."""
+    folder = os.path.join(home, ".config", "gamescope", "scripts")
+    for p in (os.path.join(home, ".config"), os.path.dirname(folder), folder):
+        if not os.path.isdir(p):
+            os.mkdir(p)
+            os.chown(p, uid, gid)
+    target = os.path.join(folder, "DeckSight.lua")
+    new = read_file(FIX_V3_LUA)
+    if os.path.exists(target) and read_file(target) == new:
+        return f"{target} is already the 40-90 Hz script"
+    kept = ""
+    if os.path.exists(target) and not os.path.exists(target + LUA_KEEP_SUFFIX):
+        os.rename(target, target + LUA_KEEP_SUFFIX)
+        kept = f" (your previous script is kept as {target + LUA_KEEP_SUFFIX})"
+    with open(target, "wb") as f:
+        f.write(new)
+    os.chown(target, uid, gid)
+    return f"installed {target}{kept}"
+
+
+def cmd_install_v3(args):
+    image, source = fix_v3_image(args.build)
+    if not os.path.exists(FIX_V3_LUA):
+        sys.exit(f"{FIX_V3_LUA} is missing: update the repository.")
+    if args.simulate:
+        print(f"Fix v3 image: {source}\n  {describe_image(image)}; SHA-256 matches")
+        print("Simulating the write only; no service, file or bridge is touched.")
+        start = bytes(random.Random(3).randrange(256) for _ in range(OCM_SIZE))
+        return run_write(image, simulate_from=start)
+    require_root()
+    if not os.environ.get("SUDO_USER") or os.environ.get("SUDO_USER") == "root":
+        sys.exit("Run it with sudo from your normal user (it installs the Game Mode script in your home).")
+    inhibit_sleep()
+    uid, gid, home = owner()
+    mailbox = Mailbox()                      # check the bridge can be reached before changing anything
+    try:
+        state = mailbox.display_state()
+    finally:
+        mailbox.close()
+    if state not in IDLE_STATES and not (args.recovery and state in RECOVERY_STATES):
+        sys.exit(f"EC display state is {state:#04x}: the bridge can't be reached now (nothing was changed)."
+                 + (" If the bridge firmware is broken, add --recovery." if state in RECOVERY_STATES else ""))
+    found = old_services(home)
+    print("Fix v3 install. This will:")
+    print("  1. remove " + (", ".join(what for _, what in found) if found
+                            else "the old brightness/panel services (none found: nothing to remove)"))
+    print(f"  2. flash Fix v3 ({source}), about 8 minutes;"
+          + (" the current firmware is saved to ~/decksight-bridge first" if not args.no_backup
+             else " the current firmware is NOT saved (--no-backup)"))
+    print("  3. install the 40-90 Hz Game Mode script (Gamescope/DeckSight.lua)")
+    if args.no_backup:
+        warn_no_stock_backup()
+    confirm("\nThe internal display may freeze or go dark while the bridge is written.\n"
+            "Do not suspend, shut down or touch the power button until it says Done.")
+    print("\n1. Removing the old services")
+    remove_old_services(found, uid, home)
+    if not found:
+        print("  nothing to remove")
+    print("\n2. Flashing Fix v3")
+    rc = run_write(image, recovery=args.recovery, save_backup=not args.no_backup, confirmed=True, notes=False)
+    if rc:
+        print("\nThe old services are removed, but Fix v3 isn't written. Run the same command again "
+              "(DO NOT REBOOT first).")
+        return rc
+    print("\n3. Game Mode script\n  " + install_lua(uid, gid, home))
+    print("\nDone. Now shut down fully (a restart isn't enough):  sudo systemctl poweroff")
+    print("Wait 10 seconds, then turn the Deck on. Brightness and the 40-90 Hz range work from then on.")
+    print("Don't install DeckSight Brightness Control again: untick it if you rerun DeckSight's install.sh.")
+    return 0
 
 
 def cmd_i2ec_status(args):
@@ -1088,9 +1294,21 @@ def main(argv=None):
     check.add_argument("file")
     check.set_defaults(func=cmd_check)
 
-    for command in (dump, verify, write, restore):
+    install = sub.add_parser("install-v3", help="Fix v3 in one step: remove the old brightness/panel "
+                             "services, flash Fix v3, install the 40-90 Hz Game Mode script")
+    install.add_argument("--build", action="store_true", help="build Fix v3 here from your stock backup "
+                         "instead of using firmware/decksight-fix-v3.bin (same SHA-256 either way)")
+    install.add_argument("--simulate", action="store_true", help="check the image and run the write on a "
+                         "simulated bridge only; changes nothing")
+    install.set_defaults(func=cmd_install_v3)
+
+    for command in (dump, verify, write, restore, install):
         command.add_argument("--recovery", action="store_true",
                              help="bridge firmware broken (EC stuck in state 4/5): force the EC idle first")
+    for command in (write, restore, install):
+        command.add_argument("--no-backup", action="store_true",
+                             help="don't save the current firmware before writing (it is still read, to "
+                                  "compare); warns if you have no stock backup")
 
     status = sub.add_parser("i2ec-status", help="read the EC host I2C engine registers (pure reads)")
     status.set_defaults(func=cmd_i2ec_status)

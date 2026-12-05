@@ -224,7 +224,8 @@ class CommandLine(unittest.TestCase):
 
     def test_help_for_every_command(self):
         for argv in ([], ["dump"], ["verify"], ["write"], ["restore"], ["bios-restore-request"],
-                     ["i2ec-status"], ["i2ec-survey"], ["check"], ["counters"], ["fix-status"], ["fix-off"], ["fix-on"], ["regtest"]):
+                     ["i2ec-status"], ["i2ec-survey"], ["check"], ["counters"], ["fix-status"], ["fix-off"], ["fix-on"], ["regtest"],
+                     ["install-v3"]):
             with self.subTest(argv=argv):
                 with self.assertRaises(SystemExit) as raised:
                     with open(os.devnull, "w") as null:
@@ -269,6 +270,93 @@ class CommandLine(unittest.TestCase):
                     self.assertEqual(tool.main(["write", path, "--simulate"]), 0)
                 finally:
                     sys.stdout = saved
+
+
+class Quiet:
+    def __enter__(self):
+        self.null = open(os.devnull, "w")
+        self.saved, sys.stdout = sys.stdout, self.null
+
+    def __exit__(self, *exc):
+        sys.stdout = self.saved
+        self.null.close()
+
+
+class InstallV3(unittest.TestCase):
+    """install-v3: the repository's image, the --build fallback, the Lua install
+    and the parts that can run without the Deck's hardware."""
+
+    def test_repository_image_is_fix_v3(self):
+        image, _ = tool.fix_v3_image()
+        self.assertEqual(tool.sha256(image), tool.FIX_V3_SHA256)
+        self.assertEqual(image[0x102], tool.HBR2_BUILD)
+
+    def test_build_gives_the_same_bytes(self):
+        if not os.path.exists(IMAGES["stock"]):
+            self.skipTest("stock image not present")
+        self.assertEqual(tool.fix_v3_image(build=True)[0], tool.fix_v3_image()[0])
+
+    def test_refuses_a_changed_image(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "v3.bin")
+            with open(path, "wb") as f:
+                f.write(image_with_crc(5))                 # valid image, wrong SHA
+            saved, tool.FIX_V3_IMAGE = tool.FIX_V3_IMAGE, path
+            try:
+                with self.assertRaises(SystemExit) as raised:
+                    tool.fix_v3_image()
+                self.assertIn("Refusing", str(raised.exception.code))
+            finally:
+                tool.FIX_V3_IMAGE = saved
+
+    def test_simulate(self):
+        with Quiet():
+            self.assertEqual(tool.main(["install-v3", "--simulate"]), 0)
+
+    def test_lua_install_keeps_the_old_script_once(self):
+        import tempfile
+        uid, gid = os.getuid(), os.getgid()
+        new = tool.read_file(tool.FIX_V3_LUA)
+        with tempfile.TemporaryDirectory() as home:
+            self.assertIn("installed", tool.install_lua(uid, gid, home))     # no folder yet
+            target = os.path.join(home, ".config", "gamescope", "scripts", "DeckSight.lua")
+            self.assertEqual(tool.read_file(target), new)
+            self.assertFalse(os.path.exists(target + tool.LUA_KEEP_SUFFIX))
+            self.assertIn("already", tool.install_lua(uid, gid, home))
+            with open(target, "wb") as f:
+                f.write(b"-- mine\n")
+            self.assertIn("kept", tool.install_lua(uid, gid, home))
+            self.assertEqual(tool.read_file(target + tool.LUA_KEEP_SUFFIX), b"-- mine\n")
+            with open(target, "wb") as f:
+                f.write(b"-- later\n")
+            tool.install_lua(uid, gid, home)                     # the first kept copy is never replaced
+            self.assertEqual(tool.read_file(target + tool.LUA_KEEP_SUFFIX), b"-- mine\n")
+            self.assertEqual(tool.read_file(target), new)
+
+    def test_finds_brightness_wrangler(self):
+        import tempfile
+        saved, tool.service_active = tool.service_active, lambda name: False
+        try:
+            with tempfile.TemporaryDirectory() as home:
+                self.assertNotIn("wrangler", [k for k, _ in tool.old_services(home)])
+                os.makedirs(os.path.join(home, ".local", "bin"))
+                open(os.path.join(home, ".local", "bin", "brightness-wrangler.sh"), "w").close()
+                self.assertIn("wrangler", [k for k, _ in tool.old_services(home)])
+        finally:
+            tool.service_active = saved
+
+    def test_no_backup_option(self):
+        parser_args = []
+        saved = tool.run_write
+        tool.run_write = lambda image, **kw: parser_args.append(kw) or 0
+        try:
+            if os.path.exists(IMAGES["stock"]):
+                tool.main(["restore", "--image", IMAGES["stock"], "--no-backup"])
+                tool.main(["write", IMAGES["stock"]])
+                self.assertEqual([kw["save_backup"] for kw in parser_args], [False, True])
+        finally:
+            tool.run_write = saved
 
 
 R04_FD = os.path.join(os.path.dirname(HERE), "bios", "F7A0133_DeckSight_signed_r04.fd")
