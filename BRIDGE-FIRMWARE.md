@@ -539,7 +539,11 @@ patch looked brighter than white, so that run says nothing about highlights.
 The clips now include their peak. `exact.mp4` (400 nits) fits in the headroom
 at 40 %, so KWin shouldn't compress it.
 
-## Early panel sleep: `0xE5` (2026-12-02, emulator-tested, not flashed)
+## Early panel sleep: `0xE5` (2026-12-02, emulator-tested, NOT to be flashed)
+
+Superseded by `0xE6`: E5 sleeps the panel early and then still runs the full
+restart (two fixes stacked), which doesn't tell us which order is right.
+
 
 `--sleep-on-panel-off` (needs `--follow-panel-enable`). `0xE5` (SHA-256
 `b010f464…`) is Fix v2 plus this option. On `0xE2`, DPCD `0x32F` dropped
@@ -566,6 +570,33 @@ corrected.
   those brief faults should stop and each switch should be one continuous
   black. This does NOT yet test whether the full restart is still needed;
   that's a later build with a lighter wake-up.
+
+## One sequence, two wake orders: `0xE6` (2026-12-02, emulator-tested, not flashed)
+
+`--wake-after-sleep` (needs `--sleep-on-panel-off`). Image
+`ocm-v1.06.E6-wake-order-test.bin`, SHA-256 `355f07de…`. Instead of E5's
+early sleep plus a full restart, the panel gets one sequence, as on Linux and
+Valve's OLED bridge: when the driver turns the panel off (`0x32F` = 0), sleep
+it (`28`, 20 ms, `10`); when video is stable again, **only wake it**: the restart
+table from "command mode" on (`9C`, `11`, 60 ms, the init, video, level, `29`).
+So there is no second display-off/sleep-in. The panel sleeps for at least
+120 ms before sleep-out (tested on the recorded Desktop switch).
+
+Two wake orders, chosen at runtime (DPCD `0x332`, `decksight-brightness.py
+order A|B`, back to A at power-off):
+
+- **A** (default): no link reset (`PWR_UP`) at the switch to video, like the
+  EC's own wake-up path, which went bad 3 times in 20.
+- **B**: the DSI host reset (`PWR_UP` 0, 5 ms, 1) as video starts, which every
+  v1/v2 restart has had (201 of 201 good where known).
+
+If the panel wasn't put to sleep by us first (start-up, wake from suspend where
+the EC does its own init, or video without an "off"), it does v2's full
+restart, so those paths are unchanged. **E6 doesn't correct faults on the wake
+path**: a bad wake stays bad, which is the point of the test. Counters:
+`0x333` asleep, `0x334` wakes A, `0x335` wakes B, `0x336` full restarts (8-bit),
+shown by `status`. `WakeAfterSleep` reruns every earlier test; v1, v2 and E5
+build unchanged.
 
 ## Panel start-up commands compared (2026-12-02)
 
@@ -619,6 +650,151 @@ datasheet.
   Don't copy the Android PWM/HBM or timing blocks: they're tied to
   that device's command mode and refresh rates.
 
+**E6 result on the Deck (2026-12-04): failed.** Order A gave colour faults
+when Game mode started and on Desktop switches, and after a few switches the
+screen went black and stayed black (hard reset). The runtime order setting
+never reached order B: **the bridge loses power on every Game/Desktop switch
+and suspend**, so DPCD RAM settings and counters reset each time. The
+emulator found how a black screen can last: after our sleep, a restart that
+is skipped (`rs_skip`: link not running) leaves the panel asleep, and nothing
+wakes it until the next video event.
+
+## Proper wake: `0xE7` (2026-12-05, emulator-tested, not flashed)
+
+`--proper-wake`. Image `ocm-v1.06.E7-proper-wake.bin`, SHA-256 `07cbad0e…`.
+It does one sequence per Game/Desktop switch or refresh change, in the
+Linux/Valve order, with nothing to set at runtime:
+
+- Driver turns the panel off (`0x32F` = 0): display off, **50 ms** (Linux),
+  sleep in.
+- Video stable again: wake with the link reset as video starts (E6's order B,
+  now built in): command mode, `9C`, sleep out, **120 ms** (Linux; r04 60),
+  the init, link reset, video, level, display on.
+- **Safety net (new state `A6`):** if the panel is still asleep 0.5 s after
+  the driver wants it on, wake it again (reason 4), and keep retrying. Counted
+  in DPCD `0x337`. 60 random event timelines with skipped wakes all end awake.
+- Boot and wake from suspend are unchanged: the EC's own init, then v2's
+  full restart. The boot logo has never shown the fault.
+
+`ProperWake` reruns every earlier test. v1, v2 and E6 build unchanged.
+`status` shows `asleep`, `wakes`, `full restarts` and `safety-net wakes`.
+
+## What the OLED Deck's bridge does at a video start (REA/Rizin, 2026-12-05)
+
+Stock (LCD and r04 share the same bridge firmware): `video_event_handler`
+(`0xFDC`) calls `dsi_host_reset` (`0x2AF3`) on every "stream stable" (`0x60C0`
+bit 0, call at `0x112B`) and every recalculation (`0x116B`). That routine
+pulses `PWR_UP` **and rewrites `PHY_RSTZ` (`0xA0` = `0F C0 10 00`) and
+`LPCLK_CTRL` (`0x94` = 1)**, under a panel that is still running.
+
+Galileo (F7G0112): its handler (`0x2776`) calls `0x0026` (vertical blanking
+from the incoming height) and `0x5F1C`, which **only pulses `PWR_UP`**.
+`0xA0`/`0x94` are written only in its full DSI set-up `0x0844`, called once
+from the start-up path (`0x2C1B`, after the panel start-up `0x5FBE`). And by
+then the panel is asleep with the link in command mode: on `0x32F` off it
+sends `28`, `10`, waits 120 ms and switches to command mode (`0x531E`).
+
+## Valve design: `0xE8` (2026-12-05, emulator-tested, not flashed)
+
+`--valve-wake`. Image `ocm-v1.06.E8-valve-design.bin`, SHA-256 `8c4b8c06…`.
+It copies the Galileo design onto DeckSight's own panel settings:
+
+- `0x32F` off: display off, 50 ms, sleep in, **120 ms, command mode**.
+- While asleep, `video_event_handler`'s reset (both call sites redirected) is
+  **`PWR_UP` 0 → 1 only**. When awake (boot, wake from suspend, fix-off) it is
+  stock `dsi_host_reset`, so boot is unchanged. Counter: DPCD `0x338`.
+- Video stable: sleep out, 120 ms, DeckSight's init, video, level, display on,
+  with **no extra reset** (E6's order A table).
+- Command mode while asleep is ours: the EC checks in A1/A5 and the restart's
+  "video mode" check are skipped while asleep (the EC only inits after the
+  bridge powers up, which clears the flag).
+- E7's safety net (0.5 s, reason 4).
+
+`ValveWake` reruns every earlier test. v2 and E7 build unchanged. `status`
+shows `asleep`, `wakes`, `full restarts`, `safety-net wakes`, `light resets`.
+
+## Valve only: `0xE9` (2026-12-05, flashed and tested on the Deck)
+
+`--valve-only`. Image `ocm-v1.06.E9-valve-only.bin`, SHA-256 `a5993e7b…`.
+E8 without any of v2's corrections, so the panel only ever gets one start:
+
+- The reset at **every** video start is the light one (`PWR_UP` only), as on
+  Galileo, which sets up the PHY only at start-up. `video_init`'s own reset
+  (`0x209C`) is stock, so the bridge's start-up is unchanged. Fix-off goes
+  back to stock.
+- **No v2 restarts.** A restart asked for while the panel is awake (after the
+  EC's start-up at boot, wake or a Game/Desktop switch, or video without an
+  "off" first) sends nothing; it's counted in `0x336`. Boot is the EC's
+  start-up alone, as on r04.
+- Sleep, command mode, wake and the safety net as E8.
+- DPCD `0x339` counts the EC's start-ups, so a fault can be traced to our wake
+  or to the EC path.
+
+**Result on the Deck (2026-12-05):** colours right on every change, and no
+double flash. 40 refresh changes (`drm_modecycle.py -n 40 --settle 2
+--cleared`) were all good; Game/Desktop switches were good too. `status` after
+the refresh changes: 43 sleeps, 43 wakes, 181 light resets, 1 EC start-up,
+1 restart not sent, 0 safety-net wakes. After a switch the counters had
+started again (the bridge loses power): 1 EC start-up, 9 light resets, no
+fault. r04 faulted on 5 of 102 refresh changes, so 40 good ones is a strong
+start, but not yet proof (about a 1 in 8 chance at that rate); a longer run,
+more switches and sleep/wakes are still to do.
+A second run (`-n 100 --settle 0.5 --cleared`) was also all good: 140 of 140
+in total, which would happen by luck at r04's rate only about 1 time in 1,100.
+Game/Desktop switches were all good as well. **E9 is the reference build** from
+here on; later builds are compared against it.
+
+Next, if the EC path ever faults, E10: the bridge owns the start-up as on Galileo (hold `PWR_UP` = 0 while
+the EC sends its start-up, then start the panel once ourselves), after
+emulator tests with the real EC code.
+
+## The panel's datasheet (closest match, 2026-12-02)
+
+No datasheet for DeckSight's own panel is public. The closest is **Hongguang
+HG070FH002** (7" 1080 x 1920 AMOLED, **ICNA3512**, FT3519 touch, module
+89.13 x 160.91 mm; the Linux driver gives the Odin 2 Portal panel as 160 x 89
+mm, and says "some Tianma panels"). It is likely the same glass family,
+**not confirmed** to be ours.
+
+| | Min | Typ | Max |
+|---|---|---|---|
+| Normal white (nits) | 720 | 800 | 880 |
+| HBM white (nits) | 900 | 1000 | 1100 |
+| Gamma (grey 16-240) | 2.0 | 2.2 | 2.4 |
+| VDDI (logic) | 1.65 V | 1.8 V | 1.95 V |
+| VCI (analogue) | 2.65 V | 3.0 V | 3.6 V |
+| VBAT (on-module EL PMIC) | 4.0 V | 4.2 V | 4.8 V |
+
+Colour (CIE 1931, typ): white 0.310/0.316, red 0.682/0.315, green
+0.240/0.716, blue 0.138/0.046; "NTSC 100 %"; contrast 100,000:1. No 0x51
+setting-to-nits table. So Shade Technik's 800 nits is this panel's typical
+normal-mode white; which `0x51` value reaches it isn't stated. The measured
+gamma 2.36 is inside the 2.0-2.4 tolerance.
+
+Main FPC, 39 pins (connector OK-F302-39115):
+
+| Pins | Signal |
+|---|---|
+| 1-3, 9, 12, 15, 18, 21, 24, 27, 32 | GND |
+| 4-8 | VBAT (EL PMIC supply) |
+| 10, 11, 39 | not used |
+| 13/14 | D3 P/N |
+| 16/17 | D0 P/N (bidirectional: DCS reads) |
+| 19/20 | CLK P/N |
+| 22/23 | D1 P/N |
+| 25/26 | D2 P/N |
+| 28 | **RST** (display reset) |
+| 29 | VDDI |
+| 30 | VCI |
+| 31 | TE (tearing effect out) |
+| 33-38 | touch: AVDD, DVDD, SDA, SCL, RESET, INT |
+
+The panel makes its own OLED voltages (ELVDD/ELVSS) from VBAT, so the board
+only supplies VBAT, VDDI and VCI. **RST is a real pin.** Linux, AYN's Android
+and (by its init) Valve all pulse it before the init; nothing in r04 that we
+know of does. Who drives it on DeckSight (the bridge, the EC, or a fixed
+pull-up) is unknown and the next thing to find.
+
 ## Display stream compression (DSC) on the panel link (2026-12-02, feasibility)
 
 - **The panel supports it**: Android runs the ICNA3512 with DSC at 10 bpc and
@@ -641,6 +817,14 @@ datasheet.
   faster host link (HBR2 or 4 lanes; the bridge reports 4 x 5.4 Gbps as its
   own defaults after a wake, but the board wiring and the APU's eDP lanes
   haven't been checked) as well as DSC on the panel link.
+- **Mainline Linux (2026-06)** runs the Odin 2 Portal at 165 Hz with DSC 1.1,
+  8 bpc, 8 bpp (3:1), 2 slices of 540 x 20, sent as a PPS packet after
+  `48 20`. The panel accepts both 8 bpc DSC and uncompressed RGB888 (r04).
+- DSC on the panel link alone **gains nothing**: the 2 x 2.7 Gbps host link is
+  the limit, and the DSI link already carries what the host link delivers.
+  Higher rates need the host link first (HBR2, or eDP DSC passed through
+  the bridge, which the stock firmware has no sign of). It doesn't relate to
+  the colour fault.
 - **Verdict: possible, but a large project with two unknowns that need
   hardware tests (host link speed, then PPS).** Check bpc at 80 Hz first.
 

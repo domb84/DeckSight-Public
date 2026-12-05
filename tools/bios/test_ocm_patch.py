@@ -702,6 +702,8 @@ class FollowPanelEnable(NativeBrightness):
                         cpu.xdata[address] = value
 
             def restart(c):
+                c.xdata[ocm_patch.ASLEEP] = 0        # what rs_go does (unused before --wake-after-sleep)
+                c.xdata[0xC034] = 0                  # what rs_end does: video mode
                 begin = state["ticks"]
                 state["ticks"] += self.RESTART_TICKS
                 apply_until(state["ticks"])
@@ -1070,6 +1072,450 @@ class SleepOnPanelOff(FollowPanelEnable):
                          "0eadeed18b6580e17e10044a25d5e09e54909f96ae6c6e108c170c0505f51998")
         with self.assertRaises(ocm_patch.PatchError):
             ocm_patch.build(self.stock, sleep_on_panel_off=True, panel_restart=True)
+
+
+class WakeAfterSleep(SleepOnPanelOff):
+    """Every early-sleep test again with --wake-after-sleep, plus its own: after
+    our own sleep the restart only wakes the panel (order A or B)."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        image = ocm_patch.Image(cls.stock)
+        cls.labels = ocm_patch.patch_panel_restart(image, True, True, True, None, True, True)
+        cls.data = image.finish()
+
+    def run_restart(self, asleep, order=0):
+        cpu, state = self.machine(instructions_per_tick=400)
+        cpu.xdata[ocm_patch.ASLEEP], cpu.xdata[ocm_patch.WAKE_ORDER] = asleep, order
+        cpu.xdata.log.clear()
+        cpu.call(self.labels["restart"], 40_000_000)
+        self.max_sp = state["max_sp"]
+        return cpu, [(r & 0xFF, v) for _, r, v in self.registers(cpu.xdata.log)]
+
+    @staticmethod
+    def dcs(writes):
+        """DCS commands in order: short writes carry it in the header, long
+        writes (0x39) in the first payload byte written to 0x70 before."""
+        out, payload = [], 0
+        for r, v in writes:
+            if r == 0x70:
+                payload = v
+            elif r == 0x6C and v & 0xFF in (0x05, 0x15):
+                out.append(v >> 8 & 0xFF)
+            elif r == 0x6C and v & 0xFF == 0x39:
+                out.append(payload & 0xFF)
+        return out
+
+    def counters(self, cpu):
+        return [cpu.xdata[a] for a in (ocm_patch.ASLEEP, ocm_patch.WAKES_A, ocm_patch.WAKES_B,
+                                       ocm_patch.FULL_RESTARTS)]
+
+    def test_order_a_only_wakes_and_never_resets_the_link(self):
+        cpu, writes = self.run_restart(asleep=1, order=0)
+        self.assertNotIn(0x28, self.dcs(writes))
+        self.assertNotIn(0x10, self.dcs(writes))
+        self.assertEqual(self.dcs(writes)[:2], [0x9C, 0x11])            # unlock, then sleep out
+        self.assertEqual(self.dcs(writes)[-1], 0x29)
+        self.assertEqual([w for w in writes if w[0] == 0x04], [(0x04, 1)])   # only rs_end's: no 0
+        self.assertEqual(self.counters(cpu), [0, 1, 0, 0])
+        self.assertEqual(cpu.xdata[ocm_patch.RESTARTS], 1)
+        self.assertLessEqual(self.max_sp, 0xEF + 4)
+
+    def test_order_b_wakes_with_the_link_reset_as_video_starts(self):
+        cpu, writes = self.run_restart(asleep=1, order=1)
+        self.assertEqual(self.dcs(writes)[:2], [0x9C, 0x11])
+        self.assertNotIn(0x10, self.dcs(writes))
+        resets = [i for i, w in enumerate(writes) if w == (0x04, 0)]
+        self.assertEqual(len(resets), 1)
+        self.assertEqual(writes[resets[0] + 1:resets[0] + 3], [(0x34, 0), (0x04, 1)])
+        self.assertEqual(self.counters(cpu), [0, 0, 1, 0])
+
+    def test_wake_b_is_the_full_restart_without_its_first_part(self):
+        _, full = self.run_restart(asleep=0)
+        _, wake_b = self.run_restart(asleep=1, order=1)
+        start = full.index((0x34, 1))
+        self.assertEqual(full[start:], wake_b[wake_b.index((0x34, 1)):])
+        self.assertEqual(self.dcs(full)[:4], [0x28, 0x10, 0x9C, 0x11])
+
+    def test_awake_panel_gets_v2s_full_restart(self):
+        cpu, writes = self.run_restart(asleep=0, order=1)
+        self.assertEqual(self.counters(cpu), [0, 0, 0, 1])
+        v2 = FollowPanelEnable("test_restart_never_triggers_itself")
+        FollowPanelEnable.setUpClass()
+        other, _ = v2.machine(instructions_per_tick=400)
+        other.call(FollowPanelEnable.labels["restart"], 40_000_000)
+        self.assertEqual(writes, [(r & 0xFF, v) for _, r, v in v2.registers(other.xdata.log)])
+
+    def restarts_seen(self, events, end_ms):
+        """Replay, noting whether the panel was asleep when each restart began."""
+        seen, original = [], self.replay
+
+        hooks = {}
+        real_hooks_setitem = None
+
+        def capture(c):
+            seen.append(c.xdata[ocm_patch.ASLEEP])
+            c.xdata[ocm_patch.ASLEEP] = 0                    # what rs_go does
+            hooks["restart"](c)
+        # wrap the replay's restart hook once it is installed
+        from types import MethodType
+        labels = self.labels
+
+        class Hooks(dict):
+            def __setitem__(d, key, value):
+                if key == labels["restart"]:
+                    hooks["restart"] = value
+                    value = capture
+                super().__setitem__(key, value)
+        original_machine = self.machine
+
+        def machine(*a, **k):
+            cpu, state = original_machine(*a, **k)
+            cpu.hooks = Hooks(cpu.hooks)
+            return cpu, state
+        self.machine = machine
+        try:
+            restarts = original(events, end_ms)
+        finally:
+            del self.machine
+        return restarts, seen
+
+    def test_recorded_desktop_switch_is_one_sleep_and_one_wake(self):
+        for second in range(2050, 2901, 150):
+            with self.subTest(second_stable=second):
+                restarts, asleep = self.restarts_seen(self.desktop_switch(second), 6000)
+                self.assertEqual([c for _, c in self.commands()], [0x28, 0x10])
+                self.assertEqual((len(restarts), asleep), (1, [1]))
+                (t_sleep, _) = self.commands()[1]
+                self.assertGreaterEqual(restarts[0][0] - t_sleep * 1.13, 120)   # sleep in -> out
+
+    def test_the_ecs_own_init_means_awake(self):
+        events = [(100, "off"), (600, "on"), (700, "stable"), (730, "ec-start"), (820, "ec-end")]
+        restarts, asleep = self.restarts_seen(events, 4000)
+        self.assertEqual([c for _, c in self.commands()], [0x28, 0x10])
+        self.assertEqual([r[2] for r in restarts], [2])
+        self.assertEqual(asleep, [0])                       # full restart after the EC's init
+
+    def test_video_without_an_off_first_is_a_full_restart(self):
+        restarts, asleep = self.restarts_seen([(100, "stable")], 3000)
+        self.assertEqual((len(restarts), asleep), (1, [0]))
+
+    def test_backup_restart_while_asleep_is_a_wake(self):
+        restarts, asleep = self.restarts_seen([(100, "off"), (600, "on")], 4000)
+        self.assertEqual([r[2] for r in restarts], [3])
+        self.assertEqual(asleep, [1])
+
+    def test_start_up_clears_everything_and_older_builds_are_unchanged(self):
+        options = dict(panel_restart=True, fast_restart=True, native_brightness=True,
+                       advertise_oled=True, follow_panel_enable=True, sleep_on_panel_off=True)
+        data = bytes(ocm_patch.build(self.stock, wake_after_sleep=True, **options).data)
+        cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = bytearray(b"\xa5" * 0x10000)
+        cpu.call(data[ocm_patch.INIT_CALL + 1] << 8 | data[ocm_patch.INIT_CALL + 2], 10_000)
+        self.assertEqual(list(cpu.xdata[0x1330:0x1337]), [0] * 7)
+        self.assertEqual(cpu.xdata[0x1337], 0xA5)
+        for order, value in (("A", 0), ("B", 1)):
+            image = bytes(ocm_patch.build(self.stock, wake_after_sleep=True, wake_order=order, **options).data)
+            cpu = Cpu(image + b"\xff" * (0x10000 - len(image)))
+            cpu.sfr[0x81] = 0xEF
+            cpu.xdata = bytearray(b"\xa5" * 0x10000)
+            cpu.call(image[ocm_patch.INIT_CALL + 1] << 8 | image[ocm_patch.INIT_CALL + 2], 10_000)
+            self.assertEqual(list(cpu.xdata[0x1330:0x1337]), [0, 0, value, 0, 0, 0, 0])
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, wake_order="B", **options)
+        e5 = bytes(ocm_patch.build(self.stock, version_build=0xE5, **options).data)
+        self.assertEqual(hashlib.sha256(e5).hexdigest()[:8], "b010f464")
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, wake_after_sleep=True, panel_restart=True, fast_restart=True,
+                            native_brightness=True, follow_panel_enable=True)
+
+
+class ProperWake(WakeAfterSleep):
+    """--proper-wake: every earlier test again, plus order B from start-up,
+    Linux's waits and the safety net that never leaves the panel asleep."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        image = ocm_patch.Image(cls.stock)
+        cls.labels = ocm_patch.patch_panel_restart(image, True, True, True, None, True, True, True)
+        cls.data = image.finish()
+
+    def replay_with_skips(self, events, end_ms, skips):
+        """Replay where restart number i (from 0) is skipped (as rs_skip does:
+        nothing sent, panel still asleep) if i is in skips."""
+        calls, labels, original_machine = [0], self.labels, self.machine
+        hooks = {}
+
+        def capture(c):
+            i = calls[0]
+            calls[0] += 1
+            if i in skips:
+                c.xdata[ocm_patch.REASON] |= 0x80
+                return
+            c.xdata[ocm_patch.ASLEEP] = 0
+            hooks["restart"](c)
+
+        class Hooks(dict):
+            def __setitem__(d, key, value):
+                if key == labels["restart"]:
+                    hooks["restart"] = value
+                    value = capture
+                super().__setitem__(key, value)
+
+        def machine(*a, **k):
+            cpu, state = original_machine(*a, **k)
+            cpu.hooks = Hooks(cpu.hooks)
+            return cpu, state
+        self.machine = machine
+        try:
+            restarts = self.replay(events, end_ms)
+        finally:
+            del self.machine
+        return restarts, calls[0]
+
+    def test_start_up_selects_order_b(self):
+        data = bytes(ocm_patch.build(self.stock, panel_restart=True, fast_restart=True, native_brightness=True,
+                                     advertise_oled=True, follow_panel_enable=True, proper_wake=True).data)
+        cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = bytearray(b"\xa5" * 0x10000)
+        cpu.call(data[ocm_patch.INIT_CALL + 1] << 8 | data[ocm_patch.INIT_CALL + 2], 10_000)
+        self.assertEqual(list(cpu.xdata[0x1330:0x1339]), [0, 0, 1, 0, 0, 0, 0, 0, 0xA5])
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, panel_restart=True, fast_restart=True, native_brightness=True,
+                            advertise_oled=True, follow_panel_enable=True, proper_wake=True, wake_order="B")
+
+    def test_linux_waits(self):
+        cpu, state = self.machine(instructions_per_tick=400)
+        cpu.xdata[ocm_patch.ASLEEP], cpu.xdata[ocm_patch.WAKE_ORDER] = 1, 1
+        cpu.xdata.log.clear()
+        cpu.call(self.labels["restart"], 40_000_000)
+        writes = self.registers(cpu.xdata.log)
+        out = next(i for i, (_, r, v) in enumerate(writes) if r & 0xFF == 0x6C and v == 0x1105)
+        self.assertGreaterEqual(writes[out + 1][0] - writes[out][0], ocm_patch.LINUX_SLEEP_OUT_MS)
+        self.replay([(100, "off")], 1000)
+        (t_off, _), (t_sleep, _) = self.commands()
+        self.assertGreaterEqual(t_sleep - t_off, ocm_patch.LINUX_DISPLAY_OFF_TICKS)
+        self.assertGreaterEqual((t_sleep - t_off) * 1.13, 50)
+
+    def test_a_skipped_wake_is_retried_until_the_panel_is_awake(self):
+        for skips in ({0}, {0, 1}, {0, 1, 2, 3}):
+            with self.subTest(skips=skips):
+                events = [(100, "off"), (600, "on"), (700, "stable")]
+                restarts, calls = self.replay_with_skips(events, 9000, skips)
+                self.assertEqual(calls, len(skips) + 1)
+                self.assertEqual(self.cpu.xdata[ocm_patch.ASLEEP], 0)
+                self.assertEqual(self.cpu.xdata[ocm_patch.RETRY_WAKES], len(skips))
+                self.assertEqual(self.cpu.xdata[ocm_patch.REASON], 4)
+                self.assertEqual(self.final_state, 0)
+
+    def test_safety_net_waits_while_the_driver_wants_the_panel_off(self):
+        restarts, calls = self.replay_with_skips([(100, "off"), (600, "on"), (700, "stable"), (750, "off")],
+                                                 6000, {0})
+        self.assertEqual(self.cpu.xdata[ocm_patch.ASLEEP], 1)      # off: asleep is right
+        self.assertEqual(self.cpu.xdata[ocm_patch.RETRY_WAKES], 0)
+
+    def test_random_timelines_never_end_asleep_while_wanted_on(self):
+        import random
+        rng = random.Random(7)
+        for case in range(60):
+            events, now, on = [], 50, True
+            for _ in range(rng.randint(1, 6)):
+                now += rng.randint(20, 900)
+                kind = rng.choice(("off", "on", "stable", "stable"))
+                events.append((now, kind))
+                on = {"off": False, "on": True}.get(kind, on)
+            if not on:
+                events.append((now + rng.randint(20, 400), "on"))
+            skips = {i for i in range(8) if rng.random() < 0.3}
+            with self.subTest(case=case, events=events, skips=skips):
+                self.replay_with_skips(events, now + 6000, skips)
+                self.assertEqual(self.cpu.xdata[ocm_patch.ASLEEP], 0)
+
+
+class ValveWake(ProperWake):
+    """--valve-wake: every earlier test again, plus the OLED Deck's design:
+    command mode while asleep, a PWR_UP-only reset at video start while
+    asleep, and a wake with no extra reset."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        image = ocm_patch.Image(cls.stock)
+        cls.labels = ocm_patch.patch_panel_restart(image, True, True, True, None, True, True, True, True)
+        cls.data = image.finish()
+
+    def dsi_writes(self, cpu):
+        return [(r & 0xFF, v) for _, r, v in self.registers(cpu.xdata.log)]
+
+    def test_video_start_reset_is_light_only_while_asleep(self):
+        for site in ocm_patch.VIDEO_EVENT_RESETS:
+            self.assertEqual(self.data[site:site + 3],
+                             bytes([0x12, self.labels["light_reset"] >> 8, self.labels["light_reset"] & 0xFF]))
+        cpu, _ = self.machine(instructions_per_tick=400)
+        cpu.xdata[ocm_patch.ASLEEP] = 1
+        cpu.xdata.log.clear()
+        cpu.call(self.labels["light_reset"], 100_000)
+        self.assertEqual(self.dsi_writes(cpu), [(0x04, 0), (0x04, 1)])
+        self.assertEqual(cpu.xdata[ocm_patch.LIGHT_RESETS], 1)
+        for asleep, enable in ((0, 0), (1, ocm_patch.DISABLED)):
+            with self.subTest(asleep=asleep, enable=enable):
+                cpu, _ = self.machine(instructions_per_tick=400)
+                cpu.hooks[0x3DAB] = lambda c: None          # busy delay
+                cpu.hooks[0x1BB5] = lambda c: None          # debug print
+                cpu.xdata[ocm_patch.ASLEEP], cpu.xdata[ocm_patch.ENABLE] = asleep, enable
+                cpu.xdata[0x0149] = 0x00                    # one DSI host
+                cpu.xdata.log.clear()
+                cpu.call(self.labels["light_reset"], 3_000_000)
+                regs = {r for r, _ in self.dsi_writes(cpu)}
+                self.assertTrue({0x04, 0xA0, 0x94} <= regs, regs)   # stock dsi_host_reset
+                self.assertEqual(cpu.xdata[ocm_patch.LIGHT_RESETS], 0)
+
+    def test_sleep_ends_in_command_mode_120_ms_after_sleep_in(self):
+        self.replay([(100, "off")], 1000)
+        self.assertEqual([c for _, c in self.commands()], [0x28, 0x10])
+        t_sleep = self.commands()[1][0]
+        mode = [(tick, r, v) for tick, r, v in self.registers(self.cpu.xdata.log) if r & 0xFF == 0x34]
+        self.assertEqual([v for _, _, v in mode], [1])
+        self.assertGreaterEqual((mode[0][0] - t_sleep) * 1.13, 120)
+        self.assertEqual(self.cpu.xdata[ocm_patch.ASLEEP], 1)
+
+    def test_wake_from_command_mode_has_no_extra_reset(self):
+        cpu, state = self.machine(instructions_per_tick=400)
+        cpu.xdata[ocm_patch.ASLEEP], cpu.xdata[0xC034] = 1, 1
+        cpu.xdata.log.clear()
+        cpu.call(self.labels["restart"], 40_000_000)
+        writes = self.dsi_writes(cpu)
+        self.assertEqual(self.dcs(writes)[:2], [0x9C, 0x11])
+        self.assertEqual(self.dcs(writes)[-1], 0x29)
+        self.assertNotIn((0x04, 0), writes)
+        self.assertEqual(cpu.xdata[0xC034], 0)
+        self.assertEqual(cpu.xdata[ocm_patch.WAKES_A], 1)
+        self.assertLessEqual(state["max_sp"], 0xEF + 4)
+        cpu, _ = self.machine(instructions_per_tick=400)
+        cpu.xdata[0xC034] = 1                               # awake + command mode: someone else's
+        cpu.xdata.log.clear()
+        cpu.call(self.labels["restart"], 40_000_000)
+        self.assertEqual(self.dsi_writes(cpu), [])
+
+    def test_the_ecs_own_init_means_awake(self):
+        # The EC only inits after the bridge powers up (ASLEEP cleared), so
+        # command mode while awake still means the EC.
+        restarts, asleep = self.restarts_seen([(100, "stable"), (130, "ec-start"), (220, "ec-end")], 3000)
+        self.assertEqual([r[2] for r in restarts], [2])
+        self.assertEqual(asleep, [0])
+
+    def test_command_mode_while_asleep_is_not_the_ec(self):
+        restarts, asleep = self.restarts_seen([(100, "off"), (600, "on"), (700, "stable")], 4000)
+        self.assertEqual([r[2] for r in restarts], [1])
+        self.assertEqual(asleep, [1])
+
+    def test_start_up_clears_through_the_light_reset_counter(self):
+        data = bytes(ocm_patch.build(self.stock, panel_restart=True, fast_restart=True, native_brightness=True,
+                                     advertise_oled=True, follow_panel_enable=True, valve_wake=True).data)
+        cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = bytearray(b"\xa5" * 0x10000)
+        cpu.call(data[ocm_patch.INIT_CALL + 1] << 8 | data[ocm_patch.INIT_CALL + 2], 10_000)
+        self.assertEqual(list(cpu.xdata[0x1330:0x133A]), [0] * 9 + [0xA5])
+        for bad in (dict(proper_wake=True), dict(wake_order="B"), dict(sleep_on_panel_off=True)):
+            with self.assertRaises(ocm_patch.PatchError):
+                ocm_patch.build(self.stock, panel_restart=True, fast_restart=True, native_brightness=True,
+                                advertise_oled=True, follow_panel_enable=True, valve_wake=True, **bad)
+
+
+class ValveOnly(ValveWake):
+    """--valve-only (E9): every earlier test that still applies, plus: the
+    light reset at every video start, and none of v2's restarts."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        image = ocm_patch.Image(cls.stock)
+        cls.labels = ocm_patch.patch_panel_restart(image, True, True, True, None, True, True, True, True, True)
+        cls.data = image.finish()
+
+    def assert_awake_restart_sends_nothing(self):
+        cpu, state = self.machine(instructions_per_tick=400)
+        cpu.xdata.log.clear()
+        cpu.call(self.labels["restart"], 40_000_000)
+        self.assertEqual(self.dsi_writes(cpu), [])
+        self.assertEqual(cpu.xdata[ocm_patch.FULL_RESTARTS], 1)
+        self.assertEqual(cpu.xdata[ocm_patch.RESTARTS], 0)
+
+    # v2's full restart is gone: a restart asked for while awake sends nothing
+    def test_awake_panel_gets_v2s_full_restart(self):
+        self.assert_awake_restart_sends_nothing()
+
+    def test_restart_writes_exactly_the_proven_sequence(self):
+        self.assert_awake_restart_sends_nothing()
+
+    def test_restart_without_a_level_is_exactly_fix_v1(self):
+        self.assert_awake_restart_sends_nothing()
+
+    def test_restart_sends_the_level_just_before_display_on(self):
+        cpu, _ = self.machine(instructions_per_tick=400)
+        self.request(cpu, 150_000)
+        cpu.xdata[ocm_patch.ASLEEP] = 1                     # only wakes send anything now
+        cpu.xdata.log.clear()
+        cpu.call(self.labels["restart"], 40_000_000)
+        codes = self.restart_codes(cpu)
+        level = ocm_patch.brightness_table()[150_000 >> 9]
+        self.assertEqual(codes[-2:], [(0x51, level.to_bytes(2, "big")), (0x29, b"")])
+
+    def test_wake_b_is_the_full_restart_without_its_first_part(self):
+        _, wake_b = self.run_restart(asleep=1, order=1)     # table still built, unused (order is A)
+        self.assertEqual(self.dcs(wake_b)[:2], [0x9C, 0x11])
+
+    def test_loop_stack_depth_with_a_real_restart(self):
+        cpu, state = self.machine()
+        cpu.hooks[ocm_patch.MAIN_LOOP_TARGET] = lambda c: None
+        cpu.xdata[ocm_patch.ASLEEP] = 1
+        self.arm(cpu)
+        later = self.SETTLE_MS * ocm_patch.DELAY_SCALE + 1
+        cpu.xdata[ocm_patch.TICK_COUNTER], cpu.xdata[ocm_patch.TICK_COUNTER + 1] = later & 0xFF, later >> 8
+        cpu.iram[ocm_patch.TICK_SEEN] = cpu.iram[ocm_patch.TICK_RAW]
+        cpu.call(self.labels["loop_hook"], 20_000_000)
+        self.assertEqual(cpu.xdata[ocm_patch.RESTARTS], 1)
+        self.assertLessEqual(state["max_sp"], 0xEF + 6)
+
+    def test_video_start_reset_is_light_only_while_asleep(self):
+        # E9: light at every video start, asleep or not; stock only with fix-off
+        for asleep in (0, 1):
+            cpu, _ = self.machine(instructions_per_tick=400)
+            cpu.xdata[ocm_patch.ASLEEP] = asleep
+            cpu.xdata.log.clear()
+            cpu.call(self.labels["light_reset"], 100_000)
+            self.assertEqual(self.dsi_writes(cpu), [(0x04, 0), (0x04, 1)])
+        cpu, _ = self.machine(instructions_per_tick=400)
+        cpu.hooks[0x3DAB] = lambda c: None
+        cpu.hooks[0x1BB5] = lambda c: None
+        cpu.xdata[ocm_patch.ENABLE] = ocm_patch.DISABLED
+        cpu.xdata[0x0149] = 0x00
+        cpu.xdata.log.clear()
+        cpu.call(self.labels["light_reset"], 3_000_000)
+        self.assertTrue({0x04, 0xA0, 0x94} <= {r for r, _ in self.dsi_writes(cpu)})
+
+    def test_ec_start_ups_are_counted_and_get_no_restart(self):
+        events = [(100, "stable"), (130, "ec-start"), (220, "ec-end")]
+        restarts, asleep = self.restarts_seen(events, 3000)
+        self.assertEqual(self.cpu.xdata[ocm_patch.EC_STARTS], 1)
+        self.assertEqual(asleep, [0])        # the restart is asked for, and sends nothing (above)
+
+    def test_start_up_clears_through_the_ec_counter(self):
+        data = bytes(ocm_patch.build(self.stock, panel_restart=True, fast_restart=True, native_brightness=True,
+                                     advertise_oled=True, follow_panel_enable=True, valve_only=True).data)
+        cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = bytearray(b"\xa5" * 0x10000)
+        cpu.call(data[ocm_patch.INIT_CALL + 1] << 8 | data[ocm_patch.INIT_CALL + 2], 10_000)
+        self.assertEqual(list(cpu.xdata[0x1330:0x133B]), [0] * 10 + [0xA5])
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, panel_restart=True, fast_restart=True, native_brightness=True,
+                            advertise_oled=True, follow_panel_enable=True, valve_only=True, valve_wake=True)
 
 
 @unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")

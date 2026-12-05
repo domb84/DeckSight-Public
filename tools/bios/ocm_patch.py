@@ -56,6 +56,37 @@ Experiments (D-PHY settings where r04 differs from the Linux driver):
                       while video is still running, so the bridge's DSI reset
                       happens with the panel asleep. The restart still runs.
                       Counters in DPCD 0x330 (sent) and 0x331 (last result).
+  --wake-after-sleep  EXPERIMENT (needs --sleep-on-panel-off): one sequence.
+                      After an early sleep, the restart skips display off /
+                      sleep in and only wakes the panel: order A (DPCD 0x332
+                      = 0, the default) without a link reset, order B (0x332
+                      = 1) with the link reset as video starts. If the panel
+                      wasn't put to sleep first (boot, wake, no "off"), it
+                      does v2's full restart. Counters: 0x334 wakes A, 0x335
+                      wakes B, 0x336 full restarts. It doesn't correct faults.
+  --proper-wake       Game/Desktop switches and refresh changes in the Linux /
+                      Valve order, once: when the driver turns the panel off,
+                      display off, 50 ms, sleep in; when video is stable, wake
+                      with the link reset as video starts and 120 ms after sleep
+                      out. Safety net: asleep for 0.5 s while the driver wants
+                      it on -> wake again (reason 4, counted in DPCD 0x337).
+                      Boot and wake from suspend are unchanged from v2.
+  --valve-wake        The OLED Deck's (Galileo) design on Game/Desktop switches
+                      and refresh changes: when the driver turns the panel
+                      off, display off, 50 ms, sleep in, 120 ms, command mode.
+                      While it's asleep, the reset at video start only pulses
+                      PWR_UP (no PHY or clock-lane rewrite). When video is
+                      stable: sleep out, 120 ms, the init, video, level,
+                      display on (no extra reset). Safety net as
+                      --proper-wake. Counter: DPCD 0x338 light resets.
+                      Boot and wake from suspend are unchanged.
+  --valve-only        --valve-wake, but the reset at every video start is the
+                      light one (Galileo sets up the PHY only at start-up), and
+                      none of v2's restarts: after the EC's start-up, or video
+                      without an "off" first, nothing is sent (counted in DPCD
+                      0x336). DPCD 0x339 counts the EC's start-ups.
+  --wake-order A|B    with --wake-after-sleep: the order set at every start-up
+                      (the bridge powers off on Game/Desktop switches)
   --brightness-gamma G  EXPERIMENT (needs --native-brightness): instead of
                       v2's straight line, use a curve for a panel whose light
                       follows level^G, matched to KDE's EDR so normal white
@@ -227,6 +258,30 @@ PANEL_ENABLE = 0x132F             # DPCD 0x32F bit 0: the driver wants the panel
 # bridge's DSI reset happens with the panel asleep.
 SLEEP_COUNT = 0x1330              # DPCD 0x330 (zone 3 RAM): number of early sleeps sent
 SLEEP_RESULT = 0x1331             # DPCD 0x331: last attempt, 1 = sent, 0x8N = skipped (N = reason)
+# --wake-after-sleep (needs --sleep-on-panel-off): one sequence instead of
+# v2's sleep + restart. DPCD 0x332-0x336 (zone 3 RAM), cleared at start-up.
+WAKE_ORDER = 0x1332               # 0 = order A (no link reset at video start), 1 = order B
+ASLEEP = 0x1333                   # 1 = we put the panel to sleep and nobody has woken it since
+WAKES_A, WAKES_B, FULL_RESTARTS = 0x1334, 0x1335, 0x1336   # 8-bit counters
+# --proper-wake: order B built in, Linux's waits, and a safety net (state A6):
+# asleep while the driver wants the panel on -> wake it again after this long.
+RETRY_WAKES = 0x1337              # 8-bit counter of safety-net wakes (reason 4)
+RETRY_MS = 500
+LINUX_DISPLAY_OFF_TICKS = 45      # 50 ms after display off (Linux), r04/fix4 use 20 ticks
+LINUX_SLEEP_OUT_MS = 120          # after sleep out (Linux, AYN), r04 waits 60
+# --valve-wake: the OLED Deck's (Galileo) design on top of the above.
+# Galileo's stream-stable handler (0x2776) only pulses PWR_UP (0x5F1C); stock's
+# dsi_host_reset (0x2AF3) also rewrites PHY_RSTZ (0xA0) and LPCLK_CTRL (0x94).
+# Galileo sleeps the panel, waits 120 ms and switches to command mode when
+# DPCD 0x32F drops, and wakes it with no extra reset.
+VIDEO_EVENT_RESETS = (0x112B, 0x116B)   # video_event_handler: stream stable, recalculate
+DSI_HOST_RESET = 0x2AF3
+LIGHT_RESETS = 0x1338             # 8-bit counter: light resets done while asleep
+VALVE_SLEEP_WAIT_TICKS = 107      # 120 ms after sleep in (Galileo 0x78), then command mode
+# --valve-only: --valve-wake with the light reset at every video start (Galileo
+# sets up the PHY only at start-up) and none of v2's restarts: a restart asked
+# for while the panel is awake sends nothing (counted in FULL_RESTARTS).
+EC_STARTS = 0x1339                # 8-bit counter: EC panel start-ups seen (state A2)
 DISPLAY_OFF_TICKS = 20            # display off -> sleep in (r04 waits 64 ms; fix4 20)
 FOLLOW_MS = 1000                  # state A5: panel enabled this long (1130 ms) with no new "video
                                   # stable". On the Deck it came up to about 635 ms after enable
@@ -341,8 +396,8 @@ def restart_records(fast=False, brightness=False):
     return records + [(DELAY_RECORD, DISPLAY_ON_DELAY_MS), *level, DISPLAY_ON]
 
 
-def _table_asm(records):
-    lines = ["restart_table:"]
+def _table_asm(records, label="restart_table"):
+    lines = [f"{label}:"]
     for register, value in records:
         lines.append(f"    db {register:#04x}, " + ", ".join(f"{(value >> (8 * i)) & 0xFF:#04x}" for i in range(4)))
     lines.append(f"    db {END_RECORD:#04x}, 0, 0, 0, 0")
@@ -487,7 +542,8 @@ def _brightness_asm(gamma=None):
     return poll, routines + table
 
 
-def patch_brightness_init(image: Image, advertise: bool, follow=False, sleep=False):
+def patch_brightness_init(image: Image, advertise: bool, follow=False, sleep=False, wake=False,
+                          wake_order="A", linux=False, valve=False, only=False):
     """At video_init, before the EC is waited for and so before HPD rises:
     open DPCD 0x300-0x33F to the host (stock refuses AUX writes there), clear
     the backlight registers (RAM contents are unknown at power-up) and, if
@@ -508,6 +564,16 @@ def patch_brightness_init(image: Image, advertise: bool, follow=False, sleep=Fal
                 movx  @dptr, a
                 inc   dptr
                 movx  @dptr, a"""
+    if wake:                      # order A, not asleep, counters 0
+        enable += "".join(f"""
+                inc   dptr
+                movx  @dptr, a""" for _ in range(WAKE_ORDER, (EC_STARTS if only else LIGHT_RESETS if valve else
+                                         RETRY_WAKES if linux else FULL_RESTARTS) + 1))
+        if wake_order == "B":     # the bridge loses power on every Game/Desktop switch and suspend,
+            enable += f"""
+                mov   dptr, #{WAKE_ORDER:#06x}
+                mov   a, #0x01
+                movx  @dptr, a"""   # so a runtime setting doesn't last: build it in
     zones = "".join(f"""
                 mov   dptr, #{address:#06x}
                 mov   a, #{value:#04x}
@@ -528,7 +594,7 @@ def patch_brightness_init(image: Image, advertise: bool, follow=False, sleep=Fal
     return labels
 
 
-def _follow_asm(sleep=False):
+def _follow_asm(sleep=False, wake=False, linux=False, valve=False):
     """--follow-panel-enable: (gate, rest). The gate goes in front of every
     decision in A1, A3 and A4: if the driver has switched the panel off, the
     current video is going away, so wait in A5 for the next "video stable"
@@ -544,6 +610,24 @@ def _follow_asm(sleep=False):
                 jb    acc.0, {label}
                 ljmp  {off}
     {label}:    """
+    asleep_mark = f"""
+                mov   dptr, #{ASLEEP:#06x}           ; the next restart only needs to wake it
+                mov   a, #0x01
+                movx  @dptr, a""" if wake else ""
+    valve_tail = f"""
+                mov   r0, #{VALVE_SLEEP_WAIT_TICKS}        ; Galileo: 120 ms, then command mode,
+    ps_in_wait: lcall wait_tick                     ; so no video reaches the sleeping panel
+                djnz  r0, ps_in_wait
+                mov   dptr, #{DSI_PAGE << 8 | MODE_CFG:#06x}
+                mov   a, #0x01
+                movx  @dptr, a
+                inc   dptr
+                clr   a
+                movx  @dptr, a
+                inc   dptr
+                movx  @dptr, a
+                inc   dptr
+                movx  @dptr, a""" if valve else ""
     # Only idle and cooldown may sleep the panel: in A1-A3 the EC may be using the link.
     idle = """jnz   sm_a5_done                    ; another state
                 mov   dptr, #0x132f
@@ -554,6 +638,28 @@ def _follow_asm(sleep=False):
                 xrl   a, #0xd1
                 jz    sm_a5_done                    ; fix-off: stay idle, exactly like v2
                 ljmp  sm_off_sleep""" if sleep else ""
+    if linux:                     # the safety net: never stay asleep while wanted on
+        retry = _ticks(RETRY_MS)
+        idle = f"""cjne  a, #0xa6, sm_idle0
+                ljmp  sm_a6
+    sm_idle0:   """ + idle.replace("jb    acc.0, sm_a5_done             ; panel still wanted on",
+                                   "jb    acc.0, sm_idle_on             ; panel wanted on") + f"""
+    sm_idle_on: mov   dptr, #{ASLEEP:#06x}
+                movx  a, @dptr
+                jz    sm_a5_done                    ; awake: nothing to do
+                mov   r7, #0xa6                     ; asleep but wanted on: wake it if no video
+                mov   r6, #{retry >> 8:#04x}           ; event does it first
+                mov   r5, #{retry & 0xFF:#04x}
+                lcall set_state
+                ljmp  sm_done
+    sm_a6:      {gate("sm_a6_on")}lcall expired
+                jb    acc.7, sm_a5_done
+                mov   dptr, #{RETRY_WAKES:#06x}
+                movx  a, @dptr
+                inc   a
+                movx  @dptr, a
+                mov   r7, #0x04                     ; reason 4: safety net (a wake was skipped)
+                ljmp  sm_restart"""
     not_a5 = "sm_idle" if sleep else "sm_a5_done"
     idle_label = f"sm_idle:    {idle}" if sleep else ""
     sleep_asm = f"""
@@ -586,17 +692,17 @@ def _follow_asm(sleep=False):
                 inc   r2
                 lcall ps_fifo
                 jnz   ps_result
-                mov   r0, #{DISPLAY_OFF_TICKS}
+                mov   r0, #{LINUX_DISPLAY_OFF_TICKS if linux else DISPLAY_OFF_TICKS}
     ps_off_wait: lcall wait_tick
                 djnz  r0, ps_off_wait
                 mov   dptr, #{DSI_PAGE << 8 | GEN_HDR:#06x}   ; 05 10: sleep in
                 mov   a, #0x05
                 lcall ps_send2
-                lcall ps_fifo
+                lcall ps_fifo{valve_tail}
                 mov   dptr, #{SLEEP_COUNT:#06x}
                 movx  a, @dptr
                 inc   a
-                movx  @dptr, a
+                movx  @dptr, a{asleep_mark}
                 mov   r2, #0x01
     ps_result:  mov   dptr, #{SLEEP_RESULT:#06x}
                 mov   a, r2
@@ -662,8 +768,59 @@ def _follow_asm(sleep=False):
     return gate, rest
 
 
-def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False, gamma=None, sleep=False):
-    gate, follow_rest = _follow_asm(sleep) if follow else ((lambda label, off=None: ""), "")
+def wake_records(fast=False, brightness=False, link_reset=True, linux=False):
+    """The restart without its first part (display off, sleep in, wait): it
+    starts at the switch to command mode. Order B keeps the link reset as
+    video starts (PWR_UP 0, 5 ms, video mode, PWR_UP 1); order A drops the
+    PWR_UP writes and that wait. Nothing else changes."""
+    records = restart_records(fast, brightness)
+    start = records.index((MODE_CFG, 1))
+    wake = records[start:]
+    if linux:                     # Linux's wait after sleep out
+        out = wake.index((GEN_HDR, 0x1105))
+        if wake[out + 1][0] != DELAY_RECORD:
+            raise PatchError("no wait after sleep out")
+        wake[out + 1] = (DELAY_RECORD, LINUX_SLEEP_OUT_MS)
+    if link_reset:
+        return wake
+    reset = wake.index((PWR_UP, 0))
+    if wake[reset:reset + 4] != [(PWR_UP, 0), (DELAY_RECORD, 5), (MODE_CFG, 0), (PWR_UP, 1)]:
+        raise PatchError("unexpected link reset in the restart sequence")
+    return wake[:reset] + [(MODE_CFG, 0)] + wake[reset + 4:]
+
+
+def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False, gamma=None, sleep=False,
+                        wake=False, linux=False, valve=False, only=False):
+    gate, follow_rest = _follow_asm(sleep, wake, linux, valve) if follow else ((lambda label, off=None: ""), "")
+    rs_go = f"""rs_go:      mov   dptr, #{ASLEEP:#06x}       ; asleep since the driver's "off": just wake it
+                movx  a, @dptr
+                jz    rs_full
+                clr   a
+                movx  @dptr, a
+                mov   dptr, #{WAKE_ORDER:#06x}
+                movx  a, @dptr
+                jnz   rs_wake_b
+                mov   dptr, #{WAKES_A:#06x}
+                lcall rs_count
+                mov   r4, #high(wake_a_table)
+                mov   r5, #low(wake_a_table)
+                ljmp  rs_next
+    rs_wake_b:  mov   dptr, #{WAKES_B:#06x}
+                lcall rs_count
+                mov   r4, #high(wake_b_table)
+                mov   r5, #low(wake_b_table)
+                ljmp  rs_next
+    rs_count:   movx  a, @dptr
+                inc   a
+                movx  @dptr, a
+                ret
+    rs_full:    mov   dptr, #{FULL_RESTARTS:#06x}  ; awake (boot, wake, no "off" first): full restart
+                lcall rs_count
+                mov   r4, #high(restart_table)
+                mov   r5, #low(restart_table)
+""" if wake else """rs_go:      mov   r4, #high(restart_table)
+                mov   r5, #low(restart_table)
+"""
     a4_else = "sm_a5_jump" if follow else "sm_done"
     a5_jump = "sm_a5_jump: ljmp  sm_a5" if follow else ""
     after, routines = _brightness_asm(gamma) if brightness else (f"ljmp  {MAIN_LOOP_TARGET:#06x}", "")
@@ -782,9 +939,7 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
                 orl   a, #0x80
                 movx  @dptr, a
                 ret
-    rs_go:      mov   r4, #high(restart_table)
-                mov   r5, #low(restart_table)
-    rs_next:    mov   dph, r4
+    {rs_go}    rs_next:    mov   dph, r4
                 mov   dpl, r5
                 clr   a
                 movc  a, @a+dptr
@@ -899,8 +1054,104 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
                 movx  @dptr, a
     vs_done:    ret
     """
-    source = _counters_asm(state_machine) + "\n" + follow_rest + routines + "\n" + _table_asm(restart_records(fast, brightness))
+    source = _counters_asm(state_machine) + "\n" + follow_rest + routines + "\n" + _table_asm(restart_records(fast, brightness)) + (
+        "\n" + _table_asm(wake_records(fast, brightness, False, linux), "wake_a_table")
+        + "\n" + _table_asm(wake_records(fast, brightness, True, linux), "wake_b_table") if wake else "")
+    if wake:          # the EC's own init (A2) wakes the panel itself
+        source = source.replace("mov   r7, #0xa2", f"""mov   dptr, #{ASLEEP:#06x}
+                clr   a
+                movx  @dptr, a
+                mov   r7, #0xa2""")
+    if only:          # no v2 restarts: count, send nothing; count the EC's start-ups
+        old = f"""rs_full:    mov   dptr, #{FULL_RESTARTS:#06x}  ; awake (boot, wake, no "off" first): full restart
+                lcall rs_count
+                mov   r4, #high(restart_table)
+                mov   r5, #low(restart_table)"""
+        if source.count(old) != 1:
+            raise PatchError("full restart path not found")
+        source = source.replace(old, f"""rs_full:    mov   dptr, #{FULL_RESTARTS:#06x}  ; awake: no v2 restart, only count it
+                lcall rs_count
+                ret""")
+        source = source.replace("mov   r7, #0xa2", f"""mov   dptr, #{EC_STARTS:#06x}
+                movx  a, @dptr
+                inc   a
+                movx  @dptr, a
+                mov   r7, #0xa2""")
+    if valve:
+        mode = f"{DSI_PAGE << 8 | MODE_CFG:#06x}"
+        # command mode while asleep is ours, not the EC starting its init (the EC
+        # only inits after the bridge powers up, which clears ASLEEP)
+        for marker, video in (("; A1: is the EC starting its own init?", "sm_a1_wait"),
+                              ("; the EC may start its own init here too", "sm_a5_video")):
+            old = f"mov   dptr, #{mode}   {marker}"
+            if source.count(old) != 1:
+                raise PatchError("EC check not found")
+            source = source.replace(old, f"""mov   dptr, #{ASLEEP:#06x}
+                movx  a, @dptr
+                jnz   {video}
+                {old}""")
+        old = f"""restart:    mov   dptr, #{mode}
+                movx  a, @dptr
+                jb    acc.0, rs_skip                ; not in video mode: send nothing
+                mov   dptr, #"""
+        if source.count(old) != 1:
+            raise PatchError("restart check not found")
+        source = source.replace(old, f"""restart:    mov   dptr, #{ASLEEP:#06x}
+                movx  a, @dptr
+                jnz   rs_power                      ; asleep: command mode is ours
+                mov   dptr, #{mode}
+                movx  a, @dptr
+                jb    acc.0, rs_skip                ; not in video mode: send nothing
+    rs_power:   mov   dptr, #""")
+        source += f"""
+    ; video_event_handler's DSI reset: while we have the panel asleep, only
+    ; pulse PWR_UP, as Galileo does; otherwise stock dsi_host_reset
+    light_reset: mov  dptr, #{ASLEEP:#06x}
+                movx  a, @dptr
+                jz    lr_stock
+                mov   dptr, #{ENABLE:#06x}
+                movx  a, @dptr
+                xrl   a, #{DISABLED:#04x}
+                jz    lr_stock
+                mov   dptr, #{DSI_PAGE << 8 | PWR_UP:#06x}
+                clr   a
+                movx  @dptr, a
+                inc   dptr
+                movx  @dptr, a
+                inc   dptr
+                movx  @dptr, a
+                inc   dptr
+                movx  @dptr, a
+                mov   dptr, #{DSI_PAGE << 8 | PWR_UP:#06x}
+                mov   a, #0x01
+                movx  @dptr, a
+                inc   dptr
+                clr   a
+                movx  @dptr, a
+                inc   dptr
+                movx  @dptr, a
+                inc   dptr
+                movx  @dptr, a
+                mov   dptr, #{LIGHT_RESETS:#06x}
+                movx  a, @dptr
+                inc   a
+                movx  @dptr, a
+                ret
+    lr_stock:   ljmp  {DSI_HOST_RESET:#06x}
+"""
+    if only:          # Galileo: the light reset at every video start, not only while asleep
+        old = f"""light_reset: mov  dptr, #{ASLEEP:#06x}
+                movx  a, @dptr
+                jz    lr_stock
+                mov   dptr, #{ENABLE:#06x}"""
+        if source.count(old) != 1:
+            raise PatchError("light reset not found")
+        source = source.replace(old, f"""light_reset: mov  dptr, #{ENABLE:#06x}""")
     labels = image.place(source, "panel restart: counters, state machine, restart routine and table")
+    if valve:
+        for site in VIDEO_EVENT_RESETS:
+            _redirect(image, site, DSI_HOST_RESET, labels["light_reset"], 0x12,
+                      "video_event_handler: light DSI reset while the panel is asleep (Galileo)")
     _redirect(image, T0_VECTOR, T0_ISR, labels["t0_hook"], 0x02, "Timer 0 vector -> tick counter hook")
     _redirect(image, MAIN_LOOP_CALL, MAIN_LOOP_TARGET, labels["loop_hook"], 0x12,
               "main loop call -> counters + panel restart state machine")
@@ -1003,7 +1254,31 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
           stop_wait=None, clock_noncontinuous=False, burst=False, clean_reset=False,
           allow_other_base=False, fast_restart=False,
           native_brightness=False, advertise_oled=False,
-          follow_panel_enable=False, brightness_gamma=None, sleep_on_panel_off=False) -> Image:
+          follow_panel_enable=False, brightness_gamma=None, sleep_on_panel_off=False,
+          wake_after_sleep=False, wake_order="A", proper_wake=False, valve_wake=False,
+          valve_only=False) -> Image:
+    if valve_only:
+        if valve_wake:
+            raise PatchError("--valve-only already includes --valve-wake")
+        valve_wake = True
+    if valve_wake and proper_wake:
+        raise PatchError("--valve-wake already includes --proper-wake's sleep, waits and safety net")
+    linux = proper_wake or valve_wake
+    if valve_wake:                # the OLED Deck's design: wake with no extra reset (order A)
+        if sleep_on_panel_off or wake_after_sleep or wake_order != "A":
+            raise PatchError("--valve-wake already includes the sleep, wake and order options")
+        sleep_on_panel_off = wake_after_sleep = True
+    if proper_wake:               # one sequence per switch, in the Linux/Valve order
+        if sleep_on_panel_off or wake_after_sleep or wake_order != "A":
+            raise PatchError("--proper-wake already includes the sleep, wake and order options")
+        sleep_on_panel_off = wake_after_sleep = True
+        wake_order = "B"
+    if wake_order not in ("A", "B"):
+        raise PatchError("--wake-order must be A or B")
+    if wake_order == "B" and not wake_after_sleep:
+        raise PatchError("--wake-order needs --wake-after-sleep")
+    if wake_after_sleep and not sleep_on_panel_off:
+        raise PatchError("--wake-after-sleep needs --sleep-on-panel-off")
     if sleep_on_panel_off and not follow_panel_enable:
         raise PatchError("--sleep-on-panel-off needs --follow-panel-enable")
     if brightness_gamma is not None and not native_brightness:
@@ -1025,11 +1300,13 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
     restart_labels = None
     if panel_restart:
         restart_labels = patch_panel_restart(image, fast_restart, native_brightness,
-                                             follow_panel_enable, brightness_gamma, sleep_on_panel_off)          # includes the counters
+                                             follow_panel_enable, brightness_gamma, sleep_on_panel_off,
+                                             wake_after_sleep, linux, valve_wake, valve_only)   # + counters
     elif probe_counters:
         patch_probe_counters(image)
     if native_brightness:
-        patch_brightness_init(image, advertise_oled, follow_panel_enable, sleep_on_panel_off)
+        patch_brightness_init(image, advertise_oled, follow_panel_enable, sleep_on_panel_off,
+                              wake_after_sleep, wake_order, linux, valve_wake, valve_only)
     if stop_wait is not None:
         patch_stop_wait(image, stop_wait)
     if clock_noncontinuous:
@@ -1069,6 +1346,20 @@ def main(argv=None):
                         help="restart the panel only while the driver has it enabled")
     parser.add_argument("--sleep-on-panel-off", action="store_true",
                         help="experiment: sleep the panel as soon as the driver signals it's going off")
+    parser.add_argument("--valve-only", action="store_true",
+                        help="--valve-wake with the light reset at every video start and none of v2's "
+                             "restarts (boot: the EC's start-up only, as r04)")
+    parser.add_argument("--valve-wake", action="store_true",
+                        help="the OLED Deck's design: --proper-wake's sleep, waits and safety net, plus "
+                             "command mode while asleep, a PWR_UP-only reset at video start while asleep, "
+                             "and a wake with no extra reset")
+    parser.add_argument("--proper-wake", action="store_true",
+                        help="one sequence per switch in the Linux/Valve order (sleep on off, wake with "
+                             "the link reset, Linux waits, safety net); boot and wake as v2")
+    parser.add_argument("--wake-order", choices=("A", "B"), default="A",
+                        help="with --wake-after-sleep: the order at start-up (default A)")
+    parser.add_argument("--wake-after-sleep", action="store_true",
+                        help="experiment: one sequence - after an early sleep, only wake the panel (order in DPCD 0x332)")
     parser.add_argument("--brightness-gamma", type=float, metavar="G",
                         help="experiment: brightness curve for a panel whose light follows level^G")
     parser.add_argument("--stop-wait", type=lambda t: int(t, 0), help="experiment: PHY_STOP_WAIT_TIME")
@@ -1087,7 +1378,10 @@ def main(argv=None):
                       native_brightness=args.native_brightness, advertise_oled=args.advertise_oled,
                       follow_panel_enable=args.follow_panel_enable,
                       brightness_gamma=args.brightness_gamma,
-                      sleep_on_panel_off=args.sleep_on_panel_off)
+                      sleep_on_panel_off=args.sleep_on_panel_off,
+                      wake_after_sleep=args.wake_after_sleep, wake_order=args.wake_order,
+                      proper_wake=args.proper_wake, valve_wake=args.valve_wake,
+                      valve_only=args.valve_only)
     except PatchError as error:
         sys.exit(f"error: {error}")
     data = bytes(image.data)
