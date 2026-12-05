@@ -53,8 +53,53 @@ support. It's been tested on Valve's 7.2.7 kernel.
 
 ## Install Fix v3
 
+**One command** (about 10 minutes):
+
+```
+cd ~/Dev/DeckSight-Public
+sudo python3 tools/decksight-bridge-flash.py install-v3
+```
+
+It shows what it will do and asks you to type `FLASH`. Then it:
+
+1. removes DeckSight Brightness Control, the old panel service
+   (`decksight-panel`) and `brightness-wrangler`, if they're installed;
+2. reads the bridge firmware and saves a copy in `~/decksight-bridge/` (on the
+   stock firmware this is your stock backup: copy it to another device and
+   keep it safe), then flashes `firmware/decksight-fix-v3.bin`. The image's
+   SHA-256 is checked first. If the bridge already has Fix v3, it isn't
+   written again;
+3. installs the 40-90 Hz Game Mode script. Your current
+   `~/.config/gamescope/scripts/DeckSight.lua` is kept as
+   `DeckSight.lua.before-fix-v3`.
+
+**Don't turn off the Deck or let it sleep until you see `Done`.** If the write
+fails, **don't reboot**. Run the same command again. Then **shut down fully**
+(`sudo systemctl poweroff`). A restart isn't enough. Wait 10 seconds and turn
+the Deck on.
+
+Options:
+
+- `--no-backup` doesn't save the copy in step 2. The firmware is still read,
+  to compare. Use it only if you already have a stock backup. It warns you if
+  `~/decksight-bridge/` has none, because [Going back](#going-back) needs one.
+- `--build` builds the image on your Deck from your stock backup instead of
+  using the copy in the repository. It must give the same SHA-256, and the
+  tool refuses to flash it if it doesn't.
+- `--simulate` checks the image and runs the write on a simulated bridge. It
+  changes nothing.
+
+**Don't install DeckSight Brightness Control again.** It would also try to
+control the panel. When you run DeckSight's `install.sh` again (for example, for
+a BIOS update), **untick "DeckSight Brightness Control"**.
+
+### Step by step instead
+
+These are the same steps the command does. Fix v2 and v1 use them too.
+
 > **Already using Fix v1, v2 or another custom image?** Skip step 2. In step 3,
 > set `BACKUP` to your original stock backup instead of using the `ls` line.
+> Or skip step 3 and flash `firmware/decksight-fix-v3.bin` in step 4.
 
 **1. Go to the repository and remove the old services.**
 
@@ -104,6 +149,8 @@ The SHA-256 must be exactly:
 
 If it's different or you see an error, **stop and don't flash**. `is not the
 stock v1.06.04 image` means you didn't use a supported stock backup.
+
+`firmware/decksight-fix-v3.bin` in the repository is this same file.
 
 **4. Flash it** (about 8 minutes, including another backup).
 
