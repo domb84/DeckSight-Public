@@ -1741,6 +1741,522 @@ class BridgeStart(ValveOnly):
 
 
 @unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
+class _PanelXdata(_LoggedXdata):
+    """_LoggedXdata plus a panel that answers DCS reads: the DSI host's read
+    FIFO (0xC070-0xC073, popped when 0xC073 is read) and CMD_PKT_STATUS bit 4."""
+
+    def __init__(self, size, clock, replies, status_works=True):
+        super().__init__(size, clock)
+        self.replies, self.fifo, self.max_return, self.reads = replies, [], 1, []
+        self.status_works = status_works          # False: bit 4 stays "empty", as seen on the Deck (E12)
+
+    def __setitem__(self, address, value):
+        super().__setitem__(address, value)
+        if address == 0xC06F:                     # header complete (last byte)
+            kind, param = self[0xC06C], self[0xC06D]
+            if kind == 0x37:
+                self.max_return = param
+            elif kind == 0x06:
+                self.reads.append(param)
+                data = bytes(self.replies.get(param, b""))[:self.max_return]
+                self.fifo += [data[i:i + 4].ljust(4, b"\0") for i in range(0, len(data), 4)]
+
+    def __getitem__(self, address):
+        if isinstance(address, int):
+            if address == 0xC074:
+                return 0x05 | (0x10 if not self.fifo or not self.status_works else 0)
+            if 0xC070 <= address <= 0xC073:
+                if not self.fifo:
+                    return 0
+                value = self.fifo[0][address - 0xC070]
+                if address == 0xC073:
+                    self.fifo.pop(0)
+                return value
+        return super().__getitem__(address)
+
+
+class PanelProbe(AdvertiseHbr2):
+    """--panel-probe (E12, reads fixed in E13): every E11 test (nothing happens without a request),
+    plus the on-request panel reads and the DSC output switch."""
+
+    REPLIES = {0x04: b"\x12\x34\x56", 0xDA: b"\x41", 0xDB: b"\x42", 0xDC: b"\x43",
+               0xA1: bytes(range(0x81, 0x89)), 0x0A: b"\x08", 0x0B: b"\x00", 0x0C: b"\x77",
+               0x0D: b"\x00", 0x0E: b"\x00", 0x0F: b"\xc0", 0x05: b"\x00", 0x03: b"\x00",
+               0x52: b"\x0f\xff", 0x54: b"\x2c", 0x56: b"\x00"}
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        image = ocm_patch.Image(cls.stock)
+        cls.labels = ocm_patch.patch_panel_restart(image, True, True, True, None, True, True, True, True, True,
+                                                   False, True, True)
+        cls.data = image.finish()
+
+    def probe_machine(self, replies=None, request=0x01, asleep=1, state=0xA1, enable=0, status_works=True):
+        import decksight_panel as panel
+        cpu, st = self.machine(instructions_per_tick=400)
+        x = _PanelXdata(0x10000, lambda: st["ticks"], self.REPLIES if replies is None else replies, status_works)
+        x[:] = cpu.xdata
+        x.log.clear()
+        cpu.xdata = x
+        t = panel.ocm_table(panel.BASELINE_R04.ocm)[:-2]
+        for r, v in zip(t[::2], t[1::2]):
+            x[0x100 + r] = v
+        x[0x0149] = 0x00                                    # one DSI host
+        cpu.hooks[0x3DAB] = lambda c: None                  # busy delay
+        cpu.hooks[0x1BB5] = lambda c: None                  # debug print
+        cpu.call(0x0666, 3_000_000)                         # the EC table into IRAM, as at power-up
+        for routine in (0x0103, 0x213F, 0x2AF3):            # and a video start (dsi_setup writes the
+            cpu.call(routine, 3_000_000)                    # timing only once timing_recalc has run)
+        x[0xC034], x[0xC004] = 1, 1                         # asleep: command mode (ours), host running
+        x[ocm_patch.ASLEEP], x[ocm_patch.STATE], x[ocm_patch.ENABLE] = asleep, state, enable
+        x[ocm_patch.PANEL_ENABLE] = 1
+        x[ocm_patch.DEADLINE], x[ocm_patch.DEADLINE + 1] = 0x00, 0x70   # far ahead: no wake this pass
+        x[ocm_patch.PROBE_REQUEST] = request
+        x.log.clear()
+        st["max_sp"] = 0xEF
+        return cpu, st
+
+    def probe_pass(self, cpu, limit=20_000_000):
+        cpu.hooks[ocm_patch.MAIN_LOOP_TARGET] = lambda c: None
+        cpu.call(self.labels["loop_hook"], limit)
+
+    def expected_data(self, replies):
+        out, counts = b"", []
+        for cmd, n in ocm_patch.PROBE_READS:
+            got = bytes(replies.get(cmd, b""))[:n]
+            out += got.ljust(n, b"\0")
+            counts.append((len(got) + 3) // 4)            # FIFO words that arrived
+        return out, counts
+
+    def test_reads_every_command_in_order_and_stores_the_replies(self):
+        cpu, st = self.probe_machine()
+        self.probe_pass(cpu)
+        x = cpu.xdata
+        self.assertEqual(x.reads, [c for c, _ in ocm_patch.PROBE_READS])
+        writes = self.dsi_writes(cpu)
+        self.assertEqual(writes[0], (0x34, 1))
+        headers = [v for r, v in writes if r == 0x6C]
+        self.assertEqual(headers, [h for c, n in ocm_patch.PROBE_READS for h in (n << 8 | 0x37, c << 8 | 0x06)])
+        self.assertNotIn((0x04, 0), writes)                 # no host pulse when every reply was complete
+        data, counts = self.expected_data(self.REPLIES)
+        self.assertEqual(len(data), 26)
+        self.assertEqual(bytes(x[0x1340:0x1340 + 26]), data)
+        self.assertEqual(list(x[0x1360:0x1370]), counts)
+        self.assertEqual((x[ocm_patch.PROBE_STATUS], x[ocm_patch.PROBE_REQUEST]), (0x01, 0x00))
+        self.assertEqual(x[ocm_patch.STATE], 0xA1)          # the wake still comes, from the state machine
+        self.assertEqual(x[0xC034], 1)                      # command mode until then
+        self.assertLessEqual(st["max_sp"], 0xEF + 6)
+        before = len(x.log)
+        self.probe_pass(cpu)                                  # done: the next pass does nothing
+        self.assertEqual(len(x.log), before)
+
+    def test_short_reply_keeps_the_layout_and_is_counted(self):
+        replies = {**self.REPLIES, 0xA1: b"\x01\x02\x03"}
+        cpu, _ = self.probe_machine(replies)
+        self.probe_pass(cpu)
+        x = cpu.xdata
+        data, _ = self.expected_data(replies)
+        self.assertEqual(bytes(x[0x1340:0x1340 + 26]), data)
+        self.assertEqual(x[0x1364], 1)          # one word arrived; the second read finds nothing (0 here)
+        self.assertEqual(x[ocm_patch.PROBE_STATUS], 0x01)
+
+    def test_silent_panel_gives_up_after_34_ticks_per_command(self):
+        cpu, st = self.probe_machine({})
+        start = st["ticks"]
+        self.probe_pass(cpu, 60_000_000)
+        x = cpu.xdata
+        took = st["ticks"] - start
+        n = len(ocm_patch.PROBE_READS)
+        words = sum((size + 3) // 4 for _, size in ocm_patch.PROBE_READS)
+        self.assertGreaterEqual(took, words * ocm_patch.READ_TICKS)
+        self.assertLess(took, words * (ocm_patch.READ_TICKS + 3) + 10)
+        self.assertEqual(list(x[0x1360:0x1370]), [0] * n)
+        self.assertEqual(x[ocm_patch.PROBE_STATUS], 0xF1)   # 15 at most
+        self.assertEqual(x[ocm_patch.PROBE_REQUEST], 0)
+
+    def test_status_bit_that_never_moves_still_gets_the_data(self):
+        # E12 on the Deck: "read FIFO empty" stayed set, so nothing was read.
+        # Galileo reads the word anyway after 34 polls; E13 does too.
+        cpu, st = self.probe_machine(status_works=False)
+        start = st["ticks"]
+        self.probe_pass(cpu, 60_000_000)
+        x = cpu.xdata
+        data, _ = self.expected_data(self.REPLIES)
+        self.assertEqual(bytes(x[0x1340:0x1340 + 26]), data)
+        self.assertEqual(list(x[0x1360:0x1370]), [0] * len(ocm_patch.PROBE_READS))
+        self.assertEqual(x[ocm_patch.PROBE_STATUS], 0xF1)
+        words = sum((n + 3) // 4 for _, n in ocm_patch.PROBE_READS)
+        self.assertGreaterEqual(st["ticks"] - start, words * ocm_patch.READ_TICKS)
+        self.assertEqual(self.dsi_writes(cpu)[-2:], [(0x04, 0), (0x04, 1)])   # host's read state reset
+
+    def test_data_register_is_kept_from_before_the_first_read(self):
+        cpu, _ = self.probe_machine()
+        cpu.xdata.fifo.append(b"\x9c\x00\x00\x00")          # left over from an earlier read
+        self.probe_pass(cpu)
+        self.assertEqual(bytes(cpu.xdata[0x135A:0x135E]), b"\x9c\x00\x00\x00")
+        data, _ = self.expected_data(self.REPLIES)
+        self.assertEqual(bytes(cpu.xdata[0x1340:0x1340 + 26]), data)
+
+    def test_nothing_unless_asleep_in_a1_with_the_fix_on(self):
+        for kwargs in (dict(asleep=0), dict(state=0xA5), dict(state=0xA4), dict(enable=ocm_patch.DISABLED),
+                       dict(request=0x00)):
+            with self.subTest(**kwargs):
+                cpu, _ = self.probe_machine(**kwargs)
+                cpu.xdata[0xC034] = 0 if kwargs.get("asleep") == 0 else 1
+                cpu.xdata.log.clear()
+                self.probe_pass(cpu, 2_000_000)
+                self.assertEqual(cpu.xdata.reads, [])
+                self.assertEqual(cpu.xdata[ocm_patch.PROBE_STATUS], 0)
+
+    def stock_route(self, dsc):
+        """What the stock firmware does with the EC's DSC flag: f_0666, DSI
+        set-up, timing, host reset (then command mode, as the probe leaves it)."""
+        cpu, _ = self.probe_machine(request=0)
+        x = cpu.xdata
+        x[0x01B1] = x[0x01B1] & ~2 | (2 if dsc else 0)
+        for routine in (0x0666, 0x0103, 0x213F, 0x2AF3):
+            cpu.call(routine, 3_000_000)
+        x[0xC034] = 1
+        return cpu
+
+    def assert_same_as_stock(self, cpu, dsc):
+        ref = self.stock_route(dsc)
+        skip = {0x1001, 0x1002, ocm_patch.CAPS_FIXES,             # E11's caps, put back every pass
+                ocm_patch.PROBE_REQUEST, ocm_patch.PROBE_STATUS, ocm_patch.TICK_COUNTER, ocm_patch.TICK_COUNTER + 1,
+                ocm_patch.LOOP_COUNTER, ocm_patch.LOOP_COUNTER + 1}
+        diff = [hex(a) for a in range(0x10000) if a not in skip and cpu.xdata[a] != ref.xdata[a]]
+        self.assertEqual(diff, [])
+        self.assertEqual(bytes(cpu.iram[0x77:0xC2]), bytes(ref.iram[0x77:0xC2]))
+
+    def test_dsc_on_and_off_match_the_stock_route(self):
+        cpu, st = self.probe_machine(request=0x02)
+        self.probe_pass(cpu)
+        x = cpu.xdata
+        self.assertEqual(x[ocm_patch.PROBE_STATUS], 0x02)
+        self.assertEqual(x.reads, [])
+        self.assertEqual((x[0x01B1] & 2, cpu.iram[0x9A], cpu.iram[0x9D]), (2, 2, 2))
+        self.assertEqual((x[0xC0F0], x[0x0148], x[0x7010] & 0x40), (1, 0x15, 0))
+        self.assertEqual((x[0xC034], x[0xC004]), (1, 1))
+        self.assertLessEqual(st["max_sp"], 0xEF + 8)       # stock reaches dsi_setup at +12
+        self.assert_same_as_stock(cpu, True)
+        x[ocm_patch.PROBE_REQUEST] = 0x00
+        self.probe_pass(cpu)
+        self.assertEqual(x[ocm_patch.PROBE_STATUS], 0x00)
+        self.assertEqual((x[0x01B1] & 2, cpu.iram[0x9A], cpu.iram[0x9D]), (0, 1, 1))
+        self.assertEqual((x[0xC0F0], x[0x0148]), (0, 0))
+        self.assert_same_as_stock(cpu, False)
+
+    def test_dsc_and_reads_together(self):
+        cpu, _ = self.probe_machine(request=0x03)
+        self.probe_pass(cpu)
+        self.assertEqual(cpu.xdata[ocm_patch.PROBE_STATUS], 0x03)
+        self.assertEqual(cpu.xdata.reads, [c for c, _ in ocm_patch.PROBE_READS])
+
+    def test_start_up_clears_the_probe_area(self):
+        data = bytes(ocm_patch.build(self.stock, panel_restart=True, fast_restart=True, native_brightness=True,
+                                     advertise_oled=True, follow_panel_enable=True, valve_only=True,
+                                     advertise_hbr2=True, panel_probe=True).data)
+        cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = bytearray(b"\xa5" * 0x10000)
+        cpu.call(data[ocm_patch.INIT_CALL + 1] << 8 | data[ocm_patch.INIT_CALL + 2], 10_000)
+        self.assertEqual(list(cpu.xdata[0x1330:0x133B]), [0] * 10 + [0xA5])
+        self.assertEqual(list(cpu.xdata[0x133D:0x1370]), [0] * 0x33)
+        self.assertEqual(cpu.xdata[0x1370], 0xA5)
+
+    def test_needs_e11_and_leaves_e11_and_e9_unchanged(self):
+        common = dict(panel_restart=True, fast_restart=True, native_brightness=True, advertise_oled=True,
+                      follow_panel_enable=True, valve_only=True)
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, panel_probe=True, **common)
+        e9 = ocm_patch.build(self.stock, version_build=0xE9, **common).data
+        e11 = ocm_patch.build(self.stock, version_build=0xEB, advertise_hbr2=True, **common).data
+        self.assertEqual(hashlib.sha256(bytes(e9)).hexdigest()[:8], "a5993e7b")
+        self.assertEqual(hashlib.sha256(bytes(e11)).hexdigest()[:8], "198f1318")
+
+
+class PanelScaler(AdvertiseHbr2):
+    """--panel-scaler (E14): every E11 test (nothing happens without a request), plus the
+    720x1280 output switch in the asleep-A1 hook, and the test commands and reads inside
+    the wake, right after its own 48 03."""
+
+    REPLIES = {0x43: b"\x12", 0x49: b"\x02", 0x0A: b"\x9c", 0x0B: b"\x00", 0x0C: b"\x77", 0x0D: b"\x00",
+               0x0E: b"\x00", 0x0F: b"\xc0", 0x05: b"\x00", 0x54: b"\x2c", 0x56: b"\x00\x00",
+               0x52: b"\x0f\xff", 0x45: b"\x01\x02\x03", 0x04: b"\x12\x34\x56"}
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        image = ocm_patch.Image(cls.stock)
+        cls.labels = ocm_patch.patch_panel_restart(image, True, True, True, None, True, True, True, True, True,
+                                                   False, True, True, True)
+        cls.data = image.finish()
+        e11 = ocm_patch.Image(cls.stock)
+        cls.e11_labels = ocm_patch.patch_panel_restart(e11, True, True, True, None, True, True, True, True, True,
+                                                       False, True)
+        cls.e11 = e11.finish()
+
+    probe_pass = PanelProbe.probe_pass
+
+    # -- the size switch (asleep, video back, before the wake) ---------------
+
+    def hook_machine(self, request, status=0):
+        cpu, st = PanelProbe.probe_machine(self, {}, request=request)
+        cpu.xdata[ocm_patch.PROBE_STATUS] = status
+        return cpu, st
+
+    def stock_route(self, width, height):
+        """The stock firmware with this size in the EC table: f_0666, DSI set-up,
+        timing, host reset (then command mode, as the switch leaves it)."""
+        cpu, _ = PanelProbe.probe_machine(self, {}, request=0)
+        x = cpu.xdata
+        x[0x01A0], x[0x01A1], x[0x01A8], x[0x01A9] = width & 0xFF, width >> 8, height & 0xFF, height >> 8
+        for routine in (0x0666, 0x3712, 0x213F, 0x0103, 0x2AF3):    # 0x2078 (0x01:B1 = 0x44: bit 6 set)
+            cpu.call(routine, 3_000_000)
+        x[0xC034] = 1
+        return cpu
+
+    def assert_same_as_stock(self, cpu, width, height):
+        ref = self.stock_route(width, height)
+        skip = {0x1001, 0x1002, ocm_patch.CAPS_FIXES, ocm_patch.PROBE_REQUEST, ocm_patch.PROBE_STATUS,
+                ocm_patch.TICK_COUNTER, ocm_patch.TICK_COUNTER + 1, ocm_patch.LOOP_COUNTER,
+                ocm_patch.LOOP_COUNTER + 1, ocm_patch.SCALER_SENT + 5}
+        diff = [hex(a) for a in range(0x10000) if a not in skip and cpu.xdata[a] != ref.xdata[a]]
+        self.assertEqual(diff, [])
+        self.assertEqual(bytes(cpu.iram[0x77:0xC2]), bytes(ref.iram[0x77:0xC2]))
+
+    def test_size_switch_matches_the_stock_route_both_ways(self):
+        cpu, st = self.hook_machine(ocm_patch.REQ_720)
+        x = cpu.xdata
+        self.assertEqual(x[0x01B1] & 0x40, 0x40)            # so f_3712 runs, as at 0x2078
+        ec = [x[a] for a in (0x01A0, 0x01A1, 0x01A8, 0x01A9)]
+        self.probe_pass(cpu)
+        self.assertEqual(x[ocm_patch.PROBE_STATUS], ocm_patch.REQ_720)
+        self.assertEqual(ec, [0x38, 0x04, 0x80, 0x07])    # 1080x1920, the only size switched from
+        self.assertEqual(x[ocm_patch.SCALER_SENT + 5], 1)
+        self.assertEqual(x.reads, [])                       # E14 reads only inside the wake
+        self.assertEqual((x[0xC034], x[0xC004]), (1, 1))
+        self.assertEqual(int.from_bytes(bytes(x[0xC03C:0xC040]), "little"), 720)    # VID_PKT_SIZE
+        self.assertEqual(int.from_bytes(bytes(x[0xC060:0xC064]), "little"), 1280)   # VID_VACTIVE
+        # timing_recalc nests 6 deep. Stock calls it at this same depth at every power-up:
+        # main 0x3827 lcall video_init (next to 0x382D, the call our loop hook replaces), then 0x2089
+        self.assertLessEqual(st["max_sp"], 0xEF + 10)
+        self.assert_same_as_stock(cpu, 720, 1280)
+        before = len(x.log)
+        self.probe_pass(cpu)                                # done: the next pass does nothing
+        self.assertEqual(len(x.log), before)
+        x[ocm_patch.PROBE_REQUEST] = 0
+        self.probe_pass(cpu)
+        self.assertEqual(x[ocm_patch.PROBE_STATUS], 0)
+        self.assertEqual([x[a] for a in (0x01A0, 0x01A1, 0x01A8, 0x01A9)], ec)
+        self.assertEqual(int.from_bytes(bytes(x[0xC03C:0xC040]), "little"), 1080)
+        self.assert_same_as_stock(cpu, 1080, 1920)
+
+    def test_size_switch_only_asleep_in_a1_with_the_fix_on(self):
+        for kwargs in (dict(asleep=0), dict(state=0xA4), dict(enable=ocm_patch.DISABLED)):
+            with self.subTest(**kwargs):
+                cpu, _ = PanelProbe.probe_machine(self, {}, request=ocm_patch.REQ_720, **kwargs)
+                self.probe_pass(cpu, 2_000_000)
+                self.assertEqual(cpu.xdata[ocm_patch.PROBE_STATUS], 0)
+                self.assertEqual(cpu.xdata[0x01A0], 1080 & 0xFF)
+
+    def test_dsc_and_size_together(self):
+        cpu, _ = self.hook_machine(ocm_patch.REQ_720 | ocm_patch.REQ_DSC)
+        self.probe_pass(cpu)
+        self.assertEqual(cpu.xdata[ocm_patch.PROBE_STATUS], ocm_patch.REQ_720 | ocm_patch.REQ_DSC)
+        self.assertEqual(cpu.xdata[0xC0F0], 1)
+
+    # -- the wake ------------------------------------------------------------
+
+    def wake(self, request, status=0, replies=None):
+        cpu, st = self.machine(instructions_per_tick=400)
+        x = _PanelXdata(0x10000, lambda: st["ticks"], self.REPLIES if replies is None else replies)
+        x[:] = cpu.xdata
+        cpu.xdata = x
+        x[ocm_patch.ASLEEP], x[0xC034] = 1, 1
+        x[ocm_patch.PROBE_REQUEST], x[ocm_patch.PROBE_STATUS] = request, status
+        x.log.clear()
+        cpu.call(self.labels["restart"], 80_000_000)
+        return cpu, st
+
+    def headers(self, cpu):
+        return [v for r, v in self.dsi_writes(cpu) if r == 0x6C]
+
+    def test_no_request_wakes_exactly_like_e11(self):
+        cpu, _ = self.wake(0)
+        ref = Cpu(self.e11 + b"\xff" * (0x10000 - len(self.e11)))
+        ref.sfr[0x81] = 0xEF
+        ref.xdata = _LoggedXdata(0x10000, lambda: 0)
+        ref.xdata[0xC074], ref.xdata[0xC004] = 0x05, 0x01
+        ref.xdata[ocm_patch.ASLEEP], ref.xdata[0xC034] = 1, 1
+        ref.xdata.log.clear()
+        ref.call(self.e11_labels["restart"], 80_000_000)
+        self.assertEqual(self.dsi_writes(cpu), self.dsi_writes(ref))
+        self.assertEqual(cpu.xdata.reads, [])
+        self.assertEqual(cpu.xdata[ocm_patch.PROBE_STATUS], 0)
+
+    def test_commands_come_right_after_the_wakes_48_03(self):
+        for upscale in range(4):
+            for gram in (0, ocm_patch.REQ_GRAM):
+                with self.subTest(upscale=upscale, gram=gram):
+                    request = ocm_patch.REQ_COMMANDS | gram | upscale << ocm_patch.REQ_UPSCALE_SHIFT
+                    cpu, st = self.wake(request)
+                    h = self.headers(cpu)
+                    i = h.index(0x034815)
+                    mode = 0x02 if gram else 0x03
+                    self.assertEqual(h[i + 1:i + 3], [0x48 << 8 | 0x15 | mode << 16,
+                                                      0x42 << 8 | 0x15 | ocm_patch.UPSCALE_PARAMS[upscale] << 16])
+                    self.assertEqual(h[i + 3], 0x695315)            # then the wake goes on: 53 69
+                    self.assertEqual(h[-1], 0x2905)                 # ... to display on
+                    x = cpu.xdata
+                    self.assertEqual(list(x[0x1370:0x1373]), [mode, ocm_patch.UPSCALE_PARAMS[upscale], 0])
+                    self.assertEqual(x[0x1374], 1)
+                    self.assertEqual(x[ocm_patch.PROBE_STATUS], ocm_patch.REQ_COMMANDS)
+                    self.assertEqual(x[ocm_patch.PROBE_REQUEST], request)   # stays: sent at every wake
+                    self.assertEqual(x[0xC034], 0)                  # video mode at the end, as always
+                    self.assertLessEqual(st["max_sp"], 0xEF + 8)
+
+    def test_window_follows_the_output_size(self):
+        for status, (cols, rows), sent in ((0, (1079, 1919), 2), (ocm_patch.REQ_720, (719, 1279), 1)):
+            with self.subTest(status=status):
+                cpu, _ = self.wake(ocm_patch.REQ_COMMANDS | ocm_patch.REQ_WINDOW, status)
+                w = self.dsi_writes(cpu)
+                i = w.index((0x6C, 0x004215))                    # 42 00
+                self.assertEqual(w[i + 1:i + 7], [
+                    (0x70, 0x2A | (cols >> 8) << 24), (0x70, cols & 0xFF), (0x6C, 0x0539),
+                    (0x70, 0x2B | (rows >> 8) << 24), (0x70, rows & 0xFF), (0x6C, 0x0539)])
+                self.assertEqual(w[i + 7], (0x6C, 0x695315))
+                self.assertEqual(cpu.xdata[0x1372], sent)
+
+    def test_reads_inside_the_wake_after_the_commands(self):
+        request = ocm_patch.REQ_READ | ocm_patch.REQ_COMMANDS | 1 << ocm_patch.REQ_UPSCALE_SHIFT
+        cpu, st = self.wake(request, ocm_patch.REQ_720)
+        x = cpu.xdata
+        self.assertEqual(x.reads, [c for c, _ in ocm_patch.SCALER_READS])
+        h = self.headers(cpu)
+        first_read = h.index(0x0137)                         # max return size 1, for 43h
+        self.assertEqual(h[first_read - 1], 0x124215)        # after 42 12
+        self.assertLess(h.index(0x1105), first_read)         # after sleep out
+        expected = b"".join(bytes(self.REPLIES[c])[:n].ljust(n, b"\0") for c, n in ocm_patch.SCALER_READS)
+        self.assertEqual(len(expected), 20)
+        self.assertEqual(bytes(x[0x1340:0x1340 + 20]), expected)
+        self.assertEqual(x[ocm_patch.PROBE_STATUS], ocm_patch.REQ_READ | ocm_patch.REQ_COMMANDS | ocm_patch.REQ_720)
+        self.assertEqual(x[ocm_patch.PROBE_REQUEST], request & ~ocm_patch.REQ_READ)
+        self.assertEqual(h[-1], 0x2905)                       # the wake still finishes
+        self.assertLessEqual(st["max_sp"], 0xEF + 8)          # +2 more from the main loop: +10, as
+                                                               # stock's video_init -> timing_recalc
+
+    def test_reads_alone_and_a_silent_panel(self):
+        cpu, _ = self.wake(ocm_patch.REQ_READ, replies={})
+        x = cpu.xdata
+        self.assertEqual(x.reads, [c for c, _ in ocm_patch.SCALER_READS])
+        self.assertEqual(x[ocm_patch.PROBE_STATUS], len(ocm_patch.SCALER_READS) << 4 | 1)
+        self.assertEqual(self.headers(cpu)[-1], 0x2905)
+        self.assertFalse([v for v in self.headers(cpu) if v & 0xFFFF == 0x4215])   # no commands asked for
+        pulses = [v for _, v in self.dsi_writes(cpu) if _ == 0x04]
+        self.assertEqual(pulses[:2], [0, 1])                 # the host's read state reset after the reads
+
+    def test_dropping_commands_clears_their_status_bit(self):
+        cpu, _ = self.wake(0, ocm_patch.REQ_COMMANDS | ocm_patch.REQ_720)
+        self.assertEqual(cpu.xdata[ocm_patch.PROBE_STATUS], ocm_patch.REQ_720)
+
+    def test_test_record_follows_the_wakes_only_48(self):
+        self.assertEqual(ocm_patch.TEST_AFTER, (0x6C, 0x034815))
+        for order in (False, True):
+            records = ocm_patch.wake_records(True, True, order, True)
+            self.assertEqual(records.count(ocm_patch.TEST_AFTER), 1)
+
+    def test_start_up_clears_the_scaler_area(self):
+        data = bytes(ocm_patch.build(self.stock, panel_restart=True, fast_restart=True, native_brightness=True,
+                                     advertise_oled=True, follow_panel_enable=True, valve_only=True,
+                                     advertise_hbr2=True, panel_scaler=True).data)
+        cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = bytearray(b"\xa5" * 0x10000)
+        cpu.call(data[ocm_patch.INIT_CALL + 1] << 8 | data[ocm_patch.INIT_CALL + 2], 10_000)
+        self.assertEqual(list(cpu.xdata[0x133D:0x137F]), [0] * 0x42)
+        self.assertEqual(cpu.xdata[ocm_patch.RAM_MARK], ocm_patch.RAM_MARK_VALUE)
+        self.assertEqual(cpu.xdata[0x1380], 0xA5)
+        # zones 2-5: 0x300, 0x320, and (E15) 0x340, 0x360 as RAM
+        self.assertEqual([cpu.xdata[a] for a in range(0x3190, 0x31B0, 4)], [0x18, 0, 0x19, 0, 0x1A, 0, 0x1B, 0])
+
+    def test_size_switch_refused_unless_the_table_is_1080x1920(self):
+        cpu, _ = self.hook_machine(ocm_patch.REQ_720 | ocm_patch.REQ_COMMANDS)
+        x = cpu.xdata
+        x[0x01A8] = 0x00                                    # some other height
+        x.log.clear()
+        self.probe_pass(cpu)
+        self.assertEqual(x[ocm_patch.PROBE_STATUS], 0)
+        self.assertEqual(x[ocm_patch.PROBE_REQUEST], ocm_patch.REQ_COMMANDS)   # 720 dropped
+        self.assertEqual(x[0x01A0], 0x38)
+        self.assertEqual(self.dsi_writes(cpu), [])
+
+    def test_nothing_depends_on_0x1340_being_ram(self):
+        """E14 on the Deck: 0x1340-0x137F held nothing, and the wake lost its place.
+        With that memory gone, the wake must still finish exactly as E11's does
+        (plus the test packets), and the size must still go there and back."""
+        class NoRam(_PanelXdata):
+            def __setitem__(s, a, v):
+                if isinstance(a, int) and 0x1340 <= a <= 0x137F:
+                    return
+                super().__setitem__(a, v)
+
+            def __getitem__(s, a):
+                if isinstance(a, int) and 0x1340 <= a <= 0x137F:
+                    return 0
+                return super().__getitem__(a)
+        cpu, _ = self.machine(instructions_per_tick=400)
+        x = NoRam(0x10000, lambda: 0, self.REPLIES)
+        x[:] = cpu.xdata
+        cpu.xdata = x
+        x[ocm_patch.ASLEEP], x[0xC034] = 1, 1
+        x[ocm_patch.PROBE_REQUEST] = 0x5D                   # test 1: read, 48 02, 42 12, 720
+        x[ocm_patch.PROBE_STATUS] = ocm_patch.REQ_720
+        x.log.clear()
+        cpu.call(self.labels["restart"], 80_000_000)
+        h = [v for r, v in self.dsi_writes(cpu) if r == 0x6C]
+        # and with no request at all (E14 lost every wake this way: black after boot and switches)
+        plain, _ = self.machine(instructions_per_tick=400)
+        z = NoRam(0x10000, lambda: 0, {})
+        z[:] = plain.xdata
+        plain.xdata = z
+        z[ocm_patch.ASLEEP], z[0xC034] = 1, 1
+        z.log.clear()
+        plain.call(self.labels["restart"], 80_000_000)
+        ref = Cpu(self.e11 + b"\xff" * (0x10000 - len(self.e11)))
+        ref.sfr[0x81] = 0xEF
+        ref.xdata = _LoggedXdata(0x10000, lambda: 0)
+        ref.xdata[0xC074], ref.xdata[0xC004] = 0x05, 0x01
+        ref.xdata[ocm_patch.ASLEEP], ref.xdata[0xC034] = 1, 1
+        ref.call(self.e11_labels["restart"], 80_000_000)
+        e11 = [v for r, v in self.dsi_writes(ref) if r == 0x6C]
+        self.assertEqual(self.dsi_writes(plain), self.dsi_writes(ref))   # exactly E11's wake
+        i = e11.index(0x034815) + 1
+        ours = [v for v in h if v & 0xFF not in (0x37, 0x06)]
+        self.assertEqual(ours, e11[:i] + [0x024815, 0x124215] + e11[i:])
+        self.assertEqual(x[0xC034], 0)
+        # the size switch, there and back, with nothing kept in that memory
+        cpu, _ = PanelProbe.probe_machine(self, {}, request=ocm_patch.REQ_720)
+        y = NoRam(0x10000, lambda: 0, {})
+        y[:] = cpu.xdata
+        cpu.xdata = y
+        self.probe_pass(cpu)
+        self.assertEqual([y[a] for a in (0x01A0, 0x01A1, 0x01A8, 0x01A9)], [0xD0, 0x02, 0x00, 0x05])
+        y[ocm_patch.PROBE_REQUEST] = 0
+        self.probe_pass(cpu)
+        self.assertEqual([y[a] for a in (0x01A0, 0x01A1, 0x01A8, 0x01A9)], [0x38, 0x04, 0x80, 0x07])
+        self.assert_same_as_stock(cpu, 1080, 1920)
+
+    def test_e13_e11_and_e9_unchanged(self):
+        common = dict(panel_restart=True, fast_restart=True, native_brightness=True, advertise_oled=True,
+                      follow_panel_enable=True, valve_only=True)
+        e13 = ocm_patch.build(self.stock, version_build=0xED, advertise_hbr2=True, panel_probe=True, **common).data
+        self.assertEqual(hashlib.sha256(bytes(e13)).hexdigest()[:8], "6aaf28f5")
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, panel_scaler=True, **common)          # needs E11's caps
+
+
 class DphyExperiments(unittest.TestCase):
     """--stop-wait / --clock-noncontinuous: run the real DSI set-up (0x0103)
     and DSI reset (0x2AF3) on the emulator and check what they write."""

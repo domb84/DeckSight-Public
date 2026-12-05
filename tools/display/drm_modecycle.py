@@ -53,6 +53,12 @@ import greencast_repro as repro  # noqa: E402
 # Mode timings are taken from the gamescope DeckSight.lua that is actually
 # installed, so modesets match Game Mode exactly (see load_lua).
 H_ACTIVE, V_ACTIVE = 1080, 1920
+SIZES = {"1080x1920": (1080, 1920), "720x1280": (720, 1280)}
+BRIDGE_H_BLANK = 161             # the EC table's HFP 136 + HSYNC 1 + HBP 24: the bridge's DSI line
+SCALER_REQUEST = 0x33E           # E15 (decksight-panel-probe.py): bit 3 = 720x1280 output
+SCALER_720, SCALER_COMMANDS, SCALER_DSC = 0x08, 0x04, 0x02
+SCALER_TEST_BITS = 0x08 | 0x30 | 0x40 | 0x80   # 720, a 42 parameter, 48 02, 2A/2B: anything not normal
+BRIDGE_LIMIT_KHZ = 200000      # 199.6 MHz worked (90 Hz); 210.6 MHz garbled the panel (2026-12-05)
 EDID_H_TIMINGS, EDID_V_TIMINGS = (32, 8, 100), (8, 2, 26)   # KWin's 143.18 MHz mode
 H_FP, H_SYNC, H_BP = 48, 32, 80
 V_FP, V_SYNC, V_BP = 3, 14, 61
@@ -154,7 +160,7 @@ def make_mode(hz):
     m.vrefresh = hz
     m.flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC
     m.type = DRM_MODE_TYPE_USERDEF
-    m.name = b"1080x1920"
+    m.name = f"{H_ACTIVE}x{V_ACTIVE}".encode()
     return m
 
 
@@ -214,7 +220,9 @@ class DumbFB:
 
     BANDS = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255), (128, 128, 128)]
 
-    def __init__(self, fd, w, h):
+    def __init__(self, fd, w, h, marks=False):
+        """marks: also a white frame (8 px) on all four edges and a centre cross,
+        so a cropped, shifted or scaled picture shows (the 720x1280 test)."""
         self.fd = fd
         req = bytearray(struct.pack("<IIIIIIQ", h, w, 32, 0, 0, 0, 0))
         fcntl.ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, req)
@@ -232,7 +240,17 @@ class DumbFB:
             r, g, b = self.BANDS[min(y // band_h, len(self.BANDS) - 1)]
             if y % band_h == 0:
                 row = bytes([b, g, r, 0]) * w + bytes(pitch - 4 * w)
-            buf[y * pitch:(y + 1) * pitch] = row
+            line = row
+            if marks:
+                white, edge = b"\xff\xff\xff\x00", 8
+                if y < edge or y >= h - edge or abs(y - h // 2) < 4:
+                    line = white * w + bytes(pitch - 4 * w)
+                else:
+                    line = bytearray(row)
+                    for x0 in (0, w - edge, w // 2 - 4):
+                        line[4 * x0:4 * (x0 + 8)] = white * 8
+                    line = bytes(line)
+            buf[y * pitch:(y + 1) * pitch] = line
         buf.close()
 
     def destroy(self):
@@ -490,7 +508,13 @@ def main():
                     help="while each mode is active, run the read-only tools/decksight-link-check.py "
                          "(saved to ~/decksight-dsc/, labelled with the rate) before asking for a label")
     ap.add_argument("--link-check-extra", action="store_true",
-                    help="with --link-check: pass --extra (also the bridge's DSC block and PLL page)")
+                    help="like --link-check, and pass --extra (also the bridge's DSC block and PLL page)")
+    ap.add_argument("--allow-over-limit", action="store_true",
+                    help=f"allow modes above the bridge's ~{BRIDGE_LIMIT_KHZ // 1000} MHz pixel clock "
+                         "(they can leave the panel green or black until a sleep and wake)")
+    ap.add_argument("--size", choices=tuple(SIZES), default="1080x1920",
+                    help="720x1280: the E15 upscaler test. Needs `decksight-panel-probe.py request --size 720 ...` "
+                         "first; puts the bridge back to full size (48 03, scaler off) before the desktop returns")
     ap.add_argument("--dry-run", action="store_true", help="show connector, modes and plan only")
     ap.add_argument("--log")
     a = ap.parse_args()
@@ -500,10 +524,15 @@ def main():
         STDIN_MAP["f"] = "cleared"
         Console.LEGEND = Console.LEGEND.replace(
             "  QUIT:", "  F/Left = fault appeared but cleared\r\n  QUIT:")
+    global H_ACTIVE, V_ACTIVE
+    H_ACTIVE, V_ACTIVE = SIZES[a.size]
+    small = a.size != "1080x1920"
+    if a.same_mode and small:
+        ap.error("--same-mode uses the EDID's 1080x1920 mode; don't combine it with --size")
     if a.same_mode and (a.rates or a.h_timings or a.v_timings or a.max_rate_step):
         ap.error("--same-mode sets its own timing; don't combine it with rate or timing options")
-    if a.link_check_extra and not a.link_check:
-        ap.error("--link-check-extra needs --link-check")
+    if a.link_check_extra:
+        a.link_check = True              # --link-check-extra implies --link-check
     if a.restart != "video" and not a.host_reset:
         ap.error("--restart panel needs --host-reset on-bad or always")
     if a.off_seconds < 0:
@@ -515,6 +544,12 @@ def main():
         H_FP, H_SYNC, H_BP = a.h_timings
     if a.v_timings is not None:
         V_FP, V_SYNC, V_BP = a.v_timings
+    if small and a.h_timings is None:
+        # keep the script's front porch and sync; the back porch makes the line as long as the
+        # bridge's DSI line (720 + 161 = 881), like the 1080 modes (1240 vs 1241)
+        H_BP = BRIDGE_H_BLANK - H_FP - H_SYNC
+    if small and not a.rates:
+        a.rates = [60]                   # a test: one plain rate unless asked for more
     a.rates = a.rates or lua_rates
     a.rates = sorted(set(a.rates))
     if any(value < 1 for value in (H_FP, H_SYNC, H_BP, V_FP, V_SYNC, V_BP)):
@@ -536,6 +571,13 @@ def main():
         m = make_mode(hz)
         print(f"  {hz:3d} Hz: {m.clock / 1000:.2f} MHz  {m.hdisplay} {m.hsync_start} {m.hsync_end} {m.htotal}"
               f"  {m.vdisplay} {m.vsync_start} {m.vsync_end} {m.vtotal}")
+    over = [hz for hz in a.rates if make_mode(hz).clock > BRIDGE_LIMIT_KHZ]
+    if over and not a.allow_over_limit:
+        sys.exit(f"refusing: {', '.join(f'{hz} Hz' for hz in over)} would need more than "
+                 f"{BRIDGE_LIMIT_KHZ / 1000:g} MHz, over the bridge's pixel-clock limit. On 2026-12-05 "
+                 "85 Hz at 210.6 MHz left the panel green, then black until a sleep and wake. Use "
+                 "shorter blanking (e.g. --h-timings 8 16 16 --v-timings 3 14 43), or "
+                 "--allow-over-limit if you really mean it.")
     if a.dry_run:
         fd = os.open("/dev/dri/card0", os.O_RDWR)
         conn, crtc, native = find_edp(fd)
@@ -545,6 +587,21 @@ def main():
         return
     if os.getuid() != 0:
         sys.exit("run as root (sudo)")
+    scaler_aux = None
+    try:                                 # an E15 panel test asked for? (DPCD 0x33E, AUX-readable)
+        brightness = load_tool("decksight-brightness")
+        scaler_aux = brightness.Aux(brightness.find_aux())
+        request = scaler_aux.read(SCALER_REQUEST, 1)[0]
+    except Exception:
+        scaler_aux, request = None, 0
+    if scaler_aux is not None and not (small or request & SCALER_COMMANDS and request & SCALER_TEST_BITS):
+        scaler_aux.close()
+        scaler_aux = None                # nothing to put back afterwards
+    if small:
+        if scaler_aux is None or not request & SCALER_720:
+            sys.exit("--size 720x1280 needs the E15 bridge firmware and the 720 request first, e.g.\n"
+                     "  sudo python3 tools/decksight-panel-probe.py request --size 720 --gram on --scaler 12 --read\n"
+                     f"(DPCD {SCALER_REQUEST:#x} is {request:#04x}: no 720x1280 asked for)")
     if not os.environ.get("DECKSIGHT_INHIBITED"):
         # Suspending while we hold DRM master hung the Deck on resume. Block sleep and
         # let logind ignore the power key, which this tool then uses as "quit".
@@ -598,7 +655,7 @@ def main():
         conn_id, crtc_id, _ = find_edp(fd)
         saved_p = drm.drmModeGetCrtc(fd, crtc_id)
         saved = saved_p.contents if saved_p else None
-        fb = DumbFB(fd, H_ACTIVE, V_ACTIVE)
+        fb = DumbFB(fd, H_ACTIVE, V_ACTIVE, marks=small)
         conn = u32(conn_id)
         current = previous = None
         for i in range(1, a.n + 1):
@@ -606,9 +663,12 @@ def main():
             before = repro.snapshot(dev)
             t0 = time.time()
             transition = transition_rates(current, hz, a.rates, a.max_rate_step)
-            if a.same_mode:
+            if a.same_mode or small:
                 # Setting an identical mode again can be skipped by the kernel,
-                # so turn the output off first. Nothing else changes.
+                # so turn the output off first. Nothing else changes. For --size
+                # 720x1280 too: a mode change alone doesn't make the driver switch
+                # the panel off (E14 on the Deck), and the bridge only applies its
+                # size and panel commands at a sleep and wake.
                 if drm.drmModeSetCrtc(fd, crtc_id, 0, 0, 0, None, 0, None):
                     raise OSError(ctypes.get_errno(), "could not turn the eDP output off")
                 time.sleep(a.off_seconds)
@@ -703,8 +763,21 @@ def main():
     finally:
         if console is not None:
             console.close()
+        if scaler_aux is not None:
+            # full size, 48 03 and the scaler off at the restore's wake; DSC as it was
+            try:
+                request = scaler_aux.read(SCALER_REQUEST, 1)[0]
+                scaler_aux.write(SCALER_REQUEST, bytes([request & SCALER_DSC | SCALER_COMMANDS]))
+                print(f"bridge request {request:#04x} -> {request & SCALER_DSC | SCALER_COMMANDS:#04x}: "
+                      "full size, 48 03, 42 00 at the next wake")
+            except OSError as error:
+                print(f"could not put the bridge request back ({error}): suspend and resume to reset the "
+                      "bridge and panel")
         if fd is not None:
             if saved is not None and saved.mode_valid:
+                if scaler_aux is not None:       # off first, so the restore is a sleep and wake too
+                    drm.drmModeSetCrtc(fd, crtc_id, 0, 0, 0, None, 0, None)
+                    time.sleep(a.off_seconds)
                 drm.drmModeSetCrtc(fd, crtc_id, saved.buffer_id, saved.x, saved.y,
                                    ctypes.byref(u32(conn_id)), 1, ctypes.byref(saved.mode))
             if fb is not None:

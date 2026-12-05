@@ -123,8 +123,10 @@ FLASH_LIMIT = 0x10000
 CRC_OFFSET = OCM_SIZE - 4
 VERSION_OFFSET = 0x100
 SERVICES = ("decksight-brightnessctrl.service", "decksight-panel.service")
-NATIVE_BRIGHTNESS_BUILDS = (0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB)      # images built with --native-brightness
+NATIVE_BRIGHTNESS_BUILDS = (0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF)   # images built with --native-brightness
 HBR2_BUILD = 0xEB                   # Fix v3: eDP advertised as 2 x 5.4 Gbps; needs the 40-90 Hz Lua
+PROBE_BUILDS = (0xEC, 0xED, 0xEE, 0xEF)   # E12-E15 tests: Fix v3 + panel reads and a DSC switch on request (E14/E15: + upscaler test)
+BROKEN_BUILDS = {0xEE: "E14 loses the end of every wake (black screen after boot and switches): use E15 (0xef)"}
 STOCK_IMAGE = "/home/deck/Dev/rea-work/bios/ocm_stock.bin"   # extracted from the BIOS (developer copy)
 STOCK_SHA256 = "ee18a7cee281ffc31587f989445ad49b16579b64a6519a5c625a39b293aba9cf"   # stock OCM v1.06.04
 SECONDS_PER_OP = 77.5 / (1024 * 14)   # measured: full dump, 14 mailbox ops per chunk
@@ -821,7 +823,9 @@ def run_write(image, simulate_from=None, recovery=False):
               "(see BRIDGE-FIX.md step 1).")
     else:
         print("If brightness control isn't running afterwards: sudo systemctl enable --now decksight-brightnessctrl")
-    if image[0x102] == HBR2_BUILD:
+    if image[0x102] in PROBE_BUILDS:
+        print("E12-E15 test build: Fix v3, plus tools/decksight-panel-probe.py (nothing changes until it is used).")
+    if image[0x102] in (HBR2_BUILD, *PROBE_BUILDS):
         print("For 81-90 Hz in Game Mode: cp Gamescope/DeckSight.lua ~/.config/gamescope/scripts/DeckSight.lua")
     print("Fix v1-v3 don't need decksight-panel. To remove it: sudo bash tools/install-panel-service.sh uninstall")
     print("(Only the stock bridge firmware needs it, for the older software fix.)")
@@ -833,6 +837,8 @@ def cmd_write(args):
     problems = check_image(image)
     if problems:
         sys.exit("Refusing: " + "; ".join(problems))
+    if image[0x102] in BROKEN_BUILDS and not args.simulate:
+        sys.exit(f"Refusing: build {image[0x102]:#04x}: {BROKEN_BUILDS[image[0x102]]}")
     if args.simulate:
         start = read_file(args.simulate_from) if args.simulate_from else bytes(
             random.Random(1).randrange(256) for _ in range(OCM_SIZE))

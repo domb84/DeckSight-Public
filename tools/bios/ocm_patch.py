@@ -89,6 +89,15 @@ Experiments (D-PHY settings where r04 differs from the Linux driver):
                       at every bridge power-up (2 lanes x 2.7 Gbps) is put
                       back to 2 lanes x 5.4 Gbps in the main loop, so the
                       driver can send 8 bpc at 80 Hz. DPCD 0x33D counts it.
+  --panel-probe       with --advertise-hbr2 (E12): test switches, nothing
+                      happens until asked. Write DPCD 0x33E (bit 0 = read the
+                      panel's standard DCS registers, bit 1 = DSC output
+                      wanted); at the next wake (video back, panel still
+                      asleep) the bridge does it before waking the panel.
+                      DPCD 0x33F: bit 0 reads done, bit 1 DSC on, bits 4-7
+                      short replies. Replies at 0x1340-0x1359 and byte counts
+                      at 0x1360-0x136F (mailbox page 0x13). DSC on is not
+                      told to the panel: expect a broken picture until off.
   --bridge-start      --valve-only, and the bridge owns the panel start-up, as
                       on Galileo: at the first video start after power-up the
                       DSI host is held off (PWR_UP = 0), so the EC's start-up
@@ -311,6 +320,57 @@ HOLD_MS = 2000                    # state A7: held this long with no "video stab
 LINK_CAPS = 0x1001                # DPCD 0x001 MAX_LINK_RATE, 0x002 MAX_LANE_COUNT
 HBR2_CAPS = (0x14, 0xC2)          # 5.4 Gbps; enhanced framing + TPS3 + 2 lanes
 CAPS_FIXES = 0x133D               # 8-bit counter: times the caps were put back (DPCD 0x33D)
+# --panel-probe (E12): on request, at the next wake (video started, panel still
+# asleep, before the wake is sent), read the panel's standard DCS registers
+# and/or switch the bridge's DSC output. Request and status are AUX-writable
+# DPCD (zone 3); the results are past the zones, read them through the mailbox.
+PROBE_REQUEST = 0x133E            # DPCD 0x33E: bit 0 = read the panel, bit 1 = DSC output wanted
+PROBE_STATUS = 0x133F             # DPCD 0x33F: bit 0 = reads done, bit 1 = DSC output on,
+                                  # bits 4-7 = commands the status bit never showed a reply for
+PROBE_DATA = 0x1340               # the replies, in PROBE_READS order, each in a slot of its size
+PROBE_BASELINE = 0x135A           # E13: 0xC070-0xC073 as read just before the first command
+PROBE_COUNTS = 0x1360             # E13: FIFO words the status bit showed as arrived, per command
+PROBE_CLEAR_BYTES = 0x30          # 0x1340-0x136F
+# Standard (MIPI DCS) reads only, nothing manufacturer-specific: display ID,
+# ID1-3, DDB start (supplier/model/revision), power/address/pixel/image/signal
+# modes, self-diagnostic, DSI error count, compression mode, brightness,
+# control display, CABC.
+PROBE_READS = ((0x04, 3), (0xDA, 1), (0xDB, 1), (0xDC, 1), (0xA1, 8), (0x0A, 1), (0x0B, 1), (0x0C, 1),
+               (0x0D, 1), (0x0E, 1), (0x0F, 1), (0x05, 1), (0x03, 1), (0x52, 2), (0x54, 1), (0x56, 1))
+READ_TICKS = 34                   # Galileo 0x41B3: up to 0x22 polls, one per ms, then it reads the
+                                  # word anyway. E12 skipped the read on a timeout and got nothing:
+                                  # on the Deck the "read FIFO empty" bit stayed set (E13 reads anyway)
+GEN_PLD_DATA = 0x70               # generic payload FIFO (read side), one 32-bit word per pop
+PLD_R_EMPTY = 4                   # CMD_PKT_STATUS bit: read payload FIFO empty
+EC_INFO1, DSC_FLAG = 0x01B1, 0x02  # EC panel table byte 0xB1, bit 1 = DSC
+DSC_IRAM = (0x9A, 0x9D)           # f_0666 sets both to 2 with the DSC flag, 1 without (emulated)
+DSI_SETUP, TIMING_RECALC = 0x0103, 0x213F
+DSI_DSC = 0xF0                    # bridge DSI register: dsi_setup writes 1 with DSC, nothing without
+# --panel-scaler (E14): the panel's upscaler test (ICNA3512 datasheet: 42h WRUPSCM,
+# 48h WRDSIM). Same request/status bytes; reads move into the wake, after sleep out.
+REQ_READ, REQ_DSC, REQ_COMMANDS, REQ_720 = 0x01, 0x02, 0x04, 0x08
+REQ_UPSCALE_SHIFT = 4             # bits 4-5: which 42h parameter (UPSCALE_PARAMS)
+REQ_GRAM, REQ_WINDOW = 0x40, 0x80 # 48 02 (video through GRAM) instead of 48 03; send 2A/2B
+UPSCALE_PARAMS = (0x00, 0x12, 0x11, 0x10)   # off; on + mode 2 / 1 / 0 (the two tables disagree)
+DSI_MODE_BYPASS, DSI_MODE_GRAM = 0x03, 0x02
+TABLE_LOAD, DPHY_TIMING = 0x0666, 0x3712   # f_0666; f_3712 when 0x01:B1 bit 6 (stock 0x2078)
+TEST_RECORD = 0xAC                # wake-table record: the requested commands, then the reads
+TEST_AFTER = (GEN_HDR, 0x48 << 8 | 0x15 | DSI_MODE_BYPASS << 16)   # right after the wake's own 48 03
+SCALER_READS = ((0x43, 1), (0x49, 1), (0x0A, 1), (0x0B, 1), (0x0C, 1), (0x0D, 1), (0x0E, 1), (0x0F, 1),
+                (0x05, 1), (0x54, 1), (0x56, 2), (0x52, 2), (0x45, 3), (0x04, 3))
+SCALER_SENT = 0x1370              # 48 parameter, 42 parameter, window (0 none, 1 720, 2 1080),
+                                  # CMD_PKT_STATUS after them, wakes with commands, size switches
+# E14 on the Deck: 0x1340-0x137F hold nothing (writes lost, reads 0) - only the DPCD
+# blocks a zone maps (0x3180 + 8n = block >> 5) are RAM. E14 kept the wake's table
+# pointer there and lost the rest of the wake. E15: nothing the code depends on lives
+# there; zones 4-5 map 0x340 and 0x360 (Galileo maps 0x360 with zone 4), only for
+# the results, and RAM_MARK shows whether that worked.
+SCALER_ZONES = ((0x31A0, 0x340 >> 5), (0x31A4, 0), (0x31A8, 0x360 >> 5), (0x31AC, 0))
+RAM_MARK, RAM_MARK_VALUE = 0x137F, 0x5A
+FULL_SIZE = (1080, 1920)          # the EC's table on this Deck; the only size switched from/to
+SCALER_CLEAR_BYTES = 0x3F         # 0x1340-0x137E, then RAM_MARK
+SMALL_SIZE = (720, 1280)
+WINDOWS = {720: (719, 1279), 1080: (1079, 1919)}   # 2A/2B end column/page
 DISPLAY_OFF_TICKS = 20            # display off -> sleep in (r04 waits 64 ms; fix4 20)
 FOLLOW_MS = 1000                  # state A5: panel enabled this long (1130 ms) with no new "video
                                   # stable". On the Deck it came up to about 635 ms after enable
@@ -572,7 +632,8 @@ def _brightness_asm(gamma=None):
 
 
 def patch_brightness_init(image: Image, advertise: bool, follow=False, sleep=False, wake=False,
-                          wake_order="A", linux=False, valve=False, only=False, start=False, hbr2=False):
+                          wake_order="A", linux=False, valve=False, only=False, start=False, hbr2=False,
+                          probe=False, scaler=False):
     """At video_init, before the EC is waited for and so before HPD rises:
     open DPCD 0x300-0x33F to the host (stock refuses AUX writes there), clear
     the backlight registers (RAM contents are unknown at power-up) and, if
@@ -608,6 +669,19 @@ def patch_brightness_init(image: Image, advertise: bool, follow=False, sleep=Fal
                 mov   dptr, #{CAPS_FIXES:#06x}
                 clr   a
                 movx  @dptr, a"""
+        if probe:                 # no request, nothing done, no results (0x133E-0x136F, E14 -0x137F)
+            enable += f"""
+                mov   dptr, #{PROBE_REQUEST:#06x}
+                mov   r7, #{(SCALER_CLEAR_BYTES if scaler else PROBE_CLEAR_BYTES) + 2}
+                clr   a
+    pr_clear:   movx  @dptr, a
+                inc   dptr
+                djnz  r7, pr_clear"""
+            if scaler:            # proof that the zones made 0x340-0x37F RAM
+                enable += f"""
+                mov   dptr, #{RAM_MARK:#06x}
+                mov   a, #{RAM_MARK_VALUE:#04x}
+                movx  @dptr, a"""
         if start:                 # hold the host off at the first video start (the EC's)
             enable += f"""
                 mov   dptr, #{HOLD:#06x}
@@ -616,7 +690,7 @@ def patch_brightness_init(image: Image, advertise: bool, follow=False, sleep=Fal
     zones = "".join(f"""
                 mov   dptr, #{address:#06x}
                 mov   a, #{value:#04x}
-                movx  @dptr, a""" for address, value in DPCD_ZONES)
+                movx  @dptr, a""" for address, value in DPCD_ZONES + (SCALER_ZONES if scaler else ()))
     labels = image.place(f"""
     bl_init:{zones}
                 mov   dptr, #{BL_LEVEL:#06x}
@@ -954,8 +1028,452 @@ def wake_records(fast=False, brightness=False, link_reset=True, linux=False):
     return wake[:reset] + [(MODE_CFG, 0)] + wake[reset + 4:]
 
 
+def _dsi_write32(register, value):
+    lines = [f"                mov   dptr, #{DSI_PAGE << 8 | register:#06x}"]
+    for i in range(4):
+        byte = value >> (8 * i) & 0xFF
+        if i:
+            lines.append("                inc   dptr")
+        lines.append("                clr   a" if byte == 0 else f"                mov   a, #{byte:#04x}")
+        lines.append("                movx  @dptr, a")
+    return "\n".join(lines)
+
+
+def _panel_probe(source, scaler=False):
+    """--panel-probe (E12): runs from the main loop while the panel is asleep,
+    the video is back (state A1) and the wake has not been sent. Jumped to, not
+    called, so the reads stay at the restart's stack depth (loop hook + 4)."""
+    old = f"""    sm_state:   mov   dptr, #{STATE:#06x}"""
+    if source.count(old) != 1:
+        raise PatchError("state machine start not found")
+    source = source.replace(old, f"""    sm_state:   mov   dptr, #{ASLEEP:#06x}       ; E12: asleep, video back, wake not sent yet
+                movx  a, @dptr
+                jz    sm_go
+                mov   dptr, #{STATE:#06x}
+                movx  a, @dptr
+                cjne  a, #0xa1, sm_go
+                mov   dptr, #{ENABLE:#06x}
+                movx  a, @dptr
+                xrl   a, #{DISABLED:#04x}
+                jz    sm_go
+                ljmp  probe
+    sm_go:      mov   dptr, #{STATE:#06x}""")
+    status = f"{DSI_PAGE << 8 | CMD_PKT_STATUS:#06x}"
+    table = "\n".join(f"    db {cmd:#04x}, {n}" for cmd, n in (SCALER_READS if scaler else PROBE_READS))
+    text = f"""
+    ; DSC output switch: the EC table's flag, the two IRAM copies f_0666 makes of
+    ; it, then the stock DSI set-up, timing and host reset, as at a video start
+    probe:      mov   dptr, #{PROBE_REQUEST:#06x}
+                movx  a, @dptr
+                mov   r2, a
+                mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                xrl   a, r2
+                jnb   acc.1, pb_reads
+                mov   dptr, #{EC_INFO1:#06x}
+                movx  a, @dptr
+                anl   a, #{~DSC_FLAG & 0xFF:#04x}
+                mov   r3, #0x01
+                xch   a, r2
+                jnb   acc.1, pb_dsc
+                mov   a, r2
+                orl   a, #{DSC_FLAG:#04x}
+                mov   r2, a
+                mov   r3, #0x02
+    pb_dsc:     mov   a, r2
+                movx  @dptr, a
+                mov   a, r3                     ; upper IRAM: indirect only (direct = SFRs)
+                mov   r0, #{DSC_IRAM[0]:#04x}
+                mov   @r0, a
+                mov   r0, #{DSC_IRAM[1]:#04x}
+                mov   @r0, a
+{_dsi_write32(DSI_DSC, 0)}
+                lcall {DSI_SETUP:#06x}
+                lcall {TIMING_RECALC:#06x}
+                lcall {DSI_HOST_RESET:#06x}
+{_dsi_write32(MODE_CFG, 1)}
+                mov   dptr, #{EC_INFO1:#06x}
+                movx  a, @dptr
+                anl   a, #{DSC_FLAG:#04x}
+                mov   r2, a
+                mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                anl   a, #{~DSC_FLAG & 0xFF:#04x}
+                orl   a, r2
+                movx  @dptr, a
+    pb_reads:   mov   dptr, #{PROBE_REQUEST:#06x}
+                movx  a, @dptr
+                jb    acc.0, pb_read
+                ljmp  sm_go
+    pb_read:
+{_dsi_write32(MODE_CFG, 1)}
+                lcall wait_tick
+                mov   r7, #{GEN_PLD_DATA:#04x}          ; the data register before any read
+                mov   r5, #{PROBE_BASELINE & 0xFF:#04x}
+    pb_base:    mov   dph, #{DSI_PAGE:#04x}
+                mov   dpl, r7
+                movx  a, @dptr
+                mov   dph, #{PROBE_BASELINE >> 8:#04x}
+                mov   dpl, r5
+                movx  @dptr, a
+                inc   r5
+                inc   r7
+                cjne  r7, #{GEN_PLD_DATA + 4:#04x}, pb_base
+                mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                anl   a, #{DSC_FLAG:#04x}
+                movx  @dptr, a
+                mov   r4, #0
+                mov   r5, #{PROBE_DATA & 0xFF:#04x}
+    pb_next:    lcall pr_read
+                inc   r4
+                cjne  r4, #{len(PROBE_READS)}, pb_next
+                lcall pr_drain
+                mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                anl   a, #0xf0
+                jz    pb_done
+{_dsi_write32(PWR_UP, 0)}
+{_dsi_write32(PWR_UP, 1)}
+    pb_done:    mov   dptr, #{PROBE_REQUEST:#06x}
+                movx  a, @dptr
+                anl   a, #0xfe
+                movx  @dptr, a
+                mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                orl   a, #0x01
+                movx  @dptr, a
+                ljmp  sm_go
+
+    ; DCS read of command PROBE_READS[R4] into 0x13:R5 (R5 advances by its
+    ; size), as Galileo 0x41B3: maximum return size, the read, then one FIFO
+    ; word (4 bytes, 0xC070-0xC073) per pop. Keeps R0 R2 R3 R4 R5 across waits.
+    pr_read:    lcall pr_drain
+                mov   a, r4
+                rl    a
+                mov   r2, a
+                mov   dptr, #probe_reads
+                movc  a, @a+dptr
+                mov   r6, a
+                mov   a, r2
+                inc   a
+                movc  a, @a+dptr
+                mov   r3, a
+                mov   dptr, #{DSI_PAGE << 8 | GEN_HDR:#06x}
+                mov   a, #0x37
+                movx  @dptr, a
+                inc   dptr
+                mov   a, r3
+                movx  @dptr, a
+                inc   dptr
+                clr   a
+                movx  @dptr, a
+                inc   dptr
+                movx  @dptr, a
+                mov   dptr, #{DSI_PAGE << 8 | GEN_HDR:#06x}
+                mov   a, #0x06
+                movx  @dptr, a
+                inc   dptr
+                mov   a, r6
+                movx  @dptr, a
+                inc   dptr
+                clr   a
+                movx  @dptr, a
+                inc   dptr
+                movx  @dptr, a
+                mov   r2, #0
+                lcall pr_cnt_ptr                    ; words the status bit showed: none yet
+                clr   a
+                movx  @dptr, a
+    pr_wait:    mov   r0, #{READ_TICKS}
+    pr_poll:    mov   dptr, #{status}
+                movx  a, @dptr
+                jnb   acc.{PLD_R_EMPTY}, pr_seen
+                lcall wait_tick
+                djnz  r0, pr_poll
+                sjmp  pr_word                       ; Galileo: read the word anyway
+    pr_seen:    lcall pr_cnt_ptr
+                movx  a, @dptr
+                inc   a
+                movx  @dptr, a
+    pr_word:    mov   r7, #{GEN_PLD_DATA:#04x}
+    pr_byte:    mov   dph, #{DSI_PAGE:#04x}
+                mov   dpl, r7
+                movx  a, @dptr
+                mov   r6, a
+                mov   a, r2
+                clr   c
+                subb  a, r3
+                jnc   pr_skip
+                mov   dph, #{PROBE_DATA >> 8:#04x}
+                mov   dpl, r5
+                mov   a, r6
+                movx  @dptr, a
+                inc   r5
+                inc   r2
+    pr_skip:    inc   r7
+                cjne  r7, #{GEN_PLD_DATA + 4:#04x}, pr_byte
+                mov   a, r2
+                clr   c
+                subb  a, r3
+                jc    pr_wait
+                lcall pr_cnt_ptr
+                movx  a, @dptr
+                jnz   pr_full
+                mov   dptr, #{PROBE_STATUS:#06x}        ; the status bit never showed data
+                movx  a, @dptr
+                add   a, #0x10
+                jc    pr_full
+                movx  @dptr, a
+    pr_full:    ret
+    pr_cnt_ptr: mov   a, #{PROBE_COUNTS & 0xFF:#04x}
+                add   a, r4
+                mov   dpl, a
+                mov   dph, #{PROBE_COUNTS >> 8:#04x}
+                ret
+
+    ; throw away anything left in the read FIFO (at most 8 words)
+    pr_drain:   mov   r1, #8
+    pd_loop:    mov   dptr, #{status}
+                movx  a, @dptr
+                jb    acc.{PLD_R_EMPTY}, pd_done
+                mov   dptr, #{DSI_PAGE << 8 | GEN_PLD_DATA:#06x}
+                movx  a, @dptr
+                inc   dptr
+                movx  a, @dptr
+                inc   dptr
+                movx  a, @dptr
+                inc   dptr
+                movx  a, @dptr
+                djnz  r1, pd_loop
+    pd_done:    ret
+
+probe_reads:
+{table}
+"""
+    if not scaler:
+        return source + text
+    first, last = "    pb_reads:   mov", "    ; DCS read of command PROBE_READS[R4]"
+    if text.count(first) != 1 or text.count(last) != 1:
+        raise PatchError("probe reads not found")
+    return source + text[:text.index(first)] + _scaler_asm() + text[text.index(last):]
+
+
+def _window_asm(width):
+    """DCS long writes 2A (column) and 2B (page): start 0, end WINDOWS[width]."""
+    lines = []
+    for cmd, end in zip((0x2A, 0x2B), WINDOWS[width]):
+        lines += [_dsi_write32(GEN_PLD_DATA, cmd | (end >> 8) << 24), _dsi_write32(GEN_PLD_DATA, end & 0xFF),
+                  _dsi_write32(GEN_HDR, 0x39 | 5 << 8), "                lcall tc_wait"]
+    return "\n".join(lines)
+
+
+def _scaler_asm():
+    """--panel-scaler (E14). In the asleep-A1 hook (after E12's DSC switch):
+    switch the bridge's output between the EC's size and 720x1280 the stock
+    way (the EC table, then what the stock firmware runs when the EC writes
+    it, at 0x2078: f_0666, f_3712, timing, DSI set-up; then a host reset). In the
+    wake (TEST_RECORD, right after its 48 03, 120 ms after sleep out, still
+    command mode): the requested 48/42 (and 2A/2B), then the reads. Only these
+    four datasheet user commands are ever sent; the reads are standard ones
+    plus 43h/49h (read back 42h/48h)."""
+    def size_bytes(w, h):
+        return ((0x01A0, w & 0xFF), (0x01A1, w >> 8), (0x01A8, h & 0xFF), (0x01A9, h >> 8))
+    # only from exactly the full size (so going back can write constants: nothing saved)
+    check = "".join(f"""
+                mov   dptr, #{address:#06x}
+                movx  a, @dptr
+                cjne  a, #{value:#04x}, pb_refuse""" for address, value in size_bytes(*FULL_SIZE))
+    write = lambda size: "".join(f"""
+                mov   dptr, #{address:#06x}
+                mov   a, #{value:#04x}
+                movx  @dptr, a""" for address, value in size_bytes(*size))
+    save, restore = check + write(SMALL_SIZE), write(FULL_SIZE)
+    status = f"{DSI_PAGE << 8 | CMD_PKT_STATUS:#06x}"
+    params = ", ".join(f"{p:#04x}" for p in UPSCALE_PARAMS)
+    return f"""
+    ; E14: the output size, when the request differs from what is running
+    pb_reads:   mov   dptr, #{PROBE_REQUEST:#06x}
+                movx  a, @dptr
+                mov   r2, a
+                mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                xrl   a, r2
+                jb    acc.3, pb_size
+                ljmp  sm_go
+    pb_size:    mov   a, r2
+                jb    acc.3, pb_small
+                ljmp  pb_ec
+    pb_small:{save}
+                sjmp  pb_apply
+    pb_refuse:  mov   dptr, #{PROBE_REQUEST:#06x}       ; not the full size: drop the request
+                movx  a, @dptr
+                anl   a, #{~REQ_720 & 0xFF:#04x}
+                movx  @dptr, a
+                ljmp  sm_go
+    pb_ec:{restore}
+    pb_apply:   lcall {TABLE_LOAD:#06x}                 ; as the stock firmware at 0x2078
+                mov   dptr, #{EC_INFO1:#06x}
+                movx  a, @dptr
+                jnb   acc.6, pb_dphy
+                lcall {DPHY_TIMING:#06x}
+    pb_dphy:    lcall {TIMING_RECALC:#06x}
+                lcall {DSI_SETUP:#06x}
+                lcall {DSI_HOST_RESET:#06x}
+{_dsi_write32(MODE_CFG, 1)}
+                mov   dptr, #{SCALER_SENT + 5:#06x}
+                movx  a, @dptr
+                inc   a
+                movx  @dptr, a
+                mov   dptr, #{PROBE_REQUEST:#06x}
+                movx  a, @dptr
+                anl   a, #{REQ_720:#04x}
+                mov   r2, a
+                mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                anl   a, #{~REQ_720 & 0xFF:#04x}
+                orl   a, r2
+                movx  @dptr, a
+                ljmp  sm_go
+
+    ; the wake's TEST_RECORD: R4/R5 point at the next record
+    rs_test:    mov   a, r4                         ; the table pointer, on the stack (E14
+                push  0xe0                          ; kept it at 0x137E, which isn't RAM)
+                mov   a, r5
+                push  0xe0
+                mov   dptr, #{PROBE_REQUEST:#06x}
+                movx  a, @dptr
+                jb    acc.2, tr_cmds
+                mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                anl   a, #{~REQ_COMMANDS & 0xFF:#04x}
+                movx  @dptr, a
+                ljmp  tr_reads
+    tr_cmds:    mov   r3, #{DSI_MODE_BYPASS:#04x}
+                jnb   acc.6, tr_48
+                mov   r3, #{DSI_MODE_GRAM:#04x}
+    tr_48:      mov   dptr, #{SCALER_SENT:#06x}
+                mov   a, r3
+                movx  @dptr, a
+                mov   r2, #0x48
+                lcall tc_short
+                mov   dptr, #{PROBE_REQUEST:#06x}
+                movx  a, @dptr
+                swap  a
+                anl   a, #0x03
+                mov   dptr, #upscale_params
+                movc  a, @a+dptr
+                mov   r3, a
+                mov   dptr, #{SCALER_SENT + 1:#06x}
+                movx  @dptr, a
+                mov   r2, #0x42
+                lcall tc_short
+                mov   r3, #0                        ; window: none
+                mov   dptr, #{PROBE_REQUEST:#06x}
+                movx  a, @dptr
+                jnb   acc.7, tr_win
+                mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                jnb   acc.3, tr_w_ec
+                ljmp  tr_w_small
+    tr_w_ec:    ljmp  tr_w_full
+    tr_win:     mov   dptr, #{SCALER_SENT + 2:#06x}
+                mov   a, r3
+                movx  @dptr, a
+                mov   dptr, #{status}
+                movx  a, @dptr
+                mov   dptr, #{SCALER_SENT + 3:#06x}
+                movx  @dptr, a
+                inc   dptr
+                movx  a, @dptr
+                inc   a
+                movx  @dptr, a
+                mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                orl   a, #{REQ_COMMANDS:#04x}
+                movx  @dptr, a
+    tr_reads:   mov   dptr, #{PROBE_REQUEST:#06x}
+                movx  a, @dptr
+                jb    acc.0, tr_read
+                ljmp  tr_done
+    tr_read:    mov   r7, #{GEN_PLD_DATA:#04x}          ; the data register before any read
+                mov   r5, #{PROBE_BASELINE & 0xFF:#04x}
+    tr_base:    mov   dph, #{DSI_PAGE:#04x}
+                mov   dpl, r7
+                movx  a, @dptr
+                mov   dph, #{PROBE_BASELINE >> 8:#04x}
+                mov   dpl, r5
+                movx  @dptr, a
+                inc   r5
+                inc   r7
+                cjne  r7, #{GEN_PLD_DATA + 4:#04x}, tr_base
+                mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                anl   a, #{REQ_DSC | REQ_COMMANDS | REQ_720:#04x}
+                movx  @dptr, a
+                mov   r4, #0
+                mov   r5, #{PROBE_DATA & 0xFF:#04x}
+    tr_next:    lcall pr_read
+                inc   r4
+                cjne  r4, #{len(SCALER_READS)}, tr_next
+                lcall pr_drain
+                mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                anl   a, #0xf0
+                jz    tr_flags
+{_dsi_write32(PWR_UP, 0)}
+{_dsi_write32(PWR_UP, 1)}
+    tr_flags:   mov   dptr, #{PROBE_REQUEST:#06x}
+                movx  a, @dptr
+                anl   a, #{~REQ_READ & 0xFF:#04x}
+                movx  @dptr, a
+                mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                orl   a, #{REQ_READ:#04x}
+                movx  @dptr, a
+    tr_done:    pop   0xe0
+                mov   r5, a
+                pop   0xe0
+                mov   r4, a
+                ljmp  rs_next
+
+    tr_w_full:
+{_window_asm(1080)}
+                mov   r3, #2
+                ljmp  tr_win
+    tr_w_small:
+{_window_asm(SMALL_SIZE[0])}
+                mov   r3, #1
+                ljmp  tr_win
+
+    ; DCS short write R2 = command, R3 = parameter; then the FIFO wait and a
+    ; tick, like the wake's own records. Keeps R2-R5.
+    tc_short:   mov   dptr, #{DSI_PAGE << 8 | GEN_HDR:#06x}
+                mov   a, #0x15
+                movx  @dptr, a
+                inc   dptr
+                mov   a, r2
+                movx  @dptr, a
+                inc   dptr
+                mov   a, r3
+                movx  @dptr, a
+                inc   dptr
+                clr   a
+                movx  @dptr, a
+    tc_wait:    lcall ps_fifo
+                ljmp  wait_tick
+
+upscale_params:
+    db {params}
+
+"""
+
+
 def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False, gamma=None, sleep=False,
-                        wake=False, linux=False, valve=False, only=False, start=False, hbr2=False):
+                        wake=False, linux=False, valve=False, only=False, start=False, hbr2=False,
+                        probe=False, scaler=False):
+    if scaler and not probe:
+        raise PatchError("--panel-scaler is built on --panel-probe (E13)")
     gate, follow_rest = _follow_asm(sleep, wake, linux, valve) if follow else ((lambda label, off=None: ""), "")
     rs_go = f"""rs_go:      mov   dptr, #{ASLEEP:#06x}       ; asleep since the driver's "off": just wake it
                 movx  a, @dptr
@@ -992,6 +1510,10 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
     bl_dispatch = f"""cjne  r1, #{BL_RECORD:#04x}, rs_notbl
                 ljmp  rs_bl
     rs_notbl:   """ if brightness else ""
+    if scaler:
+        bl_dispatch += f"""cjne  r1, #{TEST_RECORD:#04x}, rs_nottest
+                ljmp  rs_test
+    rs_nottest: """
     settle_ms = FAST_SETTLE_MS if fast else SETTLE_MS
     settle, ec_timeout, post_ec, cooldown = (_ticks(m) for m in (settle_ms, EC_TIMEOUT_MS, POST_EC_MS, COOLDOWN_MS))
     state_machine = f"""
@@ -1219,9 +1741,15 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
                 movx  @dptr, a
     vs_done:    ret
     """
+    def wake_table(link_reset, label):
+        records = wake_records(fast, brightness, link_reset, linux)
+        if scaler:                # the test commands and reads, right after the wake's own 48 03
+            if records.count(TEST_AFTER) != 1:
+                raise PatchError("the wake's 48 03 not found")
+            records.insert(records.index(TEST_AFTER) + 1, (TEST_RECORD, 0))
+        return "\n" + _table_asm(records, label)
     source = _counters_asm(state_machine) + "\n" + follow_rest + routines + "\n" + _table_asm(restart_records(fast, brightness)) + (
-        "\n" + _table_asm(wake_records(fast, brightness, False, linux), "wake_a_table")
-        + "\n" + _table_asm(wake_records(fast, brightness, True, linux), "wake_b_table") if wake else "")
+        wake_table(False, "wake_a_table") + wake_table(True, "wake_b_table") if wake else "")
     if wake:          # the EC's own init (A2) wakes the panel itself
         source = source.replace("mov   r7, #0xa2", f"""mov   dptr, #{ASLEEP:#06x}
                 clr   a
@@ -1337,6 +1865,10 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
                 movx  @dptr, a
                 ret
     sm_state:   mov   dptr, #{STATE:#06x}""")
+    if probe:
+        if not hbr2 or start:
+            raise PatchError("--panel-probe is built on --advertise-hbr2 (E11)")
+        source = _panel_probe(source, scaler)
     if start:
         if not (valve and only and linux):
             raise PatchError("--bridge-start needs the --valve-only design")
@@ -1450,7 +1982,12 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
           native_brightness=False, advertise_oled=False,
           follow_panel_enable=False, brightness_gamma=None, sleep_on_panel_off=False,
           wake_after_sleep=False, wake_order="A", proper_wake=False, valve_wake=False,
-          valve_only=False, bridge_start=False, advertise_hbr2=False) -> Image:
+          valve_only=False, bridge_start=False, advertise_hbr2=False, panel_probe=False,
+          panel_scaler=False) -> Image:
+    if panel_scaler:
+        panel_probe = True        # E14 = E13 + the scaler test
+    if panel_probe and not advertise_hbr2:
+        raise PatchError("--panel-probe is built on --advertise-hbr2 (E11)")
     if advertise_hbr2 and not (valve_only or bridge_start):
         raise PatchError("--advertise-hbr2 is built on --valve-only (E9)")
     if bridge_start:
@@ -1502,13 +2039,14 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
         restart_labels = patch_panel_restart(image, fast_restart, native_brightness,
                                              follow_panel_enable, brightness_gamma, sleep_on_panel_off,
                                              wake_after_sleep, linux, valve_wake, valve_only,
-                                             bridge_start, advertise_hbr2)   # + counters
+                                             bridge_start, advertise_hbr2, panel_probe,
+                                             panel_scaler)   # + counters
     elif probe_counters:
         patch_probe_counters(image)
     if native_brightness:
         patch_brightness_init(image, advertise_oled, follow_panel_enable, sleep_on_panel_off,
                               wake_after_sleep, wake_order, linux, valve_wake, valve_only,
-                              bridge_start, advertise_hbr2)
+                              bridge_start, advertise_hbr2, panel_probe, panel_scaler)
     if stop_wait is not None:
         patch_stop_wait(image, stop_wait)
     if clock_noncontinuous:
@@ -1551,6 +2089,12 @@ def main(argv=None):
     parser.add_argument("--advertise-hbr2", action="store_true",
                         help="with --valve-only: advertise 2 x 5.4 Gbps on the eDP link instead of the "
                              "EC's 2 x 2.7 (DPCD 0x001/0x002, put back in the main loop; count at 0x33D)")
+    parser.add_argument("--panel-probe", action="store_true",
+                        help="with --advertise-hbr2 (E12): on request in DPCD 0x33E, at the next wake read "
+                             "the panel's standard DCS registers and/or switch the bridge's DSC output")
+    parser.add_argument("--panel-scaler", action="store_true",
+                        help="--panel-probe (E14): reads move into the wake (after sleep out); on request the "
+                             "bridge outputs 720x1280 and the wake sends 48 (03/02), 42 (scaler) and 2A/2B")
     parser.add_argument("--bridge-start", action="store_true",
                         help="--valve-only, and the bridge owns the panel start-up (Galileo): the DSI host "
                              "is held off while the EC sends its start-up, then the bridge starts the panel once")
@@ -1590,7 +2134,8 @@ def main(argv=None):
                       wake_after_sleep=args.wake_after_sleep, wake_order=args.wake_order,
                       proper_wake=args.proper_wake, valve_wake=args.valve_wake,
                       valve_only=args.valve_only, bridge_start=args.bridge_start,
-                      advertise_hbr2=args.advertise_hbr2)
+                      advertise_hbr2=args.advertise_hbr2, panel_probe=args.panel_probe,
+                      panel_scaler=args.panel_scaler)
     except PatchError as error:
         sys.exit(f"error: {error}")
     data = bytes(image.data)
