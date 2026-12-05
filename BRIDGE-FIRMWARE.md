@@ -974,10 +974,331 @@ timings were all good. `Gamescope/DeckSight.lua` now offers 40-90 Hz with them
 non-Steam game) ran at a steady 90 Hz with no missed frames. Not yet done: a
 long soak at 90 Hz.
 
+**Over-limit incident (2026-12-05):** 85 Hz with the long Lua blanking
+(210.6 MHz) again, for a register comparison. No bridge register differed
+from 80 Hz (`0x01:48`, page `0x70`, DSI), apart from the driver retraining at
+a higher drive level (DPCD `0x103`/`0x104` `01` to `02`). Afterwards the
+picture was **green**, with every bridge register normal. A 60 Hz change then
+left it **black**: the bridge ran its sleep and wake twice (sleeps and wakes
+108 to 110, `asleep 0`, no safety-net wakes), but the panel didn't come back.
+Only a sleep and wake (the EC's full start-up) brought it back. Likely cause:
+garbled DSI data at 210 MHz changed panel settings that only a power-up
+resets. `drm_modecycle.py` now refuses modes above 200 MHz unless given
+`--allow-over-limit`.
+
 Room above 90 Hz at 1080 x 1920: none with one pixel per clock (120 Hz needs
 249 MHz for the active pixels alone). A two-pixels-per-clock mode in the
 bridge would move the limit to the DSI lanes (about 1.73 Gbps per lane at
 120 Hz, against 1.33 tested). DSC on the DSI link would cut that by about 3.
+
+## E12/E13: panel read-back and a DSC test switch (2026-12-05)
+
+Image `~/decksight-bridge/ocm-v1.06.EC-panel-probe.bin` (build byte `0xEC`,
+SHA-256 `7d690c9f33cfe0b55efdfbbd03e1f8214c14b1ff8093a09478e0d506edbf6390`).
+Built with Fix v3's options plus `--panel-probe`:
+
+```
+--version-build 0xEC --panel-restart --fast-restart --native-brightness --advertise-oled
+--follow-panel-enable --valve-only --advertise-hbr2 --panel-probe
+```
+
+Fix v3 (`0xEB`) plus two things that run **only when a tool asks for them**,
+so boot and normal use stay exactly Fix v3. A request is acted on once, at
+the next wake: the video is back (state A1), the panel is still asleep, and
+the wake has not been sent. It runs from the main loop before the state
+machine, so the wake follows straight after. Nothing survives a power-off
+(suspend, Game/Desktop switch); start-up clears all of it.
+
+**Request and results:**
+
+| Where | Use |
+|---|---|
+| DPCD `0x33E` (AUX) | request: bit 0 = read the panel, bit 1 = DSC output wanted (cleared = off) |
+| DPCD `0x33F` (AUX) | status: bit 0 = reads done, bit 1 = DSC output on, bits 4-7 = commands with fewer bytes than asked (max 15) |
+| bridge `0x13:40`-`0x13:59` (mailbox) | the replies, in the order below, each in a slot of its size |
+| bridge `0x13:60`-`0x13:6F` (mailbox) | bytes received per command |
+
+The results sit past the AUX zones (`0x300`-`0x33F`), so the tool reads them
+over the EC mailbox (page `0x13`).
+
+### 1. Reading the panel
+
+Why it is safe this time: the one earlier read (GREEN-CAST-FINDINGS, Get Power
+Mode = `0x9C`) worked but rolled the picture, because the EC mailbox put it
+into **live video**. Here the reads happen inside our wake, before sleep-out,
+in command mode, with no video going to the panel. That is where Valve's
+Galileo firmware reads its panel ID (`0x3C14`) too.
+
+Read method, copied from Galileo's helper at `0x41B3`: `GEN_HDR` = `N << 8 |
+0x37` (maximum return size), `GEN_HDR` = `cmd << 8 | 0x06` (DCS read, no
+parameter), then poll `CMD_PKT_STATUS` (`0xC074`) bit 4 (read FIFO empty)
+once per tick for at most 34 ticks, and read `GEN_PLD_DATA`
+(`0xC070`-`0xC073`) byte by byte; reading the four bytes takes one word off
+the FIFO. Anything left in the FIFO is thrown away before each read (at most
+8 words). If any reply was short, `PWR_UP` is pulsed once at the end to reset
+the host's read state. One wake takes about 20-30 ms longer; at most about
+0.6 s if the panel never answers.
+
+The byte count is in whole FIFO words: the host doesn't say how many bytes of
+a long reply were real, so a 3-byte reply to an 8-byte request counts as 4.
+
+Standard MIPI DCS reads only. They change nothing in the panel, and no
+manufacturer bank is unlocked or selected:
+
+| Slot | DCS | Bytes | What it is |
+|---|---|---|---|
+| `0x40` | `04` | 3 | display ID |
+| `0x43`-`0x45` | `DA` `DB` `DC` | 1 each | ID1, ID2, ID3 |
+| `0x46` | `A1` | 8 | device descriptor block (supplier ID, supplier data) |
+| `0x4E`-`0x53` | `0A` `0B` `0C` `0D` `0E` `0F` | 1 each | power mode, address mode, pixel format, display mode, signal mode, self-diagnostic |
+| `0x54` | `05` | 1 | DSI error count |
+| `0x55` | `03` | 1 | compression mode (as the panel sees it) |
+| `0x56` | `52` | 2 | brightness the panel holds |
+| `0x58`-`0x59` | `54` `56` | 1 each | control display, CABC |
+
+Power mode will read as asleep (sleep-out bit clear), because the reads come
+before the wake.
+
+### 2. DSC switch (the bridge's encoder; the panel is not told)
+
+When `0x33E` bit 1 differs from `0x33F` bit 1: set or clear the EC table's DSC
+flag (`0x01:B1` bit 1), put the two IRAM copies `f_0666` makes of it
+(`0x9A`, `0x9D`: 2 with DSC, 1 without) straight into IRAM, clear DSI `0xF0`
+(`dsi_setup` writes 1 with DSC but nothing without), then run `dsi_setup`
+(`0x0103`), `timing_recalc` (`0x213F`) and `dsi_host_reset` (`0x2AF3`), and
+go back to command mode. The wake then sends the panel's start-up as usual.
+
+`f_0666` itself is not called (it needs 8 bytes of stack). The emulator
+checks that the result matches the stock route (`f_0666`, `dsi_setup`,
+`timing_recalc`, `dsi_host_reset` with the flag) byte for byte, over all of
+XDATA and IRAM `0x77`-`0xC1`, both ways. On a warmed-up bridge DSC on changes
+only: `0x01:48` `0x00` → `0x15`, `0x01:B1` `0x44` → `0x46`, `0x70:10` bit 6
+cleared, DSI `0xF0` 0 → 1. The DSI video timing is unchanged.
+
+(Emulator note: `dsi_setup` writes the DSI video timing only from its second
+call on, once `timing_recalc` has left its values; the tests warm the
+emulated bridge with one video start first, as the Deck always has.)
+
+**The panel isn't told to decompress, so expect noise, odd colours or black**
+until DSC is switched off (`request --dsc off` and another wake) or the Deck
+is powered off.
+
+Stack: the reads run at the restart's depth (loop hook + 4); the DSC calls
+reach loop hook + 8 (stock reaches `dsi_setup` 12 deep through
+`porch_recalc`).
+
+### Tool and test steps
+
+`tools/decksight-panel-probe.py` (root):
+
+```
+sudo python3 tools/decksight-panel-probe.py request --read
+sudo python3 tools/display/drm_modecycle.py -n 1 --same-mode     # the wake; label it with Enter
+sudo python3 tools/decksight-panel-probe.py results
+sudo python3 tools/decksight-panel-probe.py regs --label dsc-off
+sudo python3 tools/decksight-panel-probe.py request --dsc on
+sudo python3 tools/display/drm_modecycle.py -n 1 --same-mode     # picture expected to break
+sudo python3 tools/decksight-panel-probe.py regs --label dsc-on
+sudo python3 tools/decksight-panel-probe.py request --dsc off
+sudo python3 tools/display/drm_modecycle.py -n 1 --same-mode     # picture back
+```
+
+`regs` reads `0x01:48`, `0x01:B1`, DSI `0x04`-`0x74` and `0xF0`-`0xFC`,
+`0x70:00`-`0x1F` and the DSC parameter block `0x02:80`-`0xEF`. Main question:
+**does the hardware fill in its own DSC parameters (a PPS) when the encoder is
+on?** If yes, that block is what the panel needs (compression mode `07 01`
+plus a PPS packet) in the next build. If no, we choose the parameters (slice
+1080 x 20 and 8 bpp, as AYN uses with this controller) and write them
+ourselves.
+
+Tests: `tools/bios/test_ocm_patch.py` `PanelProbe` (every Fix v3 test again,
+plus: exact read packets and reply layout, short replies, a silent panel
+giving up after 34 ticks per command, nothing unless asleep in A1 with the
+fix on, DSC on/off equal to the stock route, start-up clears `0x33E`-`0x36F`,
+Fix v3 and E9 still build byte-identical) and `tools/test_panel_probe.py`.
+
+### E12 on the Deck (2026-12-05) and E13
+
+**DSC switch: works.** With `request --dsc on` and one wake, the live
+registers changed exactly as emulated: `0x01:48` `0x00` → `0x15`, `0x01:B1`
+`0x44` → `0x46`, `0x70:10` `0xC0` → `0x80`, DSI `0xF0` 0 → 1; DSI timing
+unchanged. The panel showed the colour bars, and then the desktop, squeezed
+into the **bottom third**, green above. That fits a working 3:1 encoder
+(24 → 8 bits per pixel): each DSI line carried a third of the data, so the
+panel (not decompressing) packed three lines into one of its own. The picture
+stayed recognisable, not noise. Switching off and another wake brought
+everything back to normal. The block `0x02:80`-`0xEF` stayed **all zero**
+with DSC on, so the encoder's parameters are not there (or not readable).
+
+**Panel reads: nothing.** All 16 reads timed out and `CMD_PKT_STATUS` stayed
+`0x15` (read FIFO "empty"). Galileo's helper at `0x41B3` polls bit 4 at most
+34 times, 1 ms apart, and then **reads `0xC070` anyway**. The DSDT read that
+returned `0x9C` (GREEN-CAST-FINDINGS) didn't poll at all, it waited 20 ms.
+E12 skipped the read on a timeout. So on this chip the status bit probably
+never shows a reply.
+
+**E13** (`--panel-probe` changed in place, build byte `0xED`): every word is
+read after the poll, as Galileo does. The counts at `0x13:60`-`6F` are now
+the FIFO words the status bit showed as arrived; `0x33F` bits 4-7 count the
+commands where it showed none. The data register as it was before the first
+read is kept at `0x13:5A`-`5D`, so a stale value can be told from an answer.
+Image `~/decksight-bridge/ocm-v1.06.ED-panel-probe-reads.bin`, SHA-256
+`6aaf28f560e0d5668edc3dac57f534aca86d139c5c5c97619cc9dc88034d080f`. With a
+status bit that never moves, the reads take about 17 x 34 ticks (about
+0.65 s) at that one wake; E12 on the Deck already spent about that and the
+wake was normal.
+
+**Where are the encoder's settings? (static analysis of both images,
+2026-12-05).** Neither the stock image nor Valve's OLED Deck (Galileo) image
+ever touches `0x02:80`-`0xFF`, and neither holds anything like a PPS or rate
+control table. The only DSC-dependent writes in stock are the three above
+(`0xC0F0`, `0x0148`, `0x7010`). Galileo has no DSC at all: it hard-codes
+`0x01B1` = `0x48` (DSC bit clear), never writes `0xC0F0`, and never sends
+DSI type `0x07` (compression mode) or `0x0A` (PPS). So the encoder runs on
+**hardware defaults**, and the PPS the panel would need has to be worked out
+from what the hardware does. Other facts found:
+- IRAM `0x9A` is a mode index 0-9 from ports, video mode and DSC; its only
+  reader (`0x2328`) acts on 6/7 only (2 ports).
+- `0x0148` by configuration: 1 port 0/`0x15` (DSC); 2 ports mode 2 `0x24`/`0x16`;
+  4 ports `0x48`. Probably a clock or packing ratio (speculation).
+- Stock `f_2DC5` (`0x2E19`-`0x2E47`) tests `0x0140` bit 0, prints "DSC.",
+  multiplies two values derived from Htotal by 3 and writes `0x20E8`/`0x20EC`.
+  The firmware never sets that bit, so it may be a hardware DSC status
+  (unproven). Galileo keeps the same x3 logic.
+- The chip has four DSI hosts (pages `0xC0`, `0xD0`, `0xE0`, `0xF0`).
+- Never read `0xC070`-`0xC073` outside a DCS read (pops the read FIFO), nor
+  `0xC0BC`/`0xC0C0` (clear on read).
+
+`decksight-panel-probe.py scan` (read-only) dumps pages `0x01` (`0x40`-`0x4F`,
+`0x90`-`0xBF`), `0x02`, `0x20:E0`-`EF`, `0x70` and the DSI host, and `scan
+--against FILE` diffs two scans, to find where DSC on shows.
+
+**Scan diff, DSC off vs on (E13 on the Deck, 2026-12-05).** 15 registers
+differ; 5 are our own counters (`0x01:BA`-`BD`, `BF`). Besides the four the
+firmware writes (`0x01:48`, `0x01:B1`, `0x70:10`, DSI `0xF0`), the hardware
+changed by itself:
+- `0x01:4B` `0x10` → `0x18` (bit 3 set): looks like a DSC status bit.
+- `0x02:7A` `0x08` → `0x0C` (bit 2 set), and `0x02:7C`-`7F` `00` → `08 08 08 08`.
+  Nothing in either firmware touches these. `8` matches 8 bits per pixel
+  (24 → 8, the 3:1 seen on the panel); four copies may be four slices or
+  four lanes/encoders (unknown).
+- `0x0140` bit 0 (the research lead) did not change.
+Nothing else in the scanned range moved: no slice size, no rate-control
+values. The encoder exposes only its rate, so a matching PPS would have to
+use DSC's standard parameters for 8 bpc / 8 bpp, with the slice size found
+by trying.
+
+Panel reads with E13 (before the wake, panel asleep): all `00`, the data
+register `00` before the reads too, read FIFO empty: the panel didn't answer.
+The earlier read that worked (`9C`) was with the panel awake.
+
+DSC is parked: the 85 Hz long-blanking mode failed with a lower DSI load than
+the working 90 Hz short one, so the limit is the bridge's input pixel clock,
+and output-side compression can't raise it.
+
+## E14: the panel's upscaler and 720x1280 (2026-12-05)
+
+`ocm-v1.06.EE-scaler-test.bin`, build `0xEE` = E13 + `--panel-scaler`.
+
+**E14 failed on the Deck (2026-12-05): don't flash it.** Black screen after the
+boot logo and after every Game/Desktop switch; only a suspend brought the picture
+back. Cause: bridge XDATA `0x1340`-`0x137F` is not RAM (writes are lost, reads
+give 0). Only DPCD blocks a zone maps (`0x3180` + 8n = block >> 5) hold data. E14
+saved the wake table's position at `0x137E` in every wake, so every wake stopped
+after its `48 03`: no brightness, tearing, manufacturer init or display on. The
+emulator treats all of XDATA as RAM, so no test caught it. It is also why every
+E12-E14 read result was `00`. The tests under test 1 also showed that a mode
+change alone doesn't sleep the panel, so `drm_modecycle.py --size` now turns the
+output off first.
+
+**E15** (`0xEF`, built, not flashed) keeps the position on the stack. Going back
+to full size writes 1080x1920 as constants, and the switch only starts from
+exactly that size. Zones 4-5 map `0x340` and `0x360` as RAM for the results
+(Galileo maps `0x360` with zone 4), and `0x37F` = `0x5A` at power-up shows
+whether that worked. Its tests run a wake with `0x1340`+ missing, and it must
+match E11's exactly.
+
+**E15 on the Deck (2026-12-05).** The marker held, so zones 4-5 work, and the
+panel's replies were real for the first time. The panel answers reads after
+sleep out (`0A` = `98`: booster on, sleep out, normal mode, display still off;
+`54` = `69`; scanline around 590). `48` takes effect (`49` reads back `03` or
+`02` as sent). `42` doesn't: `43` reads `50` whatever was sent, even `42 00`,
+and bit 6 isn't in the datasheet. Every test went black and needed a suspend:
+720x1280 input with `48 03` and no scaler, 720x1280 with `48 02` + `42 12`,
+and plain 1080x1920 with only `48 02` (that wake also read DSI error count 1,
+signal mode `01`). So video through the panel's memory doesn't work with a
+plain `48 02` (the datasheet asks for a "display mode change sequence" it
+doesn't give), and the upscaler needs that memory or command mode. Once the
+return to full size didn't happen (status stayed at 720). **720p is parked**;
+Fix v3 is the build to run. The only route left is the bridge driving the panel
+in true command mode, which needs ANX support we haven't found, plus the
+unknown mode-change sequence.
+
+**The panel side.** Chipone's preliminary ICNA3512 datasheet (V0.00, Sep.
+2021, published in github.com/csvke/panel-chipone-icna3512; marked
+confidential, so it is summarised here, not copied) documents two user
+commands that matter:
+- `42h` (write scale-up) turns the panel's upscaler on, with ratio x2, x1.5 or
+  x1.33. One parameter byte: bit 4 = on, bits 1-0 = ratio. The write and read
+  (`43h`) pages list the ratios in different orders, so x1.5 is `42 12` by the
+  write page or `42 11` by the read page. Default `00` (off) after any reset.
+- `48h` (the command we called "rate select") picks the panel's input mode:
+  `00` command mode (through the panel's frame memory), `02` video through the
+  frame memory, `03` video bypassing it; bits 5-4 pick a high-refresh mode.
+  r04's init and every wake send `48 03`. `49h` reads it back.
+- The upscaler page says it **only works in command mode**. Our bridge sends
+  video. `48 02` (video through the frame memory) is the documented middle
+  ground, and what E14 tests first. The memory holds 28.7 Mbit: a 720x1280
+  frame (22.1 Mbit) fits uncompressed, a 1080x1920 one (49.8 Mbit) doesn't.
+- `2Ah`/`2Bh` (column/page address) set the drawn area; optional in E14.
+No public driver sends `42h`. The "SLR" register in AYN's files is sunlight
+readability, not the scaler.
+
+**The bridge side.** The stock firmware builds its whole output from the EC's
+panel table. With 720x1280 in it (`0x01:A0`/`A1`, `A8`/`A9`) it programs
+720x1280 output (VID_PKT_SIZE 720, VACTIVE 1280, line 881 pixels) with no code
+changes, emulated byte for byte against the stock route. 720x1280 at 144 Hz
+with that line needs 170 MHz, under the ~200 MHz input limit.
+
+**What E14 adds** (all on request in DPCD `0x33E`, nothing otherwise; the
+emulator shows a wake with no request writes exactly what E11 writes):
+- Bit 3: when the next video starts while the panel is asleep (the same
+  moment E12's DSC switch uses), save the EC's size bytes, write 720x1280, and
+  run what the stock firmware runs when the EC writes its table (`0x2078`:
+  `f_0666`, `f_3712`, timing, DSI set-up) and a host reset. Clearing the bit
+  puts the EC's bytes back the same way. Status bit 3 = running at 720x1280.
+  The stack goes 10 deep, as stock's own `video_init` does at every power-up.
+- Bit 2 (+ bits 4-5, 6, 7): in **every** wake, right after the wake's own
+  `48 03` (120 ms after sleep out, still in command mode), send `48 03` or
+  `48 02` (bit 6), `42` with `00`/`12`/`11`/`10` (bits 4-5), and with bit 7 the
+  2A/2B area for the size being sent. Every wake re-sends `48 03`, so a test
+  setting has to be re-sent each time. Only these four commands exist in the
+  firmware. What was sent is kept at bridge `0x13:70`-`75`.
+- Bit 0: the reads now run in the wake too, after sleep out and the commands
+  (E13's reads with the panel asleep got nothing). The list adds `43h` and
+  `49h` (scaler and DSI mode read back), `0Dh` and `45h` (scanline); 20 bytes.
+
+**Steps** (Desktop mode; the request is lost on suspend or a Game/Desktop
+switch, which also resets the panel, so that is the universal undo):
+```
+sudo python3 tools/decksight-panel-probe.py request --size 720 --gram on --scaler 12 --read
+sudo python3 tools/display/drm_modecycle.py --size 720x1280 -n 1
+sudo python3 tools/decksight-panel-probe.py results
+```
+`drm_modecycle.py --size 720x1280` refuses to run without the 720 request,
+sends 720x1280 (H 8/16/137, the bridge's 881-pixel line, at 60 Hz unless
+`--rates` says otherwise), and before giving the screen back to KDE requests
+full size with `48 03` and `42 00`, so the desktop's own modeset restores
+everything. Then try `--scaler 11`, `--gram off`, `--window on`.
+
+### 3. Above 200 MHz: no firmware needed yet
+
+A read-only comparison first: `decksight-link-check.py --extra` at 80 Hz
+(197 MHz, good) and at 85 Hz with the long Lua blanking (210.6 MHz, doubled
+picture), adding `0x01:48` and `0x70:00`-`0x1F`. If the hardware switches
+itself into two pixels per clock above about 200 MHz, a register there should
+change. The firmware's own mode table hints at the encoding: `0x01:48` is
+`0x15` (1 port, DSC), `0x16`/`0x24` (2 ports) and `0x48` (4 ports).
 
 ## Preventing the fault instead of correcting it: D-PHY experiments
 
