@@ -11,6 +11,10 @@ fallbacks**: see
 was tested on hardware; the early feasibility sections are static analysis. Addresses are in the files named; helper scripts live
 in `~/Dev/rea-work/` (not in the repo).
 
+For the confirmed facts in one place (pins, registers, commands), see
+[BRIDGE-REFERENCE.md](BRIDGE-REFERENCE.md) and
+[PANEL-REFERENCE.md](PANEL-REFERENCE.md).
+
 ## Summary
 
 - The bridge (ANX7580 family) runs its own 32 KB 8051 firmware ("OCM") from
@@ -1299,6 +1303,671 @@ picture), adding `0x01:48` and `0x70:00`-`0x1F`. If the hardware switches
 itself into two pixels per clock above about 200 MHz, a register there should
 change. The firmware's own mode table hints at the encoding: `0x01:48` is
 `0x15` (1 port, DSC), `0x16`/`0x24` (2 ports) and `0x48` (4 ports).
+
+## 120 Hz and the panel's memory: what the firmware and specs say (2026-12-06, static only; see the next section, which corrects the DSC part)
+
+Searched the stock OCM (`tools/bios/ocm_source.py generate`, names now in
+`ocm_annotations.py`), the Galileo OCM by byte pattern, Analogix's product
+pages and the Linux amdgpu source. Nothing was run on the Deck.
+
+**Analogix's ANX7580 page:** DP 1.4 input up to 4 lanes x HBR2.5, input
+bandwidth "up to 4K x 2K x 60Hz"; **one** MIPI DSI port, 4 lanes, "up to
+1.5 Gbps per lane"; "3:1 DSC support" on the MIPI output. No pixel clock,
+command mode or frame buffer figures. The dual-port parts are ANX7530/7533.
+
+**What the firmware does with the clock and DSC:**
+- `timing_recalc` writes `0x01:49` (bits 1-0 DSI ports 1/2/4, bits 3-2 the
+  `SW_PANEL_INFO_0` mode code, bit 4 panel order) and `0x01:48` from ports,
+  DSC and mode. With one port and no DSC (DeckSight) `0x01:48` = 0. The other
+  values are for 2 or 4 ports, which this chip doesn't have.
+- `dsi_pll_setup` (`0x13C0`) sets the DSI lane rate = pixel clock x 24 bpp /
+  (4 lanes x ports): x6 for us. There is no pixel-clock limit or
+  two-pixels-per-clock setting anywhere in it, or in any register the firmware
+  writes. That fits the 85 Hz measurement (no register changed at 210 MHz):
+  the doubled picture is the hardware itself, probably its input stage (built
+  for 4K60, so it must run several pixels per clock) handing pairs to an output
+  path set up for one port without DSC. **No firmware switch for it was found.**
+- `input_fifo_setup` (`0x2DC5`): when the **input** stream is DSC-compressed
+  (`0x01:40` bit 0; the debug string is `DSC.`) it multiplies the measured line
+  by 3 and sets IRAM `0x61` = 1, which makes the lane rate pixel clock x 2
+  instead of x 6. That is what a bridge does with a stream the GPU has
+  already compressed (pass-through), and the bridge's DPCD has DSC decoder
+  caps filled in (`0x061`-`0x06C`, `0x060` = 0). **Not proven, though, that it
+  can't also compress itself** (correction, same day): `SW_PANEL_INFO_1` bit 1
+  (panel DSC, IRAM `0x9D`) is a separate flag that sets `0x01:48` = `0x15`,
+  clears `0x7010` bit 6 and enables the DSI host's compressed packets
+  (`0xF0` = 1) with no compressed input, and page `0x02` has an unused
+  register block (`0x80`-`0xEF`) about the size of a PPS. But no code
+  programs that block or lowers the lane rate for the panel flag alone, so an
+  encoder, if there is one, isn't set up by the stock firmware. `0x01:40` is
+  also read by the SPI flash code, so bit 0's meaning isn't certain.
+
+**120 Hz without DSC is ruled out by two hardware limits:**
+- the ~200 MHz input pixel clock (120 Hz needs 249 MHz for active pixels
+  alone), with no firmware setting found to lift it;
+- the DSI spec limit of 1.5 Gbps per lane: 90 Hz already runs at 1.33, and
+  120 Hz needs about 1.77. At 1.5 the most is about 100 Hz, and that needs
+  about 224 MHz of pixel clock.
+
+**120 Hz with DSC from the GPU** would fit easily (lane rate about 0.53 Gbps
+at 120 Hz, the bridge's clock sees a third of the data, eDP 2 x 5.4 is plenty),
+but it is blocked on the GPU side: Van Gogh (DCN 3.0.1) has three DSC
+encoders (`res_cap_dcn301.num_dsc = 3`), yet `dcn301_resource.c` never sets
+`dc->caps.edp_dsc_support` (DCN 3.1 sets it unconditionally), and amdgpu only
+uses DSC on an eDP sink when that cap is set (from memory of `amdgpu_dm.c`;
+the function wasn't read in this search). So it would need a modified amdgpu
+kernel module, then: the bridge advertising DPCD `0x060` = 1, the panel
+running DSC in video mode (Android uses command mode), a PPS sent to the panel
+over DSI (the stock firmware sends none; our patches can send long packets),
+and whatever `48` needs for 120 Hz. Valve's kernel and SteamOS updates make a
+custom amdgpu impractical for users. **The open route is a DSC encoder in
+the bridge itself**, if it exists: it would need no kernel change, and if the
+~200 MHz limit is the DSI host's pixel input it would also be lifted (the
+compressed stream is a third of the data). Unknowns: whether the encoder
+exists, where the 200 MHz limit sits, the PPS for the encoder and the panel,
+and DSC in video mode on the panel.
+
+**Why the panel's memory mode (`48 02`) and command mode don't work:**
+- **The frame doesn't fit.** The panel's memory holds 28.7 Mbit. A 1080x1920
+  frame at 24 bpp is 49.8 Mbit; DSC at 8 or 10 bpp is 16.6 or 20.7 Mbit. The
+  memory is sized for DSC-compressed frames, which is how Android runs this
+  panel (DSC, command mode). So uncompressed full-size `48 02` can't work,
+  which matches E15 test 6 (black, DSI error count 1).
+- **The bridge has no command mode.** The stock firmware writes the DSI host's
+  `MODE_CFG` (0x34) as 0 (video mode) unconditionally, never writes
+  `EDPI_CMD_SIZE` (0x64) or the video chunk registers, and sets `CMD_MODE_CFG`
+  = `0x010F7F00` (commands in low power, tear-effect off). No other code path
+  exists in the stock image. Command-mode pixels would need the video pipeline
+  wired to the DSI host's eDPI interface plus TE sync; nothing shows the
+  ANX7580 has that, and it isn't documented.
+- **720x1280 through the memory** (fits uncompressed) also went black. Not
+  proven why: the datasheet's mode-change sequence isn't published, and the
+  upscaler page says it only works in command mode anyway.
+- Everything here depends on DSC: with a compressed stream a full frame would fit
+  the panel's memory, which is also what panel self refresh would need.
+
+## The bridge has a DSC encoder (2026-12-06, research, nothing flashed)
+
+This replaces the "pass-through" reading in the section above.
+
+**Evidence:**
+- **Analogix's ANX7580 product brief** (AA-004748-PB-1, Dec. 2016; the live
+  link is gone, a Wayback copy works) has a block labelled **"Line Buffer with
+  DSC Encoder"** between the input FIFO and the MIPI link, and lists "3:1 DSC
+  (VESA) on it MIPI Output Transmitters". The ANX7533 brief has the same block;
+  the ANX7530 (no DSC) has only "Line Buffer".
+- **Analogix's "Chicago" host driver**, published in Project North Star
+  (leapmotion/ProjectNorthStar, `Electronics/Firmware/src/Program/Lib_Chicago`,
+  for the ANX7530 family), names the registers:
+  - `0x01:40` = `R_DSC_CTRL_0`, bit 0 = `DSC_EN`. **So the stock firmware's
+    `DSC.` path (`input_fifo_setup`) is the encoder's switch, not compressed
+    input**, and its x3 and lane-rate x2 maths belong to encoding.
+  - page `0x02` = `SLAVEID_PPS`, `0x80`-`0xEF` = `PPS_REG_0`-`PPS_REG_111`
+    (the 112-byte PPS the encoder uses); `0x02:7C` = `DSC_DEBUG_2` (FIFO
+    overflow/underflow bits).
+  - `0x01:EF`/`F0` = `H_BLANK_L`/`H`.
+  - `SW_PANEL_INFO_1` bit 1 = `REG_PANEL_DSC_MODE`.
+- **How the driver enables 3:1 DSC** (`DSC_ONE_TO_THREE`): the panel table holds
+  the **compressed** timing (a third of the width), the EDID and pixel clock
+  given to the GPU are **3x** that (the real panel width), and then: set
+  `REG_PANEL_DSC_MODE`, write `H_BLANK` = ((HFP + HSYNC + HBP) x 3 x panels) x
+  1.2 + 1, set `DSC_EN`, write the PPS to page `0x02` from `0x80`. Only the
+  sample panel's code does this (and its `pps_table` isn't in the repository).
+  The driver cites "ANX735X Programming Guide 5.1.2.2", which isn't public.
+- The stock OCM already does its side when the table says DSC: `0x01:48` =
+  `0x15`, clears `0x7010` bit 6, DSI host compressed packets (`0xF0` = 1),
+  lane rate pixel clock x 2. What it doesn't do (the host MCU's job in
+  Analogix's design, the EC's on the Deck): the PPS, `H_BLANK`, `DSC_EN`.
+  Galileo has none of this (hard-coded no DSC).
+
+**The panel side, from AYN's Android device tree** (`dsi-panel-icna3512-1080p-dsc-cmd.dtsi`):
+DSC 1.2, 10 bpc, 10 bpp, slice 1080 x 20 (one slice per line), command mode,
+and the PPS is written with **manufacturer commands**: `C6 11 88` ("DSC CFG"),
+then `C7`/`C8`/`C9` carrying the PPS bytes (`C7 12 00 00 AB 10 A0 07 80 04 38
+00 14 04 38 05 46 ...`: v1.2, 10 bpc, line buffer 11, block prediction,
+10 bpp, 1920 x 1080, slice 20 x 1080, chunk 1350). Mainline Linux runs the same
+panel at 8 bpc / 8 bpp (DSC 1.1, 2 slices of 540 x 20), so 3:1 also works.
+
+**What 120 Hz would look like:** GPU sends 1080x1920 at about 265 MHz (eDP
+2 x 5.4 carries it at 8 bpc); the bridge compresses 3:1; the DSI side runs a
+360-wide "compressed" timing at about 88 MHz and about 0.53 Gbps per lane.
+
+**Unknowns, in order:** whether the ~200 MHz limit is on the output side (the
+85 Hz doubled picture suggests so; the input is specified to 3600x2100 at
+60 Hz) or the input side; the encoder's slice and bpc limits (3:1 suggests
+8 bpc to 8 bpp); a PPS both ends accept; whether the panel decodes DSC in
+**video mode** with `48 03` (Android uses command mode, and the panel memory is
+sized for compressed frames, so `48 02` + DSC is the other candidate); the
+`C6` settings for 8 bpc.
+
+### Emulated: the stock firmware already drives the encoder path
+
+`test_ocm_patch.StockDscTable` runs the stock set-up (as `video_init` does:
+`f_0666`, `f_3712`, `timing_recalc`, `dsi_setup`, `input_fifo_setup`,
+`f_3dbf`) with DeckSight's table and with a 3:1 table (360 wide, H 45/1/8,
+`REG_PANEL_DSC_MODE`, `DSC_EN`):
+
+| | DeckSight table | 3:1 DSC table |
+|---|---|---|
+| DSI `VID_PKT_SIZE` | 1080 | **360** (1080 bytes = one 8 bpp line) |
+| DSI `VID_HLINE_TIME` | 931 | **311** |
+| DSI `VID_HBP_TIME` | 18 | 6 |
+| DSI `0xF0` (compressed packets) | 0 | **1** |
+| `0x01:48` | `0x00` | `0x15` |
+| `0x70:10` (video PLL) | `0xC0` | `0x80` |
+| IRAM `0x61` (lane rate factor) | x6 | **x2** |
+| D-PHY timers (page `0x08`) | e.g. `0x2E` | about a third (`0x0F`) |
+| PPS (page `0x02` `0x80`-`0xEF`) | not written | **not written** |
+
+The DSI PLL (`dsi_pll_setup`, run on the video "recalculate" event) takes its
+clock from the DisplayPort link's M/N (page `0x22`), i.e. the real incoming
+pixel clock, so x2 gives exactly 8 bpp over 4 lanes. Everything else stays in
+video mode. **So only four things are missing, all writes Analogix's design
+leaves to the host: the PPS, `H_BLANK`, `DSC_EN` and the compressed table.**
+
+### The PPS: `tools/bios/dsc_pps.py`
+
+A port of Linux's `drm_dsc_compute_rc_parameters` / `drm_dsc_pps_payload_pack`.
+`test_dsc_pps.py` checks that it reproduces AYN's 10 bpc / 10 bpp PPS for this
+panel **byte for byte** (bytes 0-57: every computed field). AYN uses block
+prediction off. It prints two 8 bpc / 8 bpp candidates (VESA 1.1 range
+parameters, as Linux uses): one slice per line (1080 x 20, chunk 1080 bytes,
+matching the stock code's 360-pixel packets) and two slices (540 x 20, what
+mainline Linux uses on this panel). `DSC_DEBUG_2` (`0x02:7C`) names four
+buffers (`BUF00`-`BUF11`), so two slices per port is probably supported.
+
+### Command mode (2026-12-06)
+
+- **The bridge:** no pixel command mode anywhere. The stock and Galileo OCMs
+  write `MODE_CFG` = 0 (video) and never touch `EDPI_CMD_SIZE` (0x64), the
+  register command-mode pixels need. Analogix's own host driver sets
+  `MODE_CFG` = 1 only to send low-power commands and back to 0 for video; its
+  `DSI_CMD_MODE` enum is unused, and its DSI register list leaves 0x64 out.
+  `SW_PANEL_INFO_0` bits 1-0 are the multi-panel layout (one / side by side /
+  stacked), not command mode. The brief never mentions command mode or a frame
+  buffer ("Display synchronization" is listed under the MIPI outputs and isn't
+  explained). A write-and-read-back of 0x64 would only show whether the
+  register exists, not whether the video pipeline can feed it. **Verdict: not
+  available, and not needed for DSC.**
+- **The panel:** AYN runs DSC in command mode through the panel memory with
+  tear effect (`48 20` at 165 Hz, `48 30` = high-refresh mode 3 at 120/144 Hz,
+  `48 00` at 60 Hz), PPS via manufacturer registers (`9F 01` group, `C6 11 88`
+  then `C7`-`C9`). Mainline Linux sends the standard DSI PPS packet instead.
+  For us the candidates are video mode with DSC through the memory (`48 02`,
+  a compressed frame now fits) or bypassing it (`48 03`), plus `48 3x` at
+  120 Hz.
+- Command mode would only add the panel's upscaler (its datasheet says command
+  mode only) and partial updates.
+
+### What E12 and E15 really showed, and how E16 differs (2026-12-06)
+
+With Analogix's register names, the earlier results read differently:
+- **E12's "DSC switch" only set the panel table's DSC flag.** The table stayed
+  1080 wide, so the DSI host still expected 1080-pixel packets while the
+  encoder produced a third of the data. `0x02:7C` = `0x08` is `DSC_DEBUG_2`
+  bit 3 = **`FIFO_UF_ERR_BUF00`, an encoder buffer underflow**, not "8 bpp".
+  The encoder's PPS registers were all zero (never written), `DSC_EN` and
+  `H_BLANK` were never set, and the panel was never told. The squeezed
+  picture showed the encoder output something; nothing more was expected.
+  `0x01:4B` is `GPIO_STATUS_1` (flash write protect), not a DSC status.
+- **E15's black `48 02` at full size**: an uncompressed frame doesn't fit the
+  panel's memory.
+- **"DSC is parked: the limit is the input pixel clock"**: true for the
+  uncompressed path (85 Hz at 210.6 MHz failed with less DSI load than 90 Hz
+  at 199.6 MHz). Whether the DSC path has the same limit is **untested**. The
+  ANX7580 is sold as one MIPI port with 3:1 DSC and input "up to 3600 x 2100
+  at 60Hz" (about 490 MHz); one uncompressed port carries at most
+  4 x 1.5 Gbps / 24 = 250 Mpixel/s, so that rating only makes sense if the
+  DSC path takes far more than 200 MHz. That is an argument, not proof.
+
+**New evidence for the panel side:** Chipone's own bench scripts for this
+panel (github.com/csvke/panel-chipone-icna3512, `reference/video_120HZ_DSC代码`)
+run **DSC in video mode at 120 Hz**: `mipi.video 1920 1080 120 15 412 23 156`,
+`mipi.video.enable`, `48 33` (high-refresh mode 3 + video bypassing the panel
+memory), and in group 1 (`9F 01`) `C6 11 8A` ("2 decoder, slice width 540,
+slice height 20") followed by the PPS in `C7`-`C9`. They also carry the
+standard DSI packets (`07 01`, then PPS `0A`). Their 8 bpc / 8 bpp PPS is
+**identical** to what `dsc_pps.py` generates for 540 x 20 slices with block
+prediction on (all 88 bytes; now a test).
+
+| | E12 | E16 |
+|---|---|---|
+| panel table | 1080 wide | 360 wide (compressed) |
+| `DSC_EN`, `H_BLANK` | not set | set (Analogix's formula) |
+| encoder PPS (`0x02:80`+) | zero | Chipone's 8 bpp PPS |
+| panel | not told | `9F 01`, `C6 11 8A`, `C7`-`C9` (or `07` + `0A`), `48 03`/`48 33` |
+
+**Remaining risks:** (1) the input clock above 200 MHz in DSC mode, which
+decides 120 Hz (60 and 90 Hz stay under it, so they test everything else
+first); (2) the encoder's slice support (two 540-wide slices assumed: the
+debug register names four buffers); (3) `H_BLANK`'s exact meaning; (4) the
+DSI host's generic FIFO for 32-byte `C7`-`C9` writes (smaller than a 128-byte
+PPS packet, so the manufacturer route is the safer first choice).
+
+### E20: burst mode while DSC runs (2026-12-06)
+
+**Sweep result (E19, test 1).** No `H_BLANK` (56-260) or input threshold
+(`0x150`-`0x200`) value changed `DSC_DEBUG_2` live: `88` throughout. Seen on
+screen: black, with occasional corrupted flashes.
+
+**The cause, from the stock code (emulated).** This Deck's panel table has
+`0x01:9E` bit 6 set and `0x01:9F` = `0x7B`. So the DSI PLL routine
+(`f_3387`, called from `0x13C0`) always runs the lanes **1.23x** faster than
+the pixel data. Table byte `0x01:B1` bits 3-2 are the DSI transmit mode
+(Analogix's `REG_PANEL_TRANS_MODE`: 0 non-burst pulses, 1 non-burst events,
+2 burst). The EC's table says 1.
+
+- In **burst**, `timing_recalc` (`f_38F0`) stretches the DSI line by 1.2:
+  375 byte clocks instead of 312. At the 1.23x lane clock that matches the
+  input line (2% short), and `VID_MODE_CFG` becomes burst.
+- In the **non-burst** mode we used, the DSI line stays at 312 byte clocks
+  and finishes 19% ahead of each input line. Plain pixels pass straight
+  through, so that's harmless without DSC. But the encoder can't have a
+  compressed line ready that early, so its buffer over- and underflows on
+  every line.
+
+Analogix's `H_BLANK` formula has the same 1.2 in it, so their DSC design
+assumes burst mode. Analogix's own driver also defaults to burst
+(`MIPI_TRANSMIT_MODE MOD_BURST`).
+
+**E20** (`~/decksight-bridge/ocm-v1.06.F4-dsc-burst.bin`, build `0xF4`,
+SHA-256 `c001dc5e20fd5b9d2df45e1594a344454ca97ec2e9ac891928f01450fcb081bc`):
+E19 plus burst mode while DSC runs. The switch writes `B1` bits 3-2 = 2 with
+the DSC flag, and refuses unless the EC's mode (1) is there. The stock
+set-up then gives `VID_MODE_CFG` burst, HSA 2, HBP 8, `VID_HLINE` 375 and
+input threshold `0x226` (emulated; set directly, as in E17-E19). Off puts
+mode 1 back. The lane rate is unchanged (1.23x in both modes; emulated).
+The `regs` output now names the transmit mode, and the sweep's threshold
+range is centred on `0x226`. Emulator: 91 tests pass (the switch equals the
+stock routines' result in burst, and burst is refused unless the EC's mode).
+
+### E20 on the Deck, the datasheets re-checked, and E21 (2026-12-06)
+
+**E20 on the Deck:** both tests black (sleep cycle to recover). Burst was
+applied exactly as planned (`B1` `0x4A`, `VID_MODE_CFG` `0x3F02`, `VID_HLINE`
+375, threshold `0x226`), yet `DSC_DEBUG_2` read `0x88` all the time and the
+sweep (`H_BLANK` 56-260, threshold `0x1A8`-`0x2C0`) changed nothing. Burst
+was not the cause.
+
+**The panel's datasheet re-checked** (ICNA3512 Preliminary V0.00):
+- Its command list has **no `03h`** (and no `0Ch` or `0Dh`). So the
+  "`03` = 00, compression off" read from E16 to E20 never meant anything.
+- E16-E20 also read everything with **page 1** selected (after the wake's
+  `9F 01`). `9F 00` = "Disable MCS Group Selection", i.e. the user command
+  set. Some reads there (`0C`, `52`, `04` = 00) were obviously not user
+  registers. The per-packet `05` "error counts" are therefore unproven too.
+- Useful documented reads: `0Eh` bit 0 = error on DSI, `0Fh` (D7 OTP and
+  registers the same, D6 booster/timing met, D0 checksum), `05h`, `8Fh`
+  RDERRFLAG (error flags, bits not described), `A2h` RDPPS (the PPS table the
+  panel holds, 128 bytes). RDPPS shows directly whether our PPS reached the
+  decoder: ours starts `11 00 00 89 30 80 07 80`, the panel's OTP table (from
+  Chipone's 10-bit table) `12 00 00 A0 30 A0 07 80`.
+- DSC itself: VESA DSC 1.2a, two decoders. Compressed data arrives as the
+  standard packets (`0x0B` stream, `07` compression mode, `0x0A` PPS). The PPS
+  change "takes effect after the next vertical sync" in video mode. Chipone's
+  own 120 Hz DSC video script runs `48 33` (video, bypass GRAM), then after
+  `29`: the `07 01` + `0x0A` PPS, then video. Our order matches. Nothing in the
+  datasheet says DSC needs GRAM or command mode.
+
+**Analogix's driver re-checked** (`chicago.cpp`, Project North Star): the
+host writes the panel table (with the DSC flag) and, in `DSC_setting`,
+`H_BLANK`, `DSC_EN` and the PPS. It then sets `MCU_LOAD_DONE` (`0x01:9E`
+bit 7), and only after that does the bridge run its own start-up: input FIFO,
+PLL, encoder, then link training. The panel's DSC init is sent once video is
+stable. The GPU gets exactly 3x the table's horizontal timing (we do: 1248 =
+3 x 416).
+
+**What we do differently, and it matters:** we turn the encoder on mid-stream
+(in the asleep hook, video already running). The stock firmware never does
+that. It also weakens the "live" reading of `DSC_DEBUG_2`: it went
+`88 -> 00` only while the output was off. That fits a live status, but it
+equally fits bits that latch the first error after the switch and clear at
+the next video start. **So "the encoder keeps over/underflowing" is NOT
+proven.** It may be a single error at the switch, with the black screen
+caused somewhere else.
+
+**E21** (`~/decksight-bridge/ocm-v1.06.F5-dsc-bars.bin`, build `0xF5`,
+SHA-256 `4bc81394814079a14efebcef2fb84ee49bd8bdcb814d29800d8eb6da525c7292`)
+separates the parts:
+- **The bridge's own colour bars** (request bit 3; Analogix
+  `VIDEO_BIST_MODE` = `0x01:B1` bit 5). The stock video start then calls
+  `f_32F7` instead of the input FIFO set-up. That routine programs the DSI
+  PLL from the table alone (not the DP M/N), sets `TEST_PATTERN_CTRL`
+  (`0x01:ED`) = `DISPLAY_BIST_EN` and the threshold, then waits and resets
+  the host. The 1.2/1.23 stretches are skipped (`IRAM 0x5D` = `0x20`). The
+  switch does exactly that, with or without DSC. Off clears `DISPLAY_BIST_EN`
+  and runs the normal input FIFO and PLL path again. Emulated: equal to the
+  stock routines for bars, bars + DSC (both slice layouts), DSC off with bars
+  kept, and back to plain. The one leftover is `0xA000` = `FF`, which every
+  stock video start writes anyway (`f_3623` at `0x2007`).
+- **Panel reads on page 0, documented commands only:** `9F 00`, then `0A 0E
+  0F 05 8F 49 54 0B` and `A2` (8 bytes), then `9F 01` again, at every wake
+  with the read bit. So also at the restore's wake, where `05`/`0E` show what
+  the panel counted while the DSC video ran. No reads on page 1 any more.
+
+What the tests (`decksight-dsc-test.py 0`-`4`) decide:
+- **0, bars without DSC:** must show bars. That proves the bars mode works
+  when switched mid-stream. If it's black, mid-stream switching of the
+  bridge's video set-up itself is suspect.
+- **1/2, bars through the encoder:** a picture means encoder and panel
+  decoder both work, so the fault is on the eDP input side. Black with
+  `DSC_DEBUG_2` = `00` points at the panel side; check `A2`, `0E` and `05`.
+- **3/4, as E20,** now with page-0 reads before and after.
+- `A2` = our PPS means the panel took it. The OTP's PPS means our 0x0A packet
+  didn't stick.
+
+If everything is black even with bars, the next step is Analogix's order:
+the DSC table in place before the bridge's own start-up. On the Deck that is
+the EC's power-up path, which risks a black boot, so it needs a separate
+decision.
+
+### E21 on the Deck and E22: the DSI timing (2026-12-06)
+
+**E21 results:**
+- **Test 0 (bars, no DSC):** clean colour bars. Switching the bridge's video
+  set-up mid-stream works.
+- **The page-0 reads are real** (the status bits show the replies arrived).
+  After power-up the panel holds the PPS `12 00 00 89 30 80 0A 50` (DSC 1.2,
+  8 bpc, 8 bpp, 2640 lines: its start-up table).
+- **Test 1 (bars through the encoder):** rolling, corrupt static. This is the
+  first time the panel showed anything with DSC on. `A2` = **our PPS** (the
+  panel took it), `0E`/`05` = 0 (no DSI errors), `0F` = `40` (timing met),
+  `8F` = `04` (a new flag, likely a decoder error), `DSC_DEBUG_2` = `0x88`.
+  But this test can't work by design: the bridge's bar generator follows the
+  compressed 360-wide table (emulated: `htot` 416), so the encoder never gets
+  the 1080-pixel lines its PPS describes.
+- **Test 3 (eDP picture, as E20):** black. `A2` = our PPS, no DSI errors, but
+  `0F` = `00`: the panel's **"booster/timing met" bit is clear**.
+- **At the restore of test 3,** with the DSC table already in place before
+  the video started, `DSC_DEBUG_2` was `0x88` again at the hook (it reads `00`
+  while there's no video). So enabling the encoder mid-stream isn't the whole
+  story either.
+
+**The lane factor** (emulated, `f_3387` / `f_38F0`): the EC's table sets
+`0x01:9F` = `0x7B`, so the DSI PLL always runs the lanes 1.23x the data rate.
+The DSI line is only stretched in burst (x1.2, `f_38F0`). With `9F` = 0 the
+stock code uses x1.2 lanes in burst and exactly x1 otherwise, i.e. matched.
+At 60 Hz with 1248-pixel input lines (8.418 us):
+
+| timing | lanes | `VID_HLINE` | DSI line vs input |
+|---|---|---|---|
+| E19: events, `9F` 7B | 1.23x | 312 | 19% short |
+| E20/E21: burst, `9F` 7B | 1.23x | 375 | 2.4% short |
+| burst, `9F` 0 | 1.2x | 375 | +0.15% |
+| events, `9F` 0 | 1x | 312 | exact |
+
+Plain video tolerates the EC's mismatch; the DSC path evidently doesn't (the
+panel's timing check failed with the eDP input and passed with the bars).
+
+**E22** (`~/decksight-bridge/ocm-v1.06.F6-dsc-timing.bin`, build `0xF6`):
+E21 plus request bits 4-5 = the DSI timing while DSC runs (`DSC_TIMINGS`):
+- 0: E20's (burst, `9F` 7B)
+- 1: burst, `9F` 0
+- 2: events, `9F` 0 (exact)
+- 3: E19's (events, `9F` 7B)
+
+The switch writes `B1`'s transmit mode and `0x01:9F`, then the same stock
+apply; the threshold is `0x226` in burst and `0x1A8` in events (emulated,
+either factor). It refuses unless `9F` is the EC's `0x7B`, and off puts `0x7B`
+back. A timing change while on re-applies. Emulated: each timing equals the
+stock routines' result for that table, both ways. `regs` shows `0x01:9F`.
+`decksight-panel-probe.py request --dsc on --timing events-exact` (or
+`burst-matched`, `e20`, `e19`).
+SHA-256 `79f384809f831cbfd27b3789a47793f2206f704c92166328ea59e12cc2032252`.
+
+### The encoder errors are live (2026-12-06): a live sweep (NOTE: "live" is not proven, see E21 above)
+
+`dsc-debug` on the Deck: writing `0x88` or `00` to `DSC_DEBUG_2` changed
+nothing, but the register changed by itself: `88 88 88 88 00 00 00 88 88 88`.
+The `00`s line up with the restore's one-second output-off. So it is a
+**live status**: `00` with no picture coming in, `88` (buffer 00 over- and
+underflow) the whole time DSC video flows. The encoder never runs clean, so
+the black screen is on the bridge side.
+
+Because the status is live, settings can be tried with the picture up, no
+reflash: `decksight-panel-probe.py dsc-sweep` writes `H_BLANK` (`0x01:EF/F0`;
+56, 68, 168, 174, 185, 195, 202, 215, 230, 260) and then the input FIFO
+threshold (`0x20:E8/EC`; `0x150`-`0x200`, stock's set-up gives `0x1A8`),
+about 2 s each, and reads `DSC_DEBUG_2` six times per value. It writes only
+those four registers and puts them back. `decksight-dsc-test.py` runs it while
+the picture is up; don't press anything for the first 90 s. If no value runs
+clean, the next firmware applies candidates at the bridge's set-up instead (in
+case they only take effect there).
+
+### E19 on the Deck (2026-12-06): the encoder-error test
+
+**E19 result.** Black again in both tests. The panel took the standard `0x0A`
+PPS packet with no DSI error, like every other DSC packet, but `03` still reads
+`00`, and page-1 `C5` reads `00` (Chipone's "DSC off" value is `01`).
+Note: on page 1 this panel reads `00` for several standard registers that it
+must hold (`0C`, `52`, `04`), so `03` = `00` there doesn't prove the decoder
+is off.
+
+Ruled out since:
+- *The DSI host sending RGB packets instead of compressed ones.* In the
+  Synopsys DSI host map (Linux names `0xF4` `PHY_TMR_RD_CFG`), `0xF0` is
+  `DSC_PARAMETER`, and the stock code already sets its bit 0, compression
+  mode, for DSC (emulated diff of every DSI register, plain vs DSC: only
+  `0x3C`, `0x4C`, `0x50` and `0xF0` change).
+- *Missing panel commands.* Chipone's DSC scripts send `48 33`, sleep out,
+  display on, then the PPS (`0x0A`) and compression mode (`07 01`). We send
+  all of these except `48 33`, which is their 120 Hz setting; at 60 Hz we
+  keep `48 03`. Valve's own wake already sends `07 01` and `07 00`; ours
+  turns compression on again after the PPS.
+- *Analogix's `DSC_setting`.* Their driver defines it but never calls it, so
+  its `H_BLANK` formula is unproven, not a reference.
+
+Open: whether `DSC_DEBUG_2` = `88` (buffer 00 over- and underflow) keeps
+happening or was one event at the switch. Between the switch and the wake the
+DSI host is in command mode and doesn't take the encoder's output, so a
+latched `88` is expected either way.
+
+**The next test needs no new firmware (E19 stays):**
+`decksight-panel-probe.py dsc-debug` writes `0x02:7C` and nothing else.
+First it writes the set bits back (the usual way to clear error bits), then
+`00` if they stay set. After that it reads the register every 0.5 s for 5 s.
+`decksight-dsc-test.py` runs it while the picture is up, between `regs` and
+`results`. Outcomes:
+- it clears and stays clear: the encoder runs clean, so look at the panel side;
+- it comes back: the encoder keeps failing, so look at the bridge side
+  (timing, `H_BLANK`, slices);
+- it can't be cleared: no new information.
+
+The restore now also prints the bridge status it saw while waiting for DSC
+off. In E19 it was still on after 8 s, and only switched off at the desktop's
+own mode change. Results saved twice in one second no longer clash.
+
+### E18 on the Deck (2026-12-06) and E19
+
+**E18 result.** Black in both tests (suspend to recover). The link was fine,
+`VID_HLINE` 312 as planned, and the PPS read back correctly. The panel's DSI
+error count (`05`) read `00` after **every** DSC packet (`C6`, `C7`-`C9`,
+`07 01`): it took them all cleanly. Yet `03` (compression mode) read `00`
+after the `07 01`, so its decoder never turned on. `DSC_DEBUG_2`: `00`
+before the switch, `88` right after it (during the bridge's own re-apply,
+before any wake), then unchanged. It looks sticky, so it may be one glitch
+at the switch, not ongoing errors. The `03` = `50` seen "after the return"
+(and in E15/E17) is the results slot being changed later, not a panel answer.
+
+Also: after both tests the bridge still ran DSC. The restore's wake was never
+sent ("restarts not sent"), most likely because with the DSC table loaded the
+bridge doesn't take the desktop's 1240-pixel line as a stable picture.
+
+Chipone's 120 Hz bench script lets the pattern generator do DSC
+(`mipi.vesa.dscfile`); its commented manual equivalent is
+`mipi.write 0x07 0x01 0x00` and `mipi.write 0x0A <PPS>`: the **standard DSI
+PPS packet** (data type `0x0A`), with exactly our PPS bytes. We had only
+written the PPS into the panel's own `C7`-`C9`. The script also has
+`9F 01` / `C5 01 // DSC off`.
+
+**E19** (`~/decksight-bridge/ocm-v1.06.F3-dsc-test4.bin`, build `0xF3`,
+SHA-256 `8d4cb87908d2477ced1d046555352474f535920b4412366678514c3eaf784db7`):
+E18 plus:
+
+1. The standard PPS packet (type `0x0A`, all 128 bytes) after `C9` and before
+   `07 01`, with a `05` read after it (six error slots now, `0x375`-`0x37A`;
+   `DSC_DEBUG_2` samples move to `0x37B`-`0x37E`). The payload-FIFO wait is
+   16 x longer for the 32-word packet.
+2. A read of page-1 `C5` at the end of the reads (read only; Chipone's script
+   names `01` as DSC off).
+3. `drm_modecycle --dsc` (and so the test script) switches DSC off while it
+   still sends the 1248-pixel line, waits up to 8 s for the bridge's status to
+   show DSC off, and only then restores the desktop's mode.
+
+Emulator: all 88 `PanelDsc` tests pass, including the whole wake compared
+packet by packet with the `0x0A` packet's 128 bytes taken from `dsc_pps.py`.
+
+### E17 on the Deck (2026-12-06) and E18
+
+**E17 result.** The link stayed up (2 x 5.4G, lanes [7, 7], aligned) and the
+DSC wake completed (wakes with DSC 1, switches 1, `CMD_PKT_STATUS` `0x15`, the
+payload FIFO never full), but the screen stayed black in both tests (a suspend
+recovered it). While the picture should have been up, `DSC_DEBUG_2` (`0x02:7C`)
+read **`0x88`**: overflow and underflow on the encoder's buffer 00 (Analogix's
+header: bits 7-4 `FIFO_OF_ERR_BUF00-11`, bits 3-0 `FIFO_UF_ERR_BUF00-11`; it
+gives no clear-on-read rule). Panel reads: `05` (DSI error count) = `01`
+(E15 without DSC read `00`), `0E` = `01`, `03` = `50` (meaningless, as E15's
+`43`). In test 2 the EC restarted the display on the way back (state `0x13`),
+which reset the bridge, so its results were lost.
+
+A likely cause of the FIFO errors: E17's line didn't divide. The GPU sent 1242
+pixels = 3 x 414, so the compressed line is 414 x 3 bytes / 4 lanes = 310.5
+byte clocks, but the stock DSI set-up programs a whole number (`VID_HLINE` 311,
+emulated). Each line the DSI side runs half a byte clock longer than the input
+supplies: the encoder's buffer drifts until it over- or underflows.
+
+**E18** (`~/decksight-bridge/ocm-v1.06.F2-dsc-test3.bin`, build `0xF2`,
+SHA-256 `da65c3493b0c2077f36179c682e85285172c3491d8022a92ab9b5a813e1f3eb8`):
+E17 with:
+
+1. **An exact line.** Table 360 + 47/1/8 = 416; the GPU sends 1080 + 168 =
+   1248 = 3 x 416 (`drm_modecycle --dsc`: 8/16/144, about 148 MHz at 60 Hz);
+   the DSI line is exactly 312 byte clocks, and the stock code programs
+   `VID_HLINE` 312 (emulated). `H_BLANK` = 202 by Analogix's formula. The
+   input threshold `0x2DC5` computes for this table is `0x1A8` (E17's `0x1A5`).
+2. **Which packet the panel rejects.** A DCS read of `05` after each DSC
+   packet (`C6`, `C7`, `C8`, `C9`, `07 01`), kept at `0x375`-`0x379`. The
+   first non-zero count names the packet.
+3. **When the encoder errors appear.** `DSC_DEBUG_2` read (never written) just
+   before the switch, right after it, after the wake's DSC packets and after
+   its reads, at `0x37A`-`0x37D`. `0x88` already before the switch would mean
+   the bits are sticky or left from earlier.
+4. **Results kept.** `tools/decksight-dsc-test.py` now reads `regs` and
+   `results` while the test picture is up (before the restore, which can
+   restart the display and reset the bridge), and again afterwards.
+
+Emulator tests: as E17, plus the `05` reads in the wake (the packets in
+between are unchanged), the error counts and `DSC_DEBUG_2` samples stored, and
+the E18 table giving `VID_HLINE` 312 in the stock code. Fix v3, E13 and E15
+rebuild unchanged.
+
+### E16 on the Deck (2026-12-06): the eDP link dropped; E17 fixes the cause
+
+Both tests (two 540-wide slices, one 1080-wide) went black and needed a
+suspend. The bridge side was right while the picture should have been up:
+table 360 + 45/1/8, `VID_PKT_SIZE` 360, `VID_HLINE` 311, DSI `0xF0` = 1,
+`DSC_EN` on, `H_BLANK` 195, the PPS read back exactly, and `DSC_DEBUG_2` =
+`00` (no encoder FIFO errors). But the panel was never woken (DSI still in
+command mode, `CMD_PKT_STATUS` `0x12`: command FIFO full, no reads, no DSC
+packets sent), and the eDP link showed **2 x 1.62G, lanes [0, 0], not
+aligned** (every good run: 2 x 5.4G, lanes [7, 7], aligned). DSC stayed on
+after the restore because no wake ever completed.
+
+Cause: E16's switch called `0x2DC5` (input FIFO set-up) with the link up. It
+ends by writing DPCD `0x100`/`0x101` = `06 82`, the receiver's pre-training
+default (1.62 Gbps); stock calls it only before video starts. The link dropped,
+and the PLL routine called next read that 1.62. The emulator test compared
+E16 against the same routines in the same order, so it couldn't see it.
+
+**E17** (`~/decksight-bridge/ocm-v1.06.F1-dsc-test2.bin`, build `0xF1`, SHA-256
+`680ea08a385ecf76e83b839a66811bb4e0e2ba13f1b248c2866096d5f9aaef29`): the
+same, but instead of calling `0x2DC5` it sets only what that routine computes
+for our two tables: IRAM `0x61` (lane rate /3) and the input threshold
+(`0x20E8`/`0x20EC` = `0x1A5` with DSC, `0x1A4` without). `0x7010` bit 7 is
+already set at power-up. New test: with the link trained at 5.4 Gbps, the
+switch on and off writes nothing at DPCD `0x100`-`0x1FF`. The reference now
+runs `0x2DC5` once at power-up, as on the Deck, and undoes its link write in
+the switch. The test tool and `drm_modecycle --dsc` now require `0xF1`; the
+flash tool lists `0xF0` as broken.
+
+### E16: the DSC encoder test (built 2026-12-06; superseded by E17 and E18, above)
+
+`~/decksight-bridge/ocm-v1.06.F0-dsc-test.bin`, build `0xF0`, SHA-256
+`a30a0581e2eeda04a9b5fc6f225c036cf5bf789b29e81a54847e0c91f0c881bb` =
+Fix v3 (E11) + `--panel-dsc` (E13's probe frame and E15's results zones and
+wake reads, without E15's scaler test). Built with:
+
+```
+python3 tools/bios/ocm_patch.py STOCK OUT --version-build 0xF0 --panel-restart --fast-restart \
+  --native-brightness --advertise-oled --follow-panel-enable --valve-only --advertise-hbr2 --panel-dsc
+```
+
+Nothing changes until asked: with no request every wake is exactly E11's.
+
+**Request** (DPCD `0x33E`): bit 0 = read the panel in the next wake, bit 1 =
+DSC on, bit 2 = one 1080-wide slice instead of two 540-wide (only with bit 1).
+**Status** (`0x33F`): bit 0 reads done, bits 1-2 what the bridge is running,
+bits 4-7 reads with no reply shown. Results (zones 4-5, `0x340`+): the reads
+(`03` compression mode first, then `49`, `0A`-`0F`, `05`, `54`, `52`, `04`),
+and at `0x370`: `CMD_PKT_STATUS` after the DSC commands, the OR of it after
+every payload word (bit 3 = payload FIFO full), wakes with DSC commands,
+bridge switches, refusals.
+
+**The bridge switch** (asleep-A1 hook, as E15's size switch): only from the
+EC's exact table (1080 + 136/1/24, so going back writes constants; otherwise
+the request is dropped and counted). On: the table becomes 360 + 45/1/8,
+`H_BLANK` (`0x01:EF`) = 195, `0x01:B1` bit 1, `DSC_EN` (`0x01:40` bit 0), and
+112 PPS bytes to `0x02:80`-`0xEF` (8 bpc / 8 bpp, slices 540x20 or 1080x20,
+from `tools/bios/dsc_pps.py`). Then the stock apply of `0x2078` (`f_0666`,
+`f_3712`, timing, DSI set-up), plus `0x2DC5` (input FIFO; `DSC_EN` sets IRAM
+`0x61`, lane rate /3; in E17 only its results, see above) and `0x13C0` (the
+DSI PLL, as at every video start), then a host reset. Off: the EC's table, both flags off, the same apply
+(`H_BLANK` and the PPS stay; nothing uses them without `DSC_EN`). A slice
+change while on only rewrites the PPS and re-applies.
+
+**The panel** (every wake while DSC runs): a new record right after the wake's
+`9F 01` + `B4` write (so `FD 5A 5A` unlocked and page 1 selected, as Chipone's
+script has it), before video mode: `C6 11 8A` (`88` for one slice), `C7` + PPS
+bytes 0-31, `C8` + 32-63, `C9` + 64-87 (DCS long writes of 33/33/25 bytes),
+then compression mode on (`07 01`, after the wake's own `07 01`, `07 00`). Then
+the reads. `48` stays `03` (60 Hz).
+
+**The GPU side** (E16/E17; E18 uses 47 and 1248, above): 3x the table's line, 1080 + 162 = 1242. `drm_modecycle.py
+--dsc` keeps the script's front porch and sync (8/16) and makes the back porch
+138: 147.55 MHz at 60 Hz, well under the ~200 MHz limit.
+
+**Emulator tests** (`PanelDsc`, plus every E11 test): the switch leaves
+exactly the state the stock routines give for that table (all XDATA and IRAM,
+both ways and for a slice change); refused unless the EC's table; nothing
+unless asleep in A1 with the fix on; the wake is E11's with the DSC packets
+inserted, and still E11's when `0x1340`+ isn't RAM; the panel's PPS split
+equals Chipone's 8 bpp lines byte for byte; reads come after `07 01`; stack
+no deeper than stock's own `video_init` path. Fix v3, E13 and E15 rebuild
+unchanged.
+
+**How to test** (one command per test; Deck buttons answer; DSC is switched
+off before the desktop returns; suspend undoes everything):
+
+```
+sudo python3 tools/decksight-bridge-flash.py write ~/decksight-bridge/ocm-v1.06.F6-dsc-timing.bin   (E22)
+(shut down fully, power on)
+sudo python3 tools/decksight-dsc-test.py 1     two slices, events, lanes exactly 2x (exact line)
+sudo python3 tools/decksight-dsc-test.py 2     two slices, burst, lanes and line 1.2x
+sudo python3 tools/decksight-dsc-test.py 3     one slice, events, exact
+sudo python3 tools/decksight-dsc-test.py 4     one slice, burst, 1.2x
+(0 = the bridge's colour bars without DSC, 5 = E20's timing)
+```
+
+Each test saves the panel's read-back and the bridge registers read while the
+picture is up (`regs`: table, `DSC_EN`, `H_BLANK`, `DSC_DEBUG_2` FIFO errors,
+PPS checked against what E16 wrote) under `~/decksight-dsc/`.
+
+What the answers mean: a correct picture = the encoder works and the panel
+decodes it (next: 90 Hz, then 120 Hz with `48 33`, the latter over 200 MHz:
+only with an explicit go-ahead). Black or noise with `03` reading `01` and no
+`DSC_DEBUG_2` errors points at the panel side (PPS or `C6`); FIFO errors point
+at the bridge side (`H_BLANK`, slices). Remaining risks as above: slice support,
+`H_BLANK`'s exact meaning, whether the panel takes the PPS after sleep out.
 
 ## Preventing the fault instead of correcting it: D-PHY experiments
 

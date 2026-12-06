@@ -98,7 +98,22 @@ Experiments (D-PHY settings where r04 differs from the Linux driver):
                       short replies. Replies at 0x1340-0x1359 and byte counts
                       at 0x1360-0x136F (mailbox page 0x13). DSC on is not
                       told to the panel: expect a broken picture until off.
-  --bridge-start      --valve-only, and the bridge owns the panel start-up, as
+  --panel-dsc         --panel-probe (E16) with E15's wake reads, and instead of
+                      E15's scaler test the bridge's own DSC encoder (3:1):
+                      DPCD 0x33E bit 1 = DSC on, bit 2 = one 1080-wide slice
+                      instead of two 540-wide. At the next video start while
+                      the panel sleeps: the compressed table (360 wide),
+                      H_BLANK, DSC_EN and the PPS, then the stock apply. In
+                      every wake while on, after the wake's 9F 01: C6 11 8A
+                      (88), the PPS in C7/C8/C9, then 07 01. The GPU must send
+                      3x the table's line (E18: 360 + 47/1/8, so 1080 + 168).
+                      E18 also reads the panel's 05 after each DSC packet
+                      and DSC_DEBUG_2 before/after the switch, after the
+                      wake's packets and after its reads. E19 adds the
+                      standard DSI PPS packet (type 0x0A, 128 bytes) before
+                      07 01, and reads page-1 C5 (05s at 0x375-0x37A,
+                      DSC_DEBUG_2 at 0x37B-0x37E).
+  --bridge-start     --valve-only, and the bridge owns the panel start-up, as
                       on Galileo: at the first video start after power-up the
                       DSI host is held off (PWR_UP = 0), so the EC's start-up
                       packets reach nothing; when the EC is done: command
@@ -343,6 +358,17 @@ READ_TICKS = 34                   # Galileo 0x41B3: up to 0x22 polls, one per ms
 GEN_PLD_DATA = 0x70               # generic payload FIFO (read side), one 32-bit word per pop
 PLD_R_EMPTY = 4                   # CMD_PKT_STATUS bit: read payload FIFO empty
 EC_INFO1, DSC_FLAG = 0x01B1, 0x02  # EC panel table byte 0xB1, bit 1 = DSC
+# E20: 0xB1 bits 3-2 = the DSI transmit mode (Analogix's REG_PANEL_TRANS_MODE: 0 non-burst
+# pulses, 1 non-burst events, 2 burst). The EC's table: 1. With DSC the bridge runs burst:
+# the stock set-up then makes VID_MODE_CFG burst and the DSI line 1.2x faster (375 byte
+# clocks for 312), the 1.2 in Analogix's H_BLANK formula. Emulated; E16-E19 ran non-burst,
+# and the encoder's buffer over- and underflowed the whole time (DSC_DEBUG_2 live 0x88).
+# Why it matters: this Deck's table has 0x9E bit 6 + 0x9F = 0x7B, so the DSI PLL (f_3387 in
+# 0x13C0) always runs the lanes 1.23x faster than the pixels. Burst stretches the DSI line by
+# 1.2 (f_38F0 in timing_recalc) to match: 375 byte clocks at 1.23x = the input line (-2%).
+# Non-burst kept 312, a DSI line 19% shorter than the input's: fine for plain pixels, but
+# the encoder can't produce a compressed line that early.
+TRANS_MASK, TRANS_EVENTS, TRANS_BURST = 0x0C, 0x04, 0x08
 DSC_IRAM = (0x9A, 0x9D)           # f_0666 sets both to 2 with the DSC flag, 1 without (emulated)
 DSI_SETUP, TIMING_RECALC = 0x0103, 0x213F
 DSI_DSC = 0xF0                    # bridge DSI register: dsi_setup writes 1 with DSC, nothing without
@@ -371,6 +397,75 @@ FULL_SIZE = (1080, 1920)          # the EC's table on this Deck; the only size s
 SCALER_CLEAR_BYTES = 0x3F         # 0x1340-0x137E, then RAM_MARK
 SMALL_SIZE = (720, 1280)
 WINDOWS = {720: (719, 1279), 1080: (1079, 1919)}   # 2A/2B end column/page
+# --panel-dsc (E16): the bridge's DSC encoder (brief: "3:1 DSC (VESA) on its MIPI
+# output"; register names from Analogix's Chicago driver), with the panel told as
+# Chipone's own 120 Hz DSC bench script does (page 1: C6, then the PPS in C7-C9).
+# E12 only flipped the table's DSC flag (no PPS, DSC_EN, H_BLANK or compressed
+# table, panel not told); this is the whole set.
+REQ_ONE_SLICE = 0x04              # E16: one slice 1080 wide (AYN's layout), not two 540 wide (Chipone's)
+REQ_BARS = 0x08                   # E21: the bridge's own colour bars (Analogix VIDEO_BIST_MODE), with or
+                                  # without DSC: video timed by the bridge itself, the eDP input ignored
+# E22: request bits 4-5 = the DSI timing while DSC runs (DSC_TIMINGS). The EC's table has 0x01:9F =
+# 0x7B: f_3387 then runs the lanes 1.23x the data rate in every mode; with 9F = 0 it uses 1.2 in
+# burst (the same 1.2 f_38F0 stretches the line by) and exactly 1x otherwise. E19 (events, 7B: line
+# 19% short of the input's) and E20 (burst, 7B: 2.4% short) both mismatched; on the Deck E21's eDP
+# test read 0F = 00 (the panel's "timing met" bit clear) where the bridge-timed bars read 40.
+REQ_TIMING_SHIFT, REQ_TIMING = 4, 0x30
+LANE_FACTOR, EC_LANE_FACTOR = 0x019F, 0x7B
+DSC_TIMINGS = ((TRANS_BURST, EC_LANE_FACTOR),     # 0: E20 (burst, lanes 1.23x, line 1.2x)
+               (TRANS_BURST, 0),                  # 1: burst, lanes and line both 1.2x
+               (TRANS_EVENTS, 0),                 # 2: the EC's events mode, lanes exactly 2x the data: exact
+               (TRANS_EVENTS, EC_LANE_FACTOR))    # 3: E19 (events, lanes 1.23x)
+DSC_BITS = REQ_DSC | REQ_ONE_SLICE | REQ_BARS | REQ_TIMING
+# E21: 0xB1 bit 5 (VIDEO_BIST_MODE): f_0666 then sets IRAM 0x5D = 0x20, timing_recalc and f_3387
+# skip their 1.2/1.23 line and lane stretches, and the stock video start (0x208F) calls f_32F7
+# instead of the input FIFO set-up: the DSI PLL from the table alone (not the DP M/N),
+# TEST_PATTERN_CTRL (0x01:ED) = DISPLAY_BIST_EN, the threshold; then a short delay and a host
+# reset. Emulated: same packet size/line time as without bars, lanes 1/3 with DSC.
+VIDEO_BIST = 0x20
+BIST_START = 0x32F7               # f_32F7, as the stock firmware at 0x2094
+TEST_PATTERN_CTRL, DISPLAY_BIST_EN = 0x01ED, 0x08
+DELAY_BUSY = 0x3DAB               # R7 x 9 x 256 djnz; stock waits R7 = 10 after f_32F7
+DSC_PLAIN = (1080, 136, 1, 24)    # the EC's table on this Deck: H active, HFP, HSYNC, HBP (0x01:A0-A7)
+DSC_TABLE = (360, 47, 1, 8)       # 3:1: the GPU sends 1080 + 3 x 56 = 1248 per line (E18; E16/E17
+                                  # used 45: 1242 = 3 x 414, a DSI line of 310.5 byte clocks)
+DSC_CTRL, DSC_EN = 0x0140, 0x01   # R_DSC_CTRL_0 bit 0 (bit 7 is the flash code's READ_STATUS_EN)
+H_BLANK = 0x01EF                  # H_BLANK_L/H: Analogix's DSC_setting writes (blank x 3) x 1.2 + 1 (202 for E18)
+DSC_H_BLANK = sum(DSC_TABLE[1:]) * 3 * 12 // 10 + 1
+PPS_XDATA, PPS_BRIDGE_BYTES = 0x0280, 112   # PPS_REG_0-111 (page 0x02 0x80-0xEF)
+PPS_PANEL_PARTS = ((0xC7, 0, 32), (0xC8, 32, 32), (0xC9, 64, 24))   # Chipone: PPS bytes 0-87
+DSC_C6 = {540: (0x11, 0x8A), 1080: (0x11, 0x88)}   # Chipone 2 decoders x 540 / AYN 1 x 1080
+DSI_PLL = 0x13C0                  # the PLL from the DP M/N (and IRAM 0x61), as at every video start
+# 0x2DC5 (input FIFO set-up) must NOT run while the link is up: it ends by writing DPCD
+# 0x100/0x101 = 06 82, the receiver's pre-training default (1.62 Gbps). E16 called it and
+# the eDP link dropped (2 x 1.62G, lanes not trained, black). E17 sets only what it computes
+# for our two tables (emulated; checked by the tests): IRAM 0x61 and the threshold.
+INPUT_FIFO = 0x2DC5
+LANE_DSC_IRAM = 0x61              # 1 = DSC_EN: dsi_pll_setup makes the lane rate x2 instead of x6
+INPUT_THRESHOLD = (0x20E8, 0x20EC)   # low, high
+THRESHOLDS = {False: 0x01A4, True: 0x0226}   # what 0x2DC5 computes for the EC's table / the 3:1 table
+DSC_EVENTS_THRESHOLD = 0x01A8                # E22: the 3:1 table in events mode (either lane factor; emulated)
+                                             # in burst (E20; E18/E19 non-burst 0x1A8, E17 0x1A5)
+COMPRESSION_ON = (GEN_HDR, 0x01 << 8 | 0x07)  # DSI compression mode packet, enable
+PPS_PACKET, PPS_PACKET_BYTES = 0x0A, 128      # E19: the standard DSI PPS long packet (Chipone's bench
+                                              # script: mipi.write 0x0A <PPS>, then 0x07 0x01)
+PAGE_1 = (GEN_HDR, 0x01 << 16 | 0x9F << 8 | 0x15)   # the wake's 9F 01 (after FD 5A 5A)
+# E21: only commands the ICNA3512 datasheet lists (it has no 03h, 0Ch, 0Dh: E16-E20's "03 = 00" meant
+# nothing), read on page 0 (9F 00 first, 9F 01 back after): E16-E20 read with page 1 selected.
+# 0A power mode, 0E bit 0 = error on DSI, 0F self-diagnostic (D7 OTP loaded, D6 booster/timing
+# met, D0 checksum), 05 DSI error count, 8F error flags, 49 DSI mode, 54, 0B, A2 RDPPS: the
+# first 8 bytes of the panel's PPS (ours: 11 00 00 89 30 80 07 80; its OTP's: 12 00 00 A0 ...)
+DSC_READS = ((0x0A, 1), (0x0E, 1), (0x0F, 1), (0x05, 1), (0x8F, 1), (0x49, 1), (0x54, 1), (0x0B, 1),
+             (0xA2, 8))
+PAGE_0 = (GEN_HDR, 0x00 << 16 | 0x9F << 8 | 0x15)
+# E19: + C5 (still on page 1 at the reads): Chipone's script has "9F 01, C5 01 // DSC off". Read only.
+DSC_SENT = 0x1370                 # CMD_PKT_STATUS after the commands, OR of it after each payload word
+                                  # (bit 3: payload FIFO full), wakes with DSC, switches, refusals
+DSC_ERRORS = 0x1375               # E18-E20: the panel's 05 after each DSC packet (0x1375-0x137A). E21: not
+                                  # read any more (it was read on page 1, so not the documented 05h)
+DSC_DEBUG = 0x027C                # DSC_DEBUG_2: bits 7-4 FIFO overflow, 3-0 underflow (BUF00-11)
+DSC_DEBUG_AT = 0x137B             # E18: DSC_DEBUG_2 before a switch, after it, after the wake's DSC
+                                  # commands, after the wake's reads (E19: 0x137B-0x137E)
 DISPLAY_OFF_TICKS = 20            # display off -> sleep in (r04 waits 64 ms; fix4 20)
 FOLLOW_MS = 1000                  # state A5: panel enabled this long (1130 ms) with no new "video
                                   # stable". On the Deck it came up to about 635 ms after enable
@@ -1007,6 +1102,23 @@ def _bridge_start(source, settle, ec_timeout):
     return source
 
 
+def _dsc_record_at(records):
+    """Where E16's record goes in a wake: after the packet that follows the
+    last 9F 01 (the B4 write), before video mode. FD 5A 5A must come first."""
+    if records.count(PAGE_1) != 1:
+        raise PatchError("the wake's 9F 01 not found")
+    page = records.index(PAGE_1)
+    unlock = (GEN_PLD_DATA, 0x5A5AFD)
+    if unlock not in records[:page]:
+        raise PatchError("no FD 5A 5A before the wake's 9F 01")
+    after = next(i for i in range(page + 1, len(records)) if records[i][0] == GEN_HDR) + 1
+    if records[after] not in ((MODE_CFG, 0), (PWR_UP, 0)):
+        raise PatchError("expected video mode (or the link reset) after the wake's B4 write")
+    if any(r[0] == GEN_HDR and r[1] & 0xFFFF == 0x9F15 for r in records[page + 1:after]):
+        raise PatchError("another page select after 9F 01")
+    return after
+
+
 def wake_records(fast=False, brightness=False, link_reset=True, linux=False):
     """The restart without its first part (display off, sleep in, wait): it
     starts at the switch to command mode. Order B keeps the link reset as
@@ -1039,7 +1151,7 @@ def _dsi_write32(register, value):
     return "\n".join(lines)
 
 
-def _panel_probe(source, scaler=False):
+def _panel_probe(source, scaler=False, dsc=False):
     """--panel-probe (E12): runs from the main loop while the panel is asleep,
     the video is back (state A1) and the wake has not been sent. Jumped to, not
     called, so the reads stay at the restart's stack depth (loop hook + 4)."""
@@ -1059,7 +1171,8 @@ def _panel_probe(source, scaler=False):
                 ljmp  probe
     sm_go:      mov   dptr, #{STATE:#06x}""")
     status = f"{DSI_PAGE << 8 | CMD_PKT_STATUS:#06x}"
-    table = "\n".join(f"    db {cmd:#04x}, {n}" for cmd, n in (SCALER_READS if scaler else PROBE_READS))
+    reads = DSC_READS if dsc else SCALER_READS if scaler else PROBE_READS
+    table = "\n".join(f"    db {cmd:#04x}, {n}" for cmd, n in reads)
     text = f"""
     ; DSC output switch: the EC table's flag, the two IRAM copies f_0666 makes of
     ; it, then the stock DSI set-up, timing and host reset, as at a video start
@@ -1251,11 +1364,13 @@ def _panel_probe(source, scaler=False):
 probe_reads:
 {table}
 """
-    if not scaler:
+    if not (scaler or dsc):
         return source + text
     first, last = "    pb_reads:   mov", "    ; DCS read of command PROBE_READS[R4]"
     if text.count(first) != 1 or text.count(last) != 1:
         raise PatchError("probe reads not found")
+    if dsc:                       # E16: its own switch instead of E12's flag-only one
+        return source + _dsc_asm() + text[text.index(last):]
     return source + text[:text.index(first)] + _scaler_asm() + text[text.index(last):]
 
 
@@ -1469,11 +1584,412 @@ upscale_params:
 """
 
 
+def dsc_tables():
+    """{slice width: C6's two bytes + the 112 PPS bytes the bridge takes}. The
+    panel gets bytes 0-87 of the same PPS in C7-C9 (Chipone's split)."""
+    import dsc_pps
+    tables = {}
+    for width, c6 in DSC_C6.items():
+        pps = dsc_pps.pack(dsc_pps.config_8bpp(width))
+        if any(pps[PPS_BRIDGE_BYTES:]):
+            raise PatchError("PPS bytes past the bridge's 112 are not zero")
+        tables[width] = bytes(c6) + pps[:PPS_BRIDGE_BYTES]
+    return tables
+
+
+def _table_bytes(values):
+    """((address, byte), ...) for the four 16-bit H values at 0x01:A0-A7."""
+    return tuple((0x01A0 + 2 * i + k, v >> (8 * k) & 0xFF) for i, v in enumerate(values) for k in (0, 1))
+
+
+def _dsc_asm():
+    """--panel-dsc (E16, fixed in E17). Replaces E12's flag-only DSC switch and E15's scaler
+    test. In the asleep-A1 hook: when the wanted DSC state (DPCD 0x33E bits
+    1-2, bit 2 only with bit 1) differs from what runs (0x33F), write the 3:1
+    table, H_BLANK, the DSC flag, DSC_EN and the PPS (or the EC's table and both
+    flags off), then what the stock firmware runs for a new table (0x2078:
+    f_0666, f_3712, timing, DSI set-up), plus what the input FIFO set-up
+    (0x2DC5) computes (IRAM 0x61: lane rate /3; the threshold) but NOT its
+    DPCD 0x100/0x101 write, which dropped the eDP link in E16, then the DSI PLL
+    (0x13C0, as at every video start) and a host reset. Only from exactly the EC's table (so off can write
+    constants). In the wake (TEST_RECORD after its 9F 01 + B4, so page 1 is
+    selected and unlocked): C6, C7, C8, C9, then the compression mode packet;
+    then the reads, if asked."""
+    check = "".join(f"""
+                mov   dptr, #{address:#06x}
+                movx  a, @dptr
+                cjne  a, #{value:#04x}, ds_refuse_j""" for address, value in _table_bytes(DSC_PLAIN)) + f"""
+                mov   dptr, #{EC_INFO1:#06x}            ; E20: and the EC's transmit mode
+                movx  a, @dptr
+                anl   a, #{TRANS_MASK:#04x}
+                cjne  a, #{TRANS_EVENTS:#04x}, ds_refuse_j
+                mov   dptr, #{LANE_FACTOR:#06x}          ; E22: and the EC's lane factor
+                movx  a, @dptr
+                cjne  a, #{EC_LANE_FACTOR:#04x}, ds_refuse_j"""
+    write = lambda values: "".join(f"""
+                mov   dptr, #{address:#06x}
+                mov   a, #{value:#04x}
+                movx  @dptr, a""" for address, value in _table_bytes(values))
+    status = f"{DSI_PAGE << 8 | CMD_PKT_STATUS:#06x}"
+    tables = dsc_tables()
+    db = lambda data: "\n".join("    db " + ", ".join(f"{b:#04x}" for b in data[i:i + 16])
+                                for i in range(0, len(data), 16))
+    errors = lambda k: ""          # E21: no reads on page 1
+    parts = "".join(f"""
+                mov   r2, #{cmd:#04x}
+                mov   r3, #{2 + first}
+                mov   r4, #{count}
+                lcall dl_write{errors(1 + i)}""" for i, (cmd, first, count) in enumerate(PPS_PANEL_PARTS))
+    count = lambda address: f"""
+                mov   dptr, #{address:#06x}
+                movx  a, @dptr
+                inc   a
+                movx  @dptr, a"""
+    debug = lambda k: f"""
+                mov   dptr, #{DSC_DEBUG:#06x}
+                movx  a, @dptr
+                mov   dptr, #{DSC_DEBUG_AT + k:#06x}
+                movx  @dptr, a"""
+    return f"""
+    ; E16: the bridge's DSC encoder, when what is wanted differs from what runs
+    probe:      lcall ds_want
+                mov   r3, a
+                mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                anl   a, #{DSC_BITS:#04x}
+                xrl   a, r3
+                jnz   ds_change
+                ljmp  sm_go
+    ds_change:{debug(0)}
+                mov   a, r3
+                jb    acc.1, ds_on
+                mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                jb    acc.1, ds_off_j
+                ljmp  ds_bars                       ; E21: DSC stays off, only the bars change
+    ds_off_j:   ljmp  ds_off
+    ds_refuse_j: ljmp ds_refuse
+    ds_on:      mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                jnb   acc.1, ds_check
+                ljmp  ds_mode                       ; on already: only the slices or the timing change
+    ds_check:{check}{write(DSC_TABLE)}
+                mov   dptr, #{H_BLANK:#06x}
+                mov   a, #{DSC_H_BLANK & 0xFF:#04x}
+                movx  @dptr, a
+                inc   dptr
+                mov   a, #{DSC_H_BLANK >> 8:#04x}
+                movx  @dptr, a
+                mov   dptr, #{DSC_CTRL:#06x}
+                movx  a, @dptr
+                orl   a, #{DSC_EN:#04x}
+                movx  @dptr, a
+    ds_mode:    mov   a, r3                         ; E22: the DSI timing asked for (DSC_TIMINGS)
+                swap  a
+                anl   a, #0x03
+                mov   r2, a
+                mov   dptr, #dsc_timings
+                rl    a
+                movc  a, @a+dptr
+                mov   r4, a                         ; transmit mode bits
+                mov   a, r2
+                rl    a
+                inc   a
+                movc  a, @a+dptr
+                mov   dptr, #{LANE_FACTOR:#06x}
+                movx  @dptr, a
+                mov   dptr, #{EC_INFO1:#06x}
+                movx  a, @dptr
+                anl   a, #{~TRANS_MASK & 0xFF:#04x}
+                orl   a, #{DSC_FLAG:#04x}
+                orl   a, r4
+                movx  @dptr, a
+    ds_pps:     mov   r6, #high(dsc_two)
+                mov   r7, #low(dsc_two)
+                mov   a, r3
+                jnb   acc.2, ds_copy
+                mov   r6, #high(dsc_one)
+                mov   r7, #low(dsc_one)
+    ds_copy:    mov   r2, #0                        ; the PPS into PPS_REG_0-111
+    ds_byte:    mov   dph, r6
+                mov   dpl, r7
+                mov   a, r2
+                add   a, #2                         ; past C6's two bytes
+                movc  a, @a+dptr
+                mov   r4, a
+                mov   a, r2
+                add   a, #{PPS_XDATA & 0xFF:#04x}
+                mov   dpl, a
+                mov   dph, #{PPS_XDATA >> 8:#04x}
+                mov   a, r4
+                movx  @dptr, a
+                inc   r2
+                cjne  r2, #{PPS_BRIDGE_BYTES}, ds_byte
+                sjmp  ds_bars
+    ds_off:{write(DSC_PLAIN)}
+                mov   dptr, #{EC_INFO1:#06x}
+                movx  a, @dptr
+                anl   a, #{~(DSC_FLAG | TRANS_MASK) & 0xFF:#04x}
+                orl   a, #{TRANS_EVENTS:#04x}               ; the EC's transmit mode again
+                movx  @dptr, a
+                mov   dptr, #{LANE_FACTOR:#06x}          ; E22: and its lane factor
+                mov   a, #{EC_LANE_FACTOR:#04x}
+                movx  @dptr, a
+                mov   dptr, #{DSC_CTRL:#06x}
+                movx  a, @dptr
+                anl   a, #{~DSC_EN & 0xFF:#04x}
+                movx  @dptr, a
+    ds_bars:    mov   dptr, #{EC_INFO1:#06x}            ; E21: VIDEO_BIST_MODE as asked
+                movx  a, @dptr
+                anl   a, #{~VIDEO_BIST & 0xFF:#04x}
+                mov   r2, a
+                mov   a, r3
+                anl   a, #{REQ_BARS:#04x}
+                jz    ds_bist
+                mov   a, #{VIDEO_BIST:#04x}
+    ds_bist:    orl   a, r2
+                movx  @dptr, a
+    ds_apply:
+{_dsi_write32(DSI_DSC, 0)}
+                lcall {TABLE_LOAD:#06x}                 ; as the stock firmware at 0x2078
+                mov   dptr, #{EC_INFO1:#06x}
+                movx  a, @dptr
+                jnb   acc.6, ds_dphy
+                lcall {DPHY_TIMING:#06x}
+    ds_dphy:    lcall {TIMING_RECALC:#06x}
+                lcall {DSI_SETUP:#06x}
+                lcall ds_want
+                jnb   acc.3, ds_input
+                jnb   acc.1, ds_bars_lane           ; E21: bars, as the stock video start
+                mov   {LANE_DSC_IRAM:#04x}, #0x01
+                sjmp  ds_bars_pll
+    ds_bars_lane: mov {LANE_DSC_IRAM:#04x}, #0x00
+    ds_bars_pll: lcall {BIST_START:#06x}             ; PLL from the table, DISPLAY_BIST_EN, threshold
+                mov   r7, #10
+                lcall {DELAY_BUSY:#06x}
+                sjmp  ds_reset
+    ds_input:   mov   dptr, #{TEST_PATTERN_CTRL:#06x}   ; E21: the eDP input again
+                movx  a, @dptr
+                anl   a, #{~DISPLAY_BIST_EN & 0xFF:#04x}
+                movx  @dptr, a
+                lcall ds_want                       ; 0x2DC5's results, not its DPCD 0x100 write
+                jnb   acc.1, ds_fifo_off
+                mov   {LANE_DSC_IRAM:#04x}, #0x01
+                mov   r2, #{THRESHOLDS[True] & 0xFF:#04x}
+                mov   r3, #{THRESHOLDS[True] >> 8:#04x}
+                jnb   acc.5, ds_fifo                ; E22: burst (timings 0-1)
+                mov   r2, #{DSC_EVENTS_THRESHOLD & 0xFF:#04x}
+                mov   r3, #{DSC_EVENTS_THRESHOLD >> 8:#04x}
+                sjmp  ds_fifo
+    ds_fifo_off: mov  {LANE_DSC_IRAM:#04x}, #0x00
+                mov   r2, #{THRESHOLDS[False] & 0xFF:#04x}
+                mov   r3, #{THRESHOLDS[False] >> 8:#04x}
+    ds_fifo:    mov   dptr, #{INPUT_THRESHOLD[0]:#06x}
+                mov   a, r2
+                movx  @dptr, a
+                mov   dptr, #{INPUT_THRESHOLD[1]:#06x}
+                mov   a, r3
+                movx  @dptr, a
+                lcall {DSI_PLL:#06x}                 ; the PLL again, as at a video start
+    ds_reset:   lcall {DSI_HOST_RESET:#06x}
+{_dsi_write32(MODE_CFG, 1)}{count(DSC_SENT + 3)}
+                lcall ds_want
+                mov   r3, a
+                mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                anl   a, #{~DSC_BITS & 0xFF:#04x}
+                orl   a, r3
+                movx  @dptr, a{debug(1)}
+                ljmp  sm_go
+    ds_refuse:  mov   dptr, #{PROBE_REQUEST:#06x}       ; not the EC's table: drop the request
+                movx  a, @dptr
+                anl   a, #{~DSC_BITS & 0xFF:#04x}
+                movx  @dptr, a{count(DSC_SENT + 4)}
+                ljmp  sm_go
+
+    ; A = the bits wanted: request bits 1-2 (none without bit 1), E21: bit 3 (bars)
+    ds_want:    mov   dptr, #{PROBE_REQUEST:#06x}
+                movx  a, @dptr
+                jb    acc.1, dw_on
+                anl   a, #{REQ_BARS:#04x}
+                ret
+    dw_on:      anl   a, #{DSC_BITS:#04x}
+                ret
+
+    ; the wake's TEST_RECORD: R4/R5 point at the next record
+    rs_test:    mov   a, r4                         ; the table pointer, on the stack
+                push  0xe0
+                mov   a, r5
+                push  0xe0
+                mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                jb    acc.1, dt_dsc
+                ljmp  tr_reads
+    dt_dsc:     mov   dptr, #{DSC_SENT + 1:#06x}
+                clr   a
+                movx  @dptr, a
+                mov   r2, #0xc6
+                mov   r3, #0
+                mov   r4, #2
+                lcall dl_write{errors(0)}{parts}
+                mov   r2, #{PPS_PACKET:#04x}             ; E19: the standard PPS packet, 128 bytes
+                mov   r3, #2
+                mov   r4, #{PPS_PACKET_BYTES}
+                lcall dl_raw{errors(4)}
+{_dsi_write32(GEN_HDR, COMPRESSION_ON[1])}
+                lcall dc_wait{errors(5)}
+                mov   dptr, #{status}
+                movx  a, @dptr
+                mov   dptr, #{DSC_SENT:#06x}
+                movx  @dptr, a{count(DSC_SENT + 2)}{debug(2)}
+    tr_reads:   mov   dptr, #{PROBE_REQUEST:#06x}
+                movx  a, @dptr
+                jb    acc.0, tr_read
+                ljmp  tr_done
+    tr_read:    mov   r7, #{GEN_PLD_DATA:#04x}          ; the data register before any read
+                mov   r5, #{PROBE_BASELINE & 0xFF:#04x}
+    tr_base:    mov   dph, #{DSI_PAGE:#04x}
+                mov   dpl, r7
+                movx  a, @dptr
+                mov   dph, #{PROBE_BASELINE >> 8:#04x}
+                mov   dpl, r5
+                movx  @dptr, a
+                inc   r5
+                inc   r7
+                cjne  r7, #{GEN_PLD_DATA + 4:#04x}, tr_base
+                mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                anl   a, #{DSC_BITS:#04x}
+                movx  @dptr, a
+{_dsi_write32(GEN_HDR, PAGE_0[1])}
+                lcall dc_wait                       ; E21: 9F 00, the user command set for the reads
+                mov   r4, #0
+                mov   r5, #{PROBE_DATA & 0xFF:#04x}
+    tr_next:    lcall pr_read
+                inc   r4
+                cjne  r4, #{len(DSC_READS)}, tr_next
+                lcall pr_drain
+{_dsi_write32(GEN_HDR, PAGE_1[1])}
+                lcall dc_wait                       ; 9F 01 again, as the wake left it
+                mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                anl   a, #0xf0
+                jz    tr_flags
+{_dsi_write32(PWR_UP, 0)}
+{_dsi_write32(PWR_UP, 1)}
+    tr_flags:   mov   dptr, #{PROBE_REQUEST:#06x}
+                movx  a, @dptr
+                anl   a, #{~REQ_READ & 0xFF:#04x}
+                movx  @dptr, a
+                mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                orl   a, #{REQ_READ:#04x}
+                movx  @dptr, a
+    tr_done:    mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                jnb   acc.1, tr_pop{debug(3)}
+    tr_pop:     pop   0xe0
+                mov   r5, a
+                pop   0xe0
+                mov   r4, a
+                ljmp  rs_next
+
+    ; DCS long write: command R2, then R4 bytes of the running slice layout's
+    ; table (dt_base) from byte R3. Payload words low byte first, like the
+    ; wake's records, then the header, the FIFO wait and a tick.
+    dl_write:   mov   a, r4
+                inc   a
+                mov   r5, a                         ; packet length
+                mov   r0, #{GEN_PLD_DATA:#04x}
+                mov   a, r2
+                lcall dl_put
+                mov   r2, #0x39                     ; R2 = the header's data type from here on
+                sjmp  dl_next
+    ; E19: a long packet of data type R2 with R4 bytes of the table from byte R3,
+    ; no command byte (no tick inside the packet, so R2 is safe until the header)
+    dl_raw:     mov   a, r4
+                mov   r5, a
+                mov   r0, #{GEN_PLD_DATA:#04x}
+    dl_next:    lcall dt_base
+                mov   a, r3
+                movc  a, @a+dptr
+                lcall dl_put
+                inc   r3
+                djnz  r4, dl_next
+    dl_pad:     cjne  r0, #{GEN_PLD_DATA:#04x}, dl_zero   ; fill the last word
+                mov   dptr, #{DSI_PAGE << 8 | GEN_HDR:#06x}
+                mov   a, r2
+                movx  @dptr, a
+                inc   dptr
+                mov   a, r5
+                movx  @dptr, a
+                inc   dptr
+                clr   a
+                movx  @dptr, a
+                inc   dptr
+                movx  @dptr, a
+                ljmp  dc_wait
+    dl_zero:    clr   a
+                lcall dl_put
+                sjmp  dl_pad
+
+    ; DPTR = the table for the slices running (status bit 2). The tick wait
+    ; (fold) uses R6/R7, so nothing is kept in them across a packet.
+    dt_base:    mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                mov   dptr, #dsc_two
+                jnb   acc.2, db_done
+                mov   dptr, #dsc_one
+    db_done:    ret
+
+    ; one payload byte to lane R0 (0x70-0x73); a word goes in with 0x73. Before
+    ; a word: wait (bounded, no tick) while the payload FIFO is full (bit 3).
+    ; After it: OR the status into the record, so a full FIFO shows.
+    dl_put:     cjne  r0, #{GEN_PLD_DATA:#04x}, dl_lane
+                mov   b, a
+                mov   r1, #0
+                mov   r7, #16                       ; E19: 16 x 256 polls (R7 is free inside a packet)
+    dl_full:    mov   dptr, #{status}
+                movx  a, @dptr
+                jnb   acc.3, dl_room
+                djnz  r1, dl_full
+                djnz  r7, dl_full
+    dl_room:    mov   a, b
+    dl_lane:    mov   dph, #{DSI_PAGE:#04x}
+                mov   dpl, r0
+                movx  @dptr, a
+                inc   r0
+                cjne  r0, #{GEN_PLD_DATA + 4:#04x}, dl_done
+                mov   r0, #{GEN_PLD_DATA:#04x}
+                mov   dptr, #{status}
+                movx  a, @dptr
+                mov   b, a
+                mov   dptr, #{DSC_SENT + 1:#06x}
+                movx  a, @dptr
+                orl   a, b
+                movx  @dptr, a
+    dl_done:    ret
+
+    ; the FIFO wait and a tick, like the wake's own records
+    dc_wait:    lcall ps_fifo
+                ljmp  wait_tick
+
+dsc_timings:
+{db(bytes(b for pair in DSC_TIMINGS for b in pair))}
+dsc_two:
+{db(tables[540] + bytes(PPS_PACKET_BYTES - PPS_BRIDGE_BYTES))}
+dsc_one:
+{db(tables[1080] + bytes(PPS_PACKET_BYTES - PPS_BRIDGE_BYTES))}
+"""
+
+
 def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False, gamma=None, sleep=False,
                         wake=False, linux=False, valve=False, only=False, start=False, hbr2=False,
-                        probe=False, scaler=False):
-    if scaler and not probe:
-        raise PatchError("--panel-scaler is built on --panel-probe (E13)")
+                        probe=False, scaler=False, dsc=False):
+    if (scaler or dsc) and not probe:
+        raise PatchError("--panel-scaler and --panel-dsc are built on --panel-probe (E13)")
+    if scaler and dsc:
+        raise PatchError("--panel-dsc replaces --panel-scaler's test: use one")
     gate, follow_rest = _follow_asm(sleep, wake, linux, valve) if follow else ((lambda label, off=None: ""), "")
     rs_go = f"""rs_go:      mov   dptr, #{ASLEEP:#06x}       ; asleep since the driver's "off": just wake it
                 movx  a, @dptr
@@ -1510,7 +2026,7 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
     bl_dispatch = f"""cjne  r1, #{BL_RECORD:#04x}, rs_notbl
                 ljmp  rs_bl
     rs_notbl:   """ if brightness else ""
-    if scaler:
+    if scaler or dsc:
         bl_dispatch += f"""cjne  r1, #{TEST_RECORD:#04x}, rs_nottest
                 ljmp  rs_test
     rs_nottest: """
@@ -1747,6 +2263,8 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
             if records.count(TEST_AFTER) != 1:
                 raise PatchError("the wake's 48 03 not found")
             records.insert(records.index(TEST_AFTER) + 1, (TEST_RECORD, 0))
+        if dsc:                   # E16: after the wake's 9F 01 (page 1, unlocked) and its B4 write
+            records.insert(_dsc_record_at(records), (TEST_RECORD, 0))
         return "\n" + _table_asm(records, label)
     source = _counters_asm(state_machine) + "\n" + follow_rest + routines + "\n" + _table_asm(restart_records(fast, brightness)) + (
         wake_table(False, "wake_a_table") + wake_table(True, "wake_b_table") if wake else "")
@@ -1868,7 +2386,7 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
     if probe:
         if not hbr2 or start:
             raise PatchError("--panel-probe is built on --advertise-hbr2 (E11)")
-        source = _panel_probe(source, scaler)
+        source = _panel_probe(source, scaler, dsc)
     if start:
         if not (valve and only and linux):
             raise PatchError("--bridge-start needs the --valve-only design")
@@ -1983,9 +2501,11 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
           follow_panel_enable=False, brightness_gamma=None, sleep_on_panel_off=False,
           wake_after_sleep=False, wake_order="A", proper_wake=False, valve_wake=False,
           valve_only=False, bridge_start=False, advertise_hbr2=False, panel_probe=False,
-          panel_scaler=False) -> Image:
-    if panel_scaler:
-        panel_probe = True        # E14 = E13 + the scaler test
+          panel_scaler=False, panel_dsc=False) -> Image:
+    if panel_scaler and panel_dsc:
+        raise PatchError("--panel-dsc replaces --panel-scaler's test: use one")
+    if panel_scaler or panel_dsc:
+        panel_probe = True        # E14 = E13 + the scaler test; E16 = E13 + DSC, with E15's wake reads
     if panel_probe and not advertise_hbr2:
         raise PatchError("--panel-probe is built on --advertise-hbr2 (E11)")
     if advertise_hbr2 and not (valve_only or bridge_start):
@@ -2040,13 +2560,13 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
                                              follow_panel_enable, brightness_gamma, sleep_on_panel_off,
                                              wake_after_sleep, linux, valve_wake, valve_only,
                                              bridge_start, advertise_hbr2, panel_probe,
-                                             panel_scaler)   # + counters
+                                             panel_scaler, panel_dsc)   # + counters
     elif probe_counters:
         patch_probe_counters(image)
     if native_brightness:
         patch_brightness_init(image, advertise_oled, follow_panel_enable, sleep_on_panel_off,
                               wake_after_sleep, wake_order, linux, valve_wake, valve_only,
-                              bridge_start, advertise_hbr2, panel_probe, panel_scaler)
+                              bridge_start, advertise_hbr2, panel_probe, panel_scaler or panel_dsc)
     if stop_wait is not None:
         patch_stop_wait(image, stop_wait)
     if clock_noncontinuous:
@@ -2095,6 +2615,10 @@ def main(argv=None):
     parser.add_argument("--panel-scaler", action="store_true",
                         help="--panel-probe (E14): reads move into the wake (after sleep out); on request the "
                              "bridge outputs 720x1280 and the wake sends 48 (03/02), 42 (scaler) and 2A/2B")
+    parser.add_argument("--panel-dsc", action="store_true",
+                        help="--panel-probe (E16): on request the bridge's DSC encoder (3:1) from the next "
+                             "video start, and the panel told in every wake (C6, PPS in C7-C9, 07 01); "
+                             "replaces --panel-scaler's test")
     parser.add_argument("--bridge-start", action="store_true",
                         help="--valve-only, and the bridge owns the panel start-up (Galileo): the DSI host "
                              "is held off while the EC sends its start-up, then the bridge starts the panel once")
@@ -2135,7 +2659,7 @@ def main(argv=None):
                       proper_wake=args.proper_wake, valve_wake=args.valve_wake,
                       valve_only=args.valve_only, bridge_start=args.bridge_start,
                       advertise_hbr2=args.advertise_hbr2, panel_probe=args.panel_probe,
-                      panel_scaler=args.panel_scaler)
+                      panel_scaler=args.panel_scaler, panel_dsc=args.panel_dsc)
     except PatchError as error:
         sys.exit(f"error: {error}")
     data = bytes(image.data)

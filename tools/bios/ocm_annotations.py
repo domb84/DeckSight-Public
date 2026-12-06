@@ -41,7 +41,18 @@ FUNCTIONS = {
     0x289C: ("porch_recalc", "only when bridge reg 0x01:0x92 bit 2 is set: recompute the porches "
                              "(timing_recalc) and rerun dsi_setup; called from video_stable_notify "
                              "before the EC is notified"),
-    0x213F: ("timing_recalc", "recomputes the DSI timing before dsi_setup (inferred)"),
+    0x213F: ("timing_recalc", "recomputes the DSI timing before dsi_setup; also writes 0x01:49 "
+                              "(bits 1-0 DSI ports 1/2/4, bits 3-2 B0 mode code, bit 4 panel order), "
+                              "PLL 0x7010 (bit 6 = no DSC, bit 7 = BIST) and 0x01:48 from ports/DSC/mode "
+                              "(0 for 1 port without DSC; 0x15 1 port + DSC). Ports > 1 are for the "
+                              "dual-port ANX753x parts: the ANX7580 has one MIPI port"),
+    0x13C0: ("dsi_pll_setup", "DSI PLL: lane rate = pixel clock x 24 bpp / (4 lanes x ports), x 1/3 "
+                              "with DSC_EN (IRAM 0x61); divider 0x7014 from the rate "
+                              "(>= 600/300/150/75); M/N at 0x20A0-0x20B4. No pixel-clock limit check"),
+    0x2DC5: ("input_fifo_setup", "from the panel-side line (0x0219/0x021A): if DSC_EN (0x01:40 bit 0, "
+                                 "R_DSC_CTRL_0 in Analogix's header; prints 'DSC.') x3, because the GPU "
+                                 "sends 3x the panel table's width and the bridge's encoder compresses "
+                                 "3:1; sets IRAM 0x61 = 1 (lane rate x2). Threshold to 0x20E8/0x20EC (max 0x700)"),
     0x1BB5: ("debug_printf", "printf-style debug output; format string pointer in R3:R2:R1 "
                              "(Keil generic pointer)"),
     0x1A98: ("keil_icase", "Keil ?C?ICASE: switch on a 16-bit value; inline table after the lcall "
