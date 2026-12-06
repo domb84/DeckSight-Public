@@ -58,6 +58,11 @@ BRIDGE_H_BLANK = 161             # the EC table's HFP 136 + HSYNC 1 + HBP 24: th
 SCALER_REQUEST = 0x33E           # E15 (decksight-panel-probe.py): bit 3 = 720x1280 output
 SCALER_720, SCALER_COMMANDS, SCALER_DSC = 0x08, 0x04, 0x02
 SCALER_TEST_BITS = 0x08 | 0x30 | 0x40 | 0x80   # 720, a 42 parameter, 48 02, 2A/2B: anything not normal
+DSC_OFF_SECONDS = 8               # E19: wait this long for the bridge to switch DSC off before the desktop's mode
+DSC_BUILDS, DSC_BITS = (0xF5, 0xF6), 0x3E   # E21/E22: request bit 1 = the bridge's DSC encoder, bit 2 = one slice,
+                                  # bit 3 = the bridge's own colour bars, (E22) bits 4-5 = the DSI timing (E16, 0xf0, drops the link)
+BARS = 0x08
+DSC_H_BLANK = 3 * (47 + 1 + 8)    # E18/E19's 3:1 table is 360 + 47/1/8: the GPU sends 3x its line (1080 + 168 = 1248 = 3 x 416)
 BRIDGE_LIMIT_KHZ = 200000      # 199.6 MHz worked (90 Hz); 210.6 MHz garbled the panel (2026-12-05)
 EDID_H_TIMINGS, EDID_V_TIMINGS = (32, 8, 100), (8, 2, 26)   # KWin's 143.18 MHz mode
 H_FP, H_SYNC, H_BP = 48, 32, 80
@@ -515,6 +520,14 @@ def main():
     ap.add_argument("--size", choices=tuple(SIZES), default="1080x1920",
                     help="720x1280: the E15 upscaler test. Needs `decksight-panel-probe.py request --size 720 ...` "
                          "first; puts the bridge back to full size (48 03, scaler off) before the desktop returns")
+    ap.add_argument("--dsc", action="store_true",
+                    help="E21 DSC test: 1248-pixel lines (1080 + 168, 3x the bridge's 3:1 table) at 60 Hz unless "
+                         "--rates says otherwise, output off first so the panel sleeps and wakes. Needs "
+                         "`decksight-panel-probe.py request --dsc on` first; switches DSC off again (and the "
+                         "output off and on) before the desktop returns")
+    ap.add_argument("--bars", action="store_true",
+                    help="E21 with --dsc: the bridge's own colour bars WITHOUT DSC (request --bars on, --dsc off): "
+                         "keeps the desktop's line length (the bridge ignores the picture anyway)")
     ap.add_argument("--dry-run", action="store_true", help="show connector, modes and plan only")
     ap.add_argument("--log")
     a = ap.parse_args()
@@ -529,6 +542,10 @@ def main():
     small = a.size != "1080x1920"
     if a.same_mode and small:
         ap.error("--same-mode uses the EDID's 1080x1920 mode; don't combine it with --size")
+    if a.bars and not a.dsc:
+        ap.error("--bars goes with --dsc (it is the E21 bars test without compression)")
+    if a.dsc and (small or a.same_mode):
+        ap.error("--dsc sets its own line length at full size; don't combine it with --size or --same-mode")
     if a.same_mode and (a.rates or a.h_timings or a.v_timings or a.max_rate_step):
         ap.error("--same-mode sets its own timing; don't combine it with rate or timing options")
     if a.link_check_extra:
@@ -548,7 +565,14 @@ def main():
         # keep the script's front porch and sync; the back porch makes the line as long as the
         # bridge's DSI line (720 + 161 = 881), like the 1080 modes (1240 vs 1241)
         H_BP = BRIDGE_H_BLANK - H_FP - H_SYNC
-    if small and not a.rates:
+    if a.bars and a.h_timings is None:   # bars without DSC: the EC table's line (1080 + 161), as the desktop
+        H_BP = BRIDGE_H_BLANK - H_FP - H_SYNC
+    elif a.dsc:
+        if a.h_timings is None:          # the script's front porch and sync; the back porch makes 168
+            H_BP = DSC_H_BLANK - H_FP - H_SYNC
+        if H_FP + H_SYNC + H_BP != DSC_H_BLANK:
+            ap.error(f"--dsc needs horizontal blanking {DSC_H_BLANK} (FP + SYNC + BP), not {H_FP + H_SYNC + H_BP}")
+    if (small or a.dsc) and not a.rates:
         a.rates = [60]                   # a test: one plain rate unless asked for more
     a.rates = a.rates or lua_rates
     a.rates = sorted(set(a.rates))
@@ -588,13 +612,31 @@ def main():
     if os.getuid() != 0:
         sys.exit("run as root (sudo)")
     scaler_aux = None
+    dsc_off_pending = False
     try:                                 # an E15 panel test asked for? (DPCD 0x33E, AUX-readable)
         brightness = load_tool("decksight-brightness")
         scaler_aux = brightness.Aux(brightness.find_aux())
         request = scaler_aux.read(SCALER_REQUEST, 1)[0]
     except Exception:
         scaler_aux, request = None, 0
-    if scaler_aux is not None and not (small or request & SCALER_COMMANDS and request & SCALER_TEST_BITS):
+    if a.dsc:
+        try:
+            flash = load_tool("decksight-bridge-flash")
+            mailbox = flash.Mailbox()
+            try:
+                flash.preflight(mailbox)         # EC idle, no other bridge users
+                build = mailbox.read8(0x01, 0x99)
+            finally:
+                mailbox.close()
+        except Exception as error:
+            sys.exit(f"--dsc: could not read the bridge firmware build ({error})")
+        wanted = BARS if a.bars else SCALER_DSC
+        if build not in DSC_BUILDS or scaler_aux is None or not request & wanted or a.bars and request & SCALER_DSC:
+            sys.exit("--dsc needs the E21/E22 bridge firmware (build 0xf5/0xf6) and the request first, e.g.\n"
+                     "  sudo python3 tools/decksight-panel-probe.py request --dsc on --read\n"
+                     "(--bars: request --bars on --dsc off --read)\n"
+                     f"(build {build:#04x}, DPCD {SCALER_REQUEST:#x} = {request:#04x})")
+    elif scaler_aux is not None and not (small or request & SCALER_COMMANDS and request & SCALER_TEST_BITS):
         scaler_aux.close()
         scaler_aux = None                # nothing to put back afterwards
     if small:
@@ -644,7 +686,7 @@ def main():
     time.sleep(1.5)
     subprocess.run(["systemctl", "stop", *gettys], capture_output=True)  # in case one raced us
 
-    fd = fb = saved = console = None
+    fd = fb = saved = console = current = None
     counts = {}
     vt_changed = False
     try:
@@ -663,7 +705,7 @@ def main():
             before = repro.snapshot(dev)
             t0 = time.time()
             transition = transition_rates(current, hz, a.rates, a.max_rate_step)
-            if a.same_mode or small:
+            if a.same_mode or small or a.dsc:
                 # Setting an identical mode again can be skipped by the kernel,
                 # so turn the output off first. Nothing else changes. For --size
                 # 720x1280 too: a mode change alone doesn't make the driver switch
@@ -763,7 +805,16 @@ def main():
     finally:
         if console is not None:
             console.close()
-        if scaler_aux is not None:
+        if scaler_aux is not None and a.dsc:
+            # E16: DSC off at the restore's wake (the bridge goes back to the EC's table)
+            try:
+                request = scaler_aux.read(SCALER_REQUEST, 1)[0]
+                scaler_aux.write(SCALER_REQUEST, bytes([request & ~DSC_BITS & 0xFF]))
+                print(f"bridge request {request:#04x} -> {request & ~DSC_BITS & 0xFF:#04x}: DSC and bars off at the next wake")
+                dsc_off_pending = True
+            except OSError as error:
+                print(f"could not switch DSC off ({error}): suspend and resume to reset the bridge and panel")
+        elif scaler_aux is not None:
             # full size, 48 03 and the scaler off at the restore's wake; DSC as it was
             try:
                 request = scaler_aux.read(SCALER_REQUEST, 1)[0]
@@ -774,6 +825,34 @@ def main():
                 print(f"could not put the bridge request back ({error}): suspend and resume to reset the "
                       "bridge and panel")
         if fd is not None:
+            if dsc_off_pending and fb is not None:
+                # E19: E17/E18 stayed in DSC after the restore: the bridge's DSC table doesn't take
+                # the desktop's line as a stable picture, so no wake (and no switch back) came. Do
+                # the switch-back wake still sending the 1248-pixel DSC line, then the desktop's mode.
+                drm.drmModeSetCrtc(fd, crtc_id, 0, 0, 0, None, 0, None)
+                time.sleep(a.off_seconds)
+                back = make_mode(current or a.rates[0])
+                drm.drmModeSetCrtc(fd, crtc_id, fb.fb_id, 0, 0, ctypes.byref(u32(conn_id)), 1, ctypes.byref(back))
+                deadline = time.time() + DSC_OFF_SECONDS
+                status, seen = None, []
+                while time.time() < deadline:
+                    time.sleep(0.25)
+                    try:
+                        status = scaler_aux.read(SCALER_REQUEST + 1, 1)[0]
+                    except OSError:
+                        status = None
+                    if not seen or seen[-1][1] != status:
+                        seen.append((round(time.time() - deadline + DSC_OFF_SECONDS, 1), status))
+                    if status is not None and not status & DSC_BITS:
+                        break
+                print("bridge status while switching DSC (and bars) off: " + ", ".join(
+                    f"{t} s {'AUX error' if v is None else f'{v:#04x}'}" for t, v in seen))
+                if status is not None and not status & DSC_BITS:
+                    print(f"bridge DSC and bars off (status {status:#04x}); now the desktop's mode")
+                else:
+                    print(f"the bridge still runs DSC after {DSC_OFF_SECONDS} s (status "
+                          f"{'unknown' if status is None else f'{status:#04x}'}): if the desktop stays "
+                          "black, suspend and wake the Deck")
             if saved is not None and saved.mode_valid:
                 if scaler_aux is not None:       # off first, so the restore is a sleep and wake too
                     drm.drmModeSetCrtc(fd, crtc_id, 0, 0, 0, None, 0, None)

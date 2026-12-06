@@ -132,6 +132,36 @@ FAULT_FLAGS = (
     ("DP_TOP INTR", 0xA048, {7: "VIDEO_ON", 6: "HDCP1", 5: "SERDES", 4: "VIDEO", 3: "AUDIO",
                              2: "DPCD", 1: "DP_IP", 0: "MAIN_LINK"}),
 )
+# --identity: facts from BRIDGE-REFERENCE.md that one read can prove.
+# (name, 16-bit address, expected value or None, note). Only stable status and
+# configuration registers: no interrupt or event bytes (0x0190/0x0191).
+IDENTITY = (
+    ("CHIP_ID_HIGH", 0x0196, 0x75, "ANX75xx: the family firmware picks the chip from OTP"),
+    ("CHIP_ID_LOW", 0x0197, 0x80, "0x80 = ANX7580 (0x30 would be 7530, 0x33 7533)"),
+    ("OCM_VERSION_MAJOR", 0x0198, None, "firmware version"),
+    ("OCM_BUILD_NUM", 0x0199, 0xEB, "0xEB = Fix v3"),
+    ("SW_PANEL_FRAME_RATE", 0x019D, 0x50, "EC panel table: 80"),
+    ("MISC_NOTIFY_OCM0", 0x019E, 0xC0, "EC: MCU_LOAD_DONE + PANEL_INFO_SET_DONE"),
+    ("MISC_NOTIFY_OCM1", 0x019F, 0x7B, "EC: DSI lanes at 123 % of the pixel rate"),
+    ("R_MIP_TX_STATE", 0x0822, None, "bit 0 MIPI_TX_STABLE_STATE"),
+    ("SYSTEM_CTRL_0", 0x3028, 0x08, "HPD not forced (EC state 09 value)"),
+    ("DP_TOP MISC_CTRL", 0xA030, None, "bits 1-0 = 3 if the 24 MHz crystal setting"),
+    ("DP_TOP POWER_STATUS", 0xA040, 0x07, "AUX, main link and video all up"),
+    ("HSTART_DBG", 0x2048, None, "measured input timing"),
+    ("HSW_DBG", 0x2050, None, "measured input timing"),
+    ("HTOTAL_DBG", 0x2058, None, "measured: high byte of htotal"),
+    ("HWIDTH15_8_DBG", 0x2060, None, "measured width, high"),
+    ("HWIDTH7_0_DBG", 0x2064, None, "measured width, low"),
+    ("VHEIGHT15_8_DBG", 0x2068, None, "measured height, high"),
+    ("VHEIGHT7_0_DBG", 0x206C, None, "measured height, low"),
+    ("VSW_DBG", 0x2078, None, "measured input timing"),
+    ("VTOTAL_DBG", 0x2080, None, "measured: high byte of vtotal"),
+    ("ACT_PIX_LOW", 0x6010, None, "measured active pixels"),
+    ("ACT_PIX_HIGH", 0x6014, None, ""),
+    ("ACT_LINE_LOW", 0x6018, None, "measured active lines"),
+    ("ACT_LINE_HIGH", 0x601C, None, ""),
+    ("VID_STABLE_DET", 0x6040, None, "bit 2 VID_STRM_STABLE_STATUS"),
+)
 POLL_INTERVAL_SECONDS = 0.001
 POLL_ATTEMPTS = 200
 
@@ -253,6 +283,11 @@ def main() -> int:
         "--video-path",
         action="store_true",
         help="read bridge video-path reset, FIFO and timing registers (no interrupt latches)",
+    )
+    parser.add_argument(
+        "--identity",
+        action="store_true",
+        help="read the chip ID, firmware build, EC settings and measured input size (read-only)",
     )
     parser.add_argument(
         "--sample-link-state",
@@ -383,6 +418,12 @@ def main() -> int:
             if arguments.video_path
             else None
         )
+        identity = (
+            {name: read_anx_register(address >> 8, address & 0xFF)
+             for name, address, _, _ in IDENTITY}
+            if arguments.identity
+            else None
+        )
         link_samples = []
         for _ in range(arguments.sample_link_state):
             link_samples.append(
@@ -464,6 +505,21 @@ def main() -> int:
             for name, address in registers:
                 print(f"  {name:24} (0x{address:04x}): 0x{video_path[name]:02x}")
             print(f"  compact {title}: " + " ".join(f"{video_path[name]:02x}" for name, _ in registers))
+    if identity is not None:
+        print("Bridge identity and settings:")
+        for name, address, expected, note in IDENTITY:
+            value = identity[name]
+            check = "" if expected is None else ("  ok" if value == expected else f"  EXPECTED 0x{expected:02x}")
+            print(f"  {name:20} (0x{address:04x}): 0x{value:02x}{check}  {note}")
+        chip = identity["CHIP_ID_HIGH"] << 8 | identity["CHIP_ID_LOW"]
+        width = identity["HWIDTH15_8_DBG"] << 8 | identity["HWIDTH7_0_DBG"]
+        height = identity["VHEIGHT15_8_DBG"] << 8 | identity["VHEIGHT7_0_DBG"]
+        active = (identity["ACT_PIX_HIGH"] << 8 | identity["ACT_PIX_LOW"],
+                  identity["ACT_LINE_HIGH"] << 8 | identity["ACT_LINE_LOW"])
+        print(f"  chip 0x{chip:04x}; measured input {width}x{height} (DBG), "
+              f"{active[0]}x{active[1]} (active); "
+              f"crystal field {identity['DP_TOP MISC_CTRL'] & 3}; "
+              f"MIPI TX stable {'yes' if identity['R_MIP_TX_STATE'] & 1 else 'no'}")
     if link_samples:
         counts = {value: link_samples.count(value) for value in sorted(set(link_samples))}
         print(f"LINK_LAYER_STATE_2 (0x2284), {len(link_samples)} samples: "

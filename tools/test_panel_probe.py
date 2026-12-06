@@ -39,7 +39,7 @@ class FakeBridge:
 
 
 class Args:
-    read, dsc, cancel = False, None, False
+    read, dsc, cancel, slices = False, None, False, None
     size = commands = gram = scaler = window = None
 
 
@@ -178,6 +178,256 @@ class PanelProbe(unittest.TestCase):
         out.clear()
         probe.cmd_results(bridge, Args(), out.append)
         self.assertNotIn("WARNING", "\n".join(out))
+
+    def test_e16_layout_matches_the_firmware(self):
+        sys.path.insert(0, os.path.join(HERE, "bios"))
+        import ocm_patch
+        self.assertEqual([(c, n) for c, n, _ in probe.DSC_READS_E21], list(ocm_patch.DSC_READS))
+        self.assertLessEqual(sum(n for _, n, _ in probe.DSC_READS_E21), probe.BASELINE - probe.DATA)
+        self.assertEqual(probe.REQ_BARS, ocm_patch.REQ_BARS)
+        self.assertEqual(probe.OUR_PPS, ocm_patch.dsc_tables()[540][2:10])
+        self.assertEqual(probe.OUR_PPS, ocm_patch.dsc_tables()[1080][2:10])
+        self.assertEqual((probe.REQ_ONE_SLICE, probe.DSC_BITS), (ocm_patch.REQ_ONE_SLICE, ocm_patch.DSC_BITS))
+        self.assertEqual(0x1300 | probe.SENT, ocm_patch.DSC_SENT)
+        tables = ocm_patch.dsc_tables()
+        self.assertEqual(probe.expected_pps(False), tables[540][2:])
+        self.assertEqual(probe.expected_pps(True), tables[1080][2:])
+
+    def test_e16_request_bits(self):
+        bridge, out = FakeBridge(), []
+        bridge.build = probe.DSC_BUILD
+        args = Args()
+        args.dsc, args.slices, args.read = "on", "1", True
+        probe.cmd_request(bridge, args, out.append)
+        self.assertEqual(bridge.ram[0x3E], 0x02 | 0x04 | 0x01)
+        self.assertIn("drm_modecycle.py --dsc", "\n".join(out))
+        args = Args()
+        args.slices = "2"
+        probe.cmd_request(bridge, args, out.append)
+        self.assertEqual(bridge.ram[0x3E], 0x03)
+        args = Args()
+        args.dsc = "off"                                    # the slice bit goes with it
+        bridge.ram[0x3E] = 0x07
+        probe.cmd_request(bridge, args, out.append)
+        self.assertEqual(bridge.ram[0x3E], 0x01)
+        args = Args()
+        args.cancel = True
+        bridge.ram[0x3F] = 0x06                             # DSC on, one slice, running
+        probe.cmd_request(bridge, args, out.append)
+        self.assertEqual(bridge.ram[0x3E], 0x06)
+        args = Args()
+        args.size = "720"                                   # E15's test isn't in E16
+        with self.assertRaises(probe.ProbeError):
+            probe.cmd_request(bridge, args, out.append)
+        bridge.build = probe.SCALER_BUILD
+        args = Args()
+        args.slices = "1"
+        with self.assertRaises(probe.ProbeError):
+            probe.cmd_request(bridge, args, out.append)
+
+    def test_e16_results(self):
+        data = bytes.fromhex("01 03 9c 00 77 00 00 c0 00 2c 0fff 123456".replace(" ", ""))
+        bridge = FakeBridge(request=0x02, status=0x03, data=data)
+        bridge.ram[0x70:0x75] = bytes([0x05, 0x0D, 0x01, 0x01, 0x00])
+        bridge.ram[probe.RAM_MARK] = probe.RAM_MARK_VALUE
+        bridge.build = 0xF4                                  # E19/E20's reads (E21 reads others)
+        out = []
+        self.assertEqual(probe.cmd_results(bridge, Args(), out.append), 0)
+        text = "\n".join(out)
+        self.assertIn("compression ON", text)
+        self.assertIn("bridge DSC encoder ON (two 540-wide slices)", text)
+        self.assertIn("wakes with the panel commands 1, bridge switches 1, refused 0", text)
+        self.assertIn("PAYLOAD FIFO FULL", text)
+        self.assertIn("12 34 56", text)
+        self.assertNotIn("WARNING", text)
+
+    def test_e18_layout_matches_the_firmware(self):
+        sys.path.insert(0, os.path.join(HERE, "bios"))
+        import ocm_patch
+        self.assertEqual(0x1300 | probe.DETAIL, ocm_patch.DSC_ERRORS)
+        packets = probe.DSC_PACKETS[0xF4]
+        self.assertEqual(0x1300 | probe.DETAIL + len(packets), ocm_patch.DSC_DEBUG_AT)
+        self.assertEqual(0x1300 | probe.DETAIL + 6, ocm_patch.DSC_DEBUG_AT)      # where E21 reads them
+        self.assertLessEqual(ocm_patch.DSC_DEBUG_AT + len(probe.DEBUG_POINTS), 0x1300 | probe.RAM_MARK)
+        self.assertEqual(probe.DSC_BUILD, 0xF6)
+        self.assertNotIn(probe.DSC_BUILD, probe.DETAIL_BUILDS)                      # no per-packet reads
+
+    def test_e21_bars_request(self):
+        bridge, out = FakeBridge(), []
+        bridge.build = 0xF5
+        args = Args()
+        args.bars, args.dsc, args.read = "on", "off", True
+        probe.cmd_request(bridge, args, out.append)
+        self.assertEqual(bridge.ram[0x3E], 0x08 | 0x01)
+        self.assertIn("own colour bars", "\n".join(out))
+        args = Args()
+        args.dsc, args.slices = "on", "1"
+        probe.cmd_request(bridge, args, out.append)
+        self.assertEqual(bridge.ram[0x3E], 0x08 | 0x04 | 0x02 | 0x01)
+        args = Args()
+        args.bars, args.dsc = "off", "off"
+        probe.cmd_request(bridge, args, out.append)
+        self.assertEqual(bridge.ram[0x3E], 0x01)
+        bridge.build = 0xF4
+        args = Args()
+        args.bars = "on"
+        with self.assertRaises(probe.ProbeError):
+            probe.cmd_request(bridge, args, out.append)
+
+    def test_e22_timing_request(self):
+        sys.path.insert(0, os.path.join(HERE, "bios"))
+        import ocm_patch
+        self.assertEqual((probe.REQ_TIMING, probe.REQ_TIMING_SHIFT, probe.DSC_BITS),
+                         (ocm_patch.REQ_TIMING, ocm_patch.REQ_TIMING_SHIFT, ocm_patch.DSC_BITS))
+        bridge, out = FakeBridge(), []
+        bridge.build = 0xF6
+        args = Args()
+        args.dsc, args.timing, args.read = "on", "events-exact", True
+        probe.cmd_request(bridge, args, out.append)
+        self.assertEqual(bridge.ram[0x3E], 0x02 | 0x20 | 0x01)
+        self.assertIn("events, lanes exactly 2x", "\n".join(out))
+        args = Args()
+        args.dsc = "off"                                     # the timing goes with DSC
+        probe.cmd_request(bridge, args, out.append)
+        self.assertEqual(bridge.ram[0x3E], 0x01)
+        bridge.build = 0xF5
+        args = Args()
+        args.timing = "e19"
+        with self.assertRaises(probe.ProbeError):
+            probe.cmd_request(bridge, args, out.append)
+
+    def test_e21_results(self):
+        pps = bytes([0x11, 0x00, 0x00, 0x89, 0x30, 0x80, 0x07, 0x80])
+        data = bytes([0x9C, 0x01, 0xC0, 0x03, 0x00, 0x03, 0x2C, 0x00]) + pps
+        bridge = FakeBridge(request=0x0A, status=0x0B, data=data)
+        bridge.ram[0x70:0x75] = bytes([0x15, 0x15, 0x01, 0x01, 0x00])
+        bridge.ram[0x7B:0x7F] = bytes([0x00, 0x88, 0x88, 0x88])
+        bridge.ram[probe.RAM_MARK] = probe.RAM_MARK_VALUE
+        bridge.build = 0xF5
+        out = []
+        self.assertEqual(probe.cmd_results(bridge, Args(), out.append), 0)
+        text = "\n".join(out)
+        self.assertIn("bars ON", text)
+        self.assertIn("DSI ERROR flagged", text)
+        self.assertIn("OTP/registers same, booster/timing met, checksum same", text)
+        self.assertIn("3 errors", text)
+        self.assertIn("DSC 1.1, 8 bpc, 8 bpp, 1920 lines: = OUR PPS, the panel took it", text)
+        self.assertIn("before the switch 0x00, after it 0x88", text)
+        self.assertNotIn("C6 0x", text)
+
+    def test_e18_results(self):
+        bridge = FakeBridge(request=0x02, status=0x02)
+        bridge.ram[0x70:0x75] = bytes([0x15, 0x05, 0x01, 0x01, 0x00])
+        bridge.ram[0x75:0x7E] = bytes([0x00, 0x00, 0x01, 0x01, 0x02, 0x00, 0x88, 0x88, 0x88])
+        bridge.ram[probe.RAM_MARK] = probe.RAM_MARK_VALUE
+        bridge.build = 0xF2                                  # E18's layout
+        out = []
+        probe.cmd_results(bridge, Args(), out.append)
+        text = "\n".join(out)
+        self.assertIn("C6 0x00, C7 0x00, C8 0x01, C9 0x01, 07 01 0x02", text)
+        self.assertIn("before the switch 0x00, after it 0x88, after the wake's DSC packets 0x88, "
+                      "after its reads 0x88", text)
+        bridge.ram[0x75:0x7F] = bytes([0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x88, 0x00, 0x00])
+        bridge.build = 0xF3                                  # E19: + the 0x0A packet
+        out = []
+        probe.cmd_results(bridge, Args(), out.append)
+        text = "\n".join(out)
+        self.assertIn("C9 0x00, 0A PPS 0x03, 07 01 0x00", text)
+        self.assertIn("before the switch 0x00, after it 0x88, after the wake's DSC packets 0x00", text)
+        bridge.build = 0xF1                                  # E17 has neither
+        out = []
+        probe.cmd_results(bridge, Args(), out.append)
+        self.assertNotIn("DSC_DEBUG_2", "\n".join(out))
+
+    def debug_bridge(self, behaviour):
+        """DSC_DEBUG_2 as a fake register: 'w1c' (clears, stays clear), 'returns' (clears,
+        then the errors come back), 'stuck' (writes do nothing). Records every write."""
+        bridge, writes, state = FakeBridge(status=0x03), [], {"value": 0x88, "reads": 0}
+        bridge.build = probe.DSC_BUILD
+
+        class Mailbox:
+            def read8(self, page, register):
+                assert (page, register) == probe.DSC_DEBUG_REG
+                state["reads"] += 1
+                if behaviour == "returns" and state["reads"] > 4:
+                    state["value"] = 0x88
+                return state["value"]
+
+            def write8(self, page, register, value):
+                writes.append((page, register, value))
+                if behaviour == "w1c" or behaviour == "returns":
+                    state["value"] &= ~value
+        bridge.mailbox = Mailbox()
+        return bridge, writes
+
+    def test_dsc_debug_clears_and_watches(self):
+        for behaviour, verdict in (("w1c", "stays clear"), ("returns", "COME BACK"), ("stuck", "can't be cleared")):
+            with self.subTest(behaviour):
+                bridge, writes = self.debug_bridge(behaviour)
+                out = []
+                self.assertEqual(probe.cmd_dsc_debug(bridge, Args(), out.append, sleep=lambda s: None), 0)
+                text = "\n".join(out)
+                self.assertIn(verdict, text)
+                self.assertTrue(all((p, r) == probe.DSC_DEBUG_REG for p, r, _ in writes))   # the only register
+                self.assertEqual(writes[0], (0x02, 0x7C, 0x88))
+                self.assertEqual(len(writes), 2 if behaviour == "stuck" else 1)
+
+    def test_dsc_debug_sees_a_live_status(self):
+        bridge, writes = self.debug_bridge("stuck")
+        values = iter([0x88, 0x88, 0x88, 0x88, 0x88, 0x00, 0x00, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88])
+        bridge.mailbox.read8 = lambda page, register: next(values)
+        out = []
+        probe.cmd_dsc_debug(bridge, Args(), out.append, sleep=lambda s: None)
+        self.assertIn("LIVE status", "\n".join(out))
+
+    def sweep_bridge(self, clean_h_blank=None):
+        regs = {(0x01, 0xEF): 202, (0x01, 0xF0): 0, (0x20, 0xE8): 0xA8, (0x20, 0xEC): 0x01, (0x02, 0x7C): 0x88}
+        writes = []
+        bridge = FakeBridge(status=0x03)
+        bridge.build = probe.DSC_BUILD
+
+        class Mailbox:
+            def read8(self, page, register):
+                if (page, register) == (0x02, 0x7C):
+                    h = regs[(0x01, 0xEF)] | regs[(0x01, 0xF0)] << 8
+                    return 0x00 if h == clean_h_blank else 0x88
+                return regs[(page, register)]
+
+            def write8(self, page, register, value):
+                assert (page, register) in regs and (page, register) != (0x02, 0x7C)
+                writes.append((page, register, value))
+                regs[(page, register)] = value
+        bridge.mailbox = Mailbox()
+        return bridge, regs, writes
+
+    def test_dsc_sweep_finds_a_clean_value_and_puts_everything_back(self):
+        bridge, regs, writes = self.sweep_bridge(clean_h_blank=168)
+        out = []
+        self.assertEqual(probe.cmd_dsc_sweep(bridge, Args(), out.append, sleep=lambda s: None), 0)
+        text = "\n".join(out)
+        self.assertIn("H_BLANK    168: DSC_DEBUG_2 00 00 00 00 00 00  <- CLEAN", text)
+        self.assertIn("clean with: H_BLANK 168", text)
+        self.assertEqual((regs[(0x01, 0xEF)], regs[(0x01, 0xF0)], regs[(0x20, 0xE8)], regs[(0x20, 0xEC)]),
+                         (202, 0, 0xA8, 0x01))
+        self.assertEqual({(p, r) for p, r, _ in writes}, {(0x01, 0xEF), (0x01, 0xF0), (0x20, 0xE8), (0x20, 0xEC)})
+
+    def test_dsc_sweep_none_clean_and_refuses_without_dsc(self):
+        bridge, regs, _ = self.sweep_bridge()
+        out = []
+        probe.cmd_dsc_sweep(bridge, Args(), out.append, sleep=lambda s: None)
+        self.assertIn("no value made the encoder run clean", "\n".join(out))
+        bridge, _, writes = self.sweep_bridge()
+        bridge.ram[0x3F] = 0x01
+        with self.assertRaises(probe.ProbeError):
+            probe.cmd_dsc_sweep(bridge, Args(), [].append, sleep=lambda s: None)
+        self.assertEqual(writes, [])
+
+    def test_dsc_debug_needs_a_dsc_build(self):
+        bridge, writes = self.debug_bridge("w1c")
+        bridge.build = probe.SCALER_BUILD
+        with self.assertRaises(probe.ProbeError):
+            probe.cmd_dsc_debug(bridge, Args(), [].append, sleep=lambda s: None)
+        self.assertEqual(writes, [])
 
     def test_no_results_yet(self):
         out = []

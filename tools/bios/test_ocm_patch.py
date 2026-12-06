@@ -2257,6 +2257,509 @@ class PanelScaler(AdvertiseHbr2):
             ocm_patch.build(self.stock, panel_scaler=True, **common)          # needs E11's caps
 
 
+class PanelDsc(AdvertiseHbr2):
+    """--panel-dsc (E16): every E11 test (nothing happens without a request), plus
+    the bridge's DSC encoder switched in the asleep-A1 hook, and the panel told
+    inside the wake (C6, the PPS in C7-C9, compression on), then the reads."""
+
+    REPLIES = {0x03: b"\x01", 0x49: b"\x03", 0x0A: b"\x9c", 0x0B: b"\x00", 0x0C: b"\x77", 0x0D: b"\x00",
+               0x0E: b"\x00", 0x0F: b"\xc0", 0x05: b"\x00", 0x54: b"\x2c", 0x52: b"\x0f\xff",
+               0x04: b"\x12\x34\x56", 0xC5: b"\x01", 0x8F: b"\x00",
+               0xA2: bytes([0x11, 0x00, 0x00, 0x89, 0x30, 0x80, 0x07, 0x80])}
+    APPLY = (0x0666, 0x3712, 0x213F, 0x0103, 0x2DC5, 0x13C0, 0x2AF3)   # 0x2078's, + FIFO and PLL
+    TRAINED = (0x14, 0x82)          # DPCD 0x100/0x101 as the driver trains the link: 5.4 Gbps, 2 lanes
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        image = ocm_patch.Image(cls.stock)
+        cls.labels = ocm_patch.patch_panel_restart(image, True, True, True, None, True, True, True, True, True,
+                                                   False, True, True, dsc=True)
+        cls.data = image.finish()
+        e11 = ocm_patch.Image(cls.stock)
+        cls.e11_labels = ocm_patch.patch_panel_restart(e11, True, True, True, None, True, True, True, True, True,
+                                                       False, True)
+        cls.e11 = e11.finish()
+        cls.tables = ocm_patch.dsc_tables()
+
+    probe_pass = PanelProbe.probe_pass
+
+    # -- the switch (asleep, video back, before the wake) --------------------
+
+    def hook_machine(self, request, status=0):
+        cpu, st = PanelProbe.probe_machine(self, {}, request=request)
+        cpu.xdata[ocm_patch.PROBE_STATUS] = status
+        self.power_up(cpu)
+        return cpu, st
+
+    def power_up(self, cpu):
+        """As on the Deck: 0x2DC5 runs once at power-up, before the link is
+        trained (it sets 0x7010 bit 7 and the defaults), then the driver trains."""
+        cpu.call(ocm_patch.INPUT_FIFO, 5_000_000)
+        cpu.xdata[0x1100], cpu.xdata[0x1101] = self.TRAINED
+        cpu.xdata.log.clear()
+
+    @staticmethod
+    def h_values(x):
+        return [x[0x01A0 + 2 * i] | x[0x01A1 + 2 * i] << 8 for i in range(4)]
+
+    def put_dsc(self, x, width, timing=0):
+        """What E16 writes for DSC on, as plain data."""
+        for address, value in ocm_patch._table_bytes(ocm_patch.DSC_TABLE):
+            x[address] = value
+        x[0x01EF], x[0x01F0] = ocm_patch.DSC_H_BLANK & 0xFF, ocm_patch.DSC_H_BLANK >> 8
+        mode, factor = ocm_patch.DSC_TIMINGS[timing]                                  # E22 (0 = E20: burst)
+        x[0x01B1] = x[0x01B1] & ~ocm_patch.TRANS_MASK | 0x02 | mode
+        x[ocm_patch.LANE_FACTOR] = factor
+        x[0x0140] |= 0x01
+        x[0x0280:0x02F0] = self.tables[width][2:]
+
+    BARS_APPLY = (0x0666, 0x3712, 0x213F, 0x0103, 0x32F7, 0x3DAB, 0x2AF3)   # 0x2078's with BIST (0x2094)
+
+    def stock_route(self, width=None, after=None, bars=False, timing=0):
+        """The stock routines on the table E16 leaves: DSC (width = slice width) or
+        the EC's again (after = the DSC width it was on); E21: with VIDEO_BIST_MODE
+        (bars), the stock video start's BIST branch instead of the input FIFO and PLL."""
+        cpu, _ = PanelProbe.probe_machine(self, {}, request=0)
+        x = cpu.xdata
+        self.power_up(cpu)
+        if width or after:
+            self.put_dsc(x, width or after, timing)
+        if not width:
+            for address, value in ocm_patch._table_bytes(ocm_patch.DSC_PLAIN):
+                x[address] = value
+            x[0x01B1] = x[0x01B1] & ~(0x02 | ocm_patch.TRANS_MASK) | ocm_patch.TRANS_EVENTS
+            x[ocm_patch.LANE_FACTOR] = ocm_patch.EC_LANE_FACTOR
+            x[0x0140] &= ~0x01
+        x[0xC0F0] = 0
+        if bars:
+            x[0x01B1] |= ocm_patch.VIDEO_BIST
+            cpu.iram[ocm_patch.LANE_DSC_IRAM] = 1 if width else 0
+            for routine in self.BARS_APPLY:
+                if routine == 0x3DAB:
+                    cpu.iram[7] = 10                 # R7 (bank 0): the stock wait
+                cpu.call(routine, 5_000_000)
+            x[0xC034] = 1
+            return cpu
+        for routine in self.APPLY:
+            cpu.call(routine, 5_000_000)
+            if routine == ocm_patch.INPUT_FIFO:     # E17 keeps its results, not its link write
+                self.assertEqual((x[0x1100], x[0x1101]), (0x06, 0x82))
+                x[0x1100], x[0x1101] = self.TRAINED
+        x[0xC034] = 1
+        return cpu
+
+    def assert_same_as_stock(self, cpu, **route):
+        ref = self.stock_route(**route)
+        skip = {0x1001, 0x1002, ocm_patch.CAPS_FIXES, ocm_patch.PROBE_REQUEST, ocm_patch.PROBE_STATUS,
+                ocm_patch.TICK_COUNTER, ocm_patch.TICK_COUNTER + 1, ocm_patch.LOOP_COUNTER,
+                ocm_patch.LOOP_COUNTER + 1, *range(ocm_patch.DSC_SENT, ocm_patch.DSC_DEBUG_AT + 4),
+                0xA000}   # E21: f_32F7 (bars) writes FF; so does every stock video start (f_3623 at 0x2007)
+        diff = [hex(a) for a in range(0x10000) if a not in skip and cpu.xdata[a] != ref.xdata[a]]
+        self.assertEqual(diff, [])
+        self.assertEqual(bytes(cpu.iram[0x77:0xC2]), bytes(ref.iram[0x77:0xC2]))
+        self.assertEqual(cpu.iram[0x61], ref.iram[0x61])
+
+    def test_dsc_on_and_off_match_the_stock_routines(self):
+        cpu, st = self.hook_machine(ocm_patch.REQ_DSC)
+        x = cpu.xdata
+        self.assertEqual(self.h_values(x), list(ocm_patch.DSC_PLAIN))       # the EC's table
+        self.assertEqual((x[0x01B1] & 0x42, cpu.iram[0x61]), (0x40, 0))     # f_3712 runs; no DSC yet
+        self.probe_pass(cpu)
+        self.assertEqual(x[ocm_patch.PROBE_STATUS], ocm_patch.REQ_DSC)
+        self.assertEqual(self.h_values(x), list(ocm_patch.DSC_TABLE))
+        self.assertEqual((x[0x01EF] | x[0x01F0] << 8, x[0x0140] & 1, x[0x01B1] & 2), (202, 1, 2))
+        self.assertEqual(x[0x01B1] & ocm_patch.TRANS_MASK, ocm_patch.TRANS_BURST)     # E20: burst while DSC
+        self.assertEqual((x[0xC038] & 3, x[0xC050] | x[0xC051] << 8), (2, 375))       # burst, 1.2 x 312
+        self.assertEqual(x[0x20E8] | x[0x20EC] << 8, ocm_patch.THRESHOLDS[True])
+        self.assertEqual(bytes(x[0x0280:0x02F0]), self.tables[540][2:])
+        dsi = lambda off: int.from_bytes(bytes(x[0xC000 + off:0xC004 + off]), "little")
+        self.assertEqual((dsi(0x3C), dsi(0xF0), x[0x0148], cpu.iram[0x61]), (360, 1, 0x15, 1))
+        self.assertEqual((x[0xC034], x[0xC004]), (1, 1))                     # command mode until the wake
+        self.assertEqual((x[ocm_patch.DSC_SENT + 3], x[ocm_patch.DSC_SENT + 4]), (1, 0))
+        self.assertEqual(x.reads, [])
+        self.assertLessEqual(st["max_sp"], 0xEF + 10)      # as stock's video_init -> timing_recalc
+        self.assert_same_as_stock(cpu, width=540)
+        before = len(x.log)
+        self.probe_pass(cpu)                                # done: the next pass does nothing
+        self.assertEqual(len(x.log), before)
+        x[ocm_patch.PROBE_REQUEST] = 0
+        self.probe_pass(cpu)
+        self.assertEqual(x[ocm_patch.PROBE_STATUS], 0)
+        self.assertEqual(self.h_values(x), list(ocm_patch.DSC_PLAIN))
+        self.assertEqual((x[0x0140] & 1, x[0x01B1] & 2, dsi(0xF0), dsi(0x3C), cpu.iram[0x61]), (0, 0, 0, 1080, 0))
+        self.assertEqual((x[0x01B1] & ocm_patch.TRANS_MASK, dsi(0x38) & 3), (ocm_patch.TRANS_EVENTS, 1))   # back
+        self.assertEqual(x[ocm_patch.DSC_SENT + 3], 2)
+        self.assert_same_as_stock(cpu, after=540)
+
+    def test_switch_never_touches_the_link(self):
+        # E16 on the Deck: 0x2DC5 wrote DPCD 0x100/0x101 = 06 82 with the link up at 5.4 Gbps;
+        # the eDP link dropped (2 x 1.62G, lanes not trained) and the panel stayed black
+        for request in (ocm_patch.REQ_DSC, (ocm_patch.REQ_DSC | ocm_patch.REQ_ONE_SLICE)):
+            with self.subTest(request=request):
+                cpu, _ = self.hook_machine(request)
+                x = cpu.xdata
+                base = type(x)
+
+                class Watched(base):                    # also notes every write to DPCD 0x100-0x1FF
+                    def __setitem__(s, a, v):
+                        if isinstance(a, int) and 0x1100 <= a <= 0x11FF:
+                            s.link_writes.append(a)
+                        base.__setitem__(s, a, v)
+                x.__class__, x.link_writes = Watched, []
+                dpcd = bytes(x[0x1000:0x1300])
+                self.probe_pass(cpu)
+                x[ocm_patch.PROBE_REQUEST] = 0
+                self.probe_pass(cpu)
+                self.assertEqual(x[ocm_patch.DSC_SENT + 3], 2)
+                changed = [hex(0x1000 + i) for i, b in enumerate(dpcd)
+                           if x[0x1000 + i] != b and 0x1000 + i not in (0x1001, 0x1002)]   # E11's caps
+                self.assertEqual(changed, [])
+                self.assertEqual(x.link_writes, [])
+                self.assertEqual(cpu.iram[ocm_patch.LANE_DSC_IRAM], 0)
+
+    def test_one_slice_and_a_slice_change_while_on(self):
+        cpu, _ = self.hook_machine(ocm_patch.REQ_DSC | ocm_patch.REQ_ONE_SLICE)
+        x = cpu.xdata
+        self.probe_pass(cpu)
+        self.assertEqual(x[ocm_patch.PROBE_STATUS], (ocm_patch.REQ_DSC | ocm_patch.REQ_ONE_SLICE))
+        self.assertEqual(bytes(x[0x0280:0x02F0]), self.tables[1080][2:])
+        self.assert_same_as_stock(cpu, width=1080)
+        x[ocm_patch.PROBE_REQUEST] = ocm_patch.REQ_DSC      # two slices: only the PPS changes
+        self.probe_pass(cpu)
+        self.assertEqual(x[ocm_patch.PROBE_STATUS], ocm_patch.REQ_DSC)
+        self.assertEqual(bytes(x[0x0280:0x02F0]), self.tables[540][2:])
+        self.assertEqual(x[ocm_patch.DSC_SENT + 3], 2)
+        self.assert_same_as_stock(cpu, width=540)
+
+    # -- E21: the bridge's own colour bars (VIDEO_BIST_MODE) ------------------
+
+    def test_bars_alone_match_the_stock_bist_start(self):
+        cpu, _ = self.hook_machine(ocm_patch.REQ_BARS)
+        x = cpu.xdata
+        self.probe_pass(cpu)
+        self.assertEqual(x[ocm_patch.PROBE_STATUS], ocm_patch.REQ_BARS)
+        self.assertEqual(self.h_values(x), list(ocm_patch.DSC_PLAIN))        # the EC's table kept
+        self.assertEqual((x[0x01B1] & 0x2E, x[0x0140] & 1), (0x24, 0))       # bars, events, no DSC
+        self.assertEqual((cpu.iram[0x5D], x[ocm_patch.TEST_PATTERN_CTRL]), (0x20, ocm_patch.DISPLAY_BIST_EN))
+        dsi = lambda off: int.from_bytes(bytes(x[0xC000 + off:0xC004 + off]), "little")
+        self.assertEqual((dsi(0x3C), dsi(0x50), dsi(0xF0)), (1080, 931, 0))
+        self.assertEqual((x[0xC034], x[0xC004]), (1, 1))
+        self.assertEqual(x.reads, [])
+        self.assert_same_as_stock(cpu, bars=True)
+        x[ocm_patch.PROBE_REQUEST] = 0                       # bars off: the eDP input again
+        self.probe_pass(cpu)
+        self.assertEqual(x[ocm_patch.PROBE_STATUS], 0)
+        self.assertEqual((x[0x01B1] & 0x20, cpu.iram[0x5D], x[ocm_patch.TEST_PATTERN_CTRL]), (0, 0, 0))
+        self.assertEqual(x[ocm_patch.DSC_SENT + 3], 2)
+        self.assert_same_as_stock(cpu)
+
+    def test_bars_with_dsc_match_the_stock_bist_start(self):
+        for width, bits in ((540, 0), (1080, ocm_patch.REQ_ONE_SLICE)):
+            with self.subTest(width=width):
+                request = ocm_patch.REQ_BARS | ocm_patch.REQ_DSC | bits
+                cpu, _ = self.hook_machine(request)
+                x = cpu.xdata
+                self.probe_pass(cpu)
+                self.assertEqual(x[ocm_patch.PROBE_STATUS], request)
+                self.assertEqual(self.h_values(x), list(ocm_patch.DSC_TABLE))
+                self.assertEqual((x[0x01B1] & 0x2E, x[0x0140] & 1), (0x2A, 1))   # bars, DSC, burst
+                self.assertEqual(x[ocm_patch.TEST_PATTERN_CTRL], ocm_patch.DISPLAY_BIST_EN)
+                self.assertEqual(bytes(x[0x0280:0x02F0]), self.tables[width][2:])
+                self.assert_same_as_stock(cpu, width=width, bars=True)
+                x[ocm_patch.PROBE_REQUEST] = ocm_patch.REQ_BARS               # DSC off, bars stay
+                self.probe_pass(cpu)
+                self.assertEqual(x[ocm_patch.PROBE_STATUS], ocm_patch.REQ_BARS)
+                self.assertEqual(self.h_values(x), list(ocm_patch.DSC_PLAIN))
+                self.assert_same_as_stock(cpu, after=width, bars=True)
+                x[ocm_patch.PROBE_REQUEST] = 0
+                self.probe_pass(cpu)
+                self.assertEqual(x[ocm_patch.PROBE_STATUS], 0)
+                self.assertEqual(x[ocm_patch.DSC_SENT + 3], 3)
+                self.assert_same_as_stock(cpu, after=width)
+
+    def test_bars_with_dsc_tell_the_panel(self):
+        request = ocm_patch.REQ_BARS | ocm_patch.REQ_DSC
+        cpu, _ = self.hook_machine(request)
+        self.probe_pass(cpu)
+        self.assertEqual(cpu.xdata[ocm_patch.PROBE_STATUS] & ocm_patch.REQ_DSC, ocm_patch.REQ_DSC)
+
+    def test_dsc_timings_match_the_stock_routines(self):
+        # E22: request bits 4-5 pick the transmit mode and the lane factor (0x01:9F) while DSC runs
+        dsi = lambda x, off: int.from_bytes(bytes(x[0xC000 + off:0xC004 + off]), "little")
+        expect = {0: (2, 375, 0x7B, 0x226), 1: (2, 375, 0x00, 0x226), 2: (1, 312, 0x00, 0x1A8), 3: (1, 312, 0x7B, 0x1A8)}
+        for timing, (mode, hline, factor, threshold) in expect.items():
+            with self.subTest(timing=timing):
+                request = ocm_patch.REQ_DSC | timing << ocm_patch.REQ_TIMING_SHIFT
+                cpu, _ = self.hook_machine(request)
+                x = cpu.xdata
+                self.assertEqual(x[ocm_patch.LANE_FACTOR], 0x7B)                # the EC's
+                self.probe_pass(cpu)
+                self.assertEqual(x[ocm_patch.PROBE_STATUS], request)
+                self.assertEqual((dsi(x, 0x38) & 3, dsi(x, 0x50), x[ocm_patch.LANE_FACTOR]), (mode, hline, factor))
+                self.assertEqual(x[0x20E8] | x[0x20EC] << 8, threshold)
+                self.assert_same_as_stock(cpu, width=540, timing=timing)
+                other = (timing + 2) % 4                                          # a timing change while on
+                x[ocm_patch.PROBE_REQUEST] = ocm_patch.REQ_DSC | other << ocm_patch.REQ_TIMING_SHIFT
+                self.probe_pass(cpu)
+                self.assert_same_as_stock(cpu, width=540, timing=other)
+                x[ocm_patch.PROBE_REQUEST] = 0
+                self.probe_pass(cpu)
+                self.assertEqual((x[ocm_patch.PROBE_STATUS], x[ocm_patch.LANE_FACTOR]), (0, 0x7B))
+                self.assert_same_as_stock(cpu, after=540, timing=other)
+
+    def test_lane_factor_matches_the_line_stretch(self):
+        # timing 1: lanes and line both 1.2x; timing 2: both 1x (emulated through f_3387 / f_38F0)
+        self.assertEqual(ocm_patch.DSC_TIMINGS[1], (ocm_patch.TRANS_BURST, 0))
+        self.assertEqual(ocm_patch.DSC_TIMINGS[2], (ocm_patch.TRANS_EVENTS, 0))
+
+    def test_refused_unless_the_ecs_lane_factor(self):
+        cpu, _ = self.hook_machine(ocm_patch.REQ_DSC)
+        cpu.xdata[ocm_patch.LANE_FACTOR] = 0x00
+        self.probe_pass(cpu)
+        self.assertEqual(cpu.xdata[ocm_patch.PROBE_STATUS], 0)
+        self.assertEqual(cpu.xdata[ocm_patch.DSC_SENT + 4], 1)
+
+    def test_one_slice_bit_alone_does_nothing(self):
+        cpu, _ = self.hook_machine(ocm_patch.REQ_ONE_SLICE)
+        self.probe_pass(cpu)
+        self.assertEqual(cpu.xdata[ocm_patch.PROBE_STATUS], 0)
+        self.assertEqual(self.dsi_writes(cpu), [])
+        self.assertEqual(self.h_values(cpu.xdata), list(ocm_patch.DSC_PLAIN))
+
+    def test_refused_unless_the_ecs_transmit_mode(self):
+        cpu, _ = self.hook_machine(ocm_patch.REQ_DSC)
+        cpu.xdata[0x01B1] = cpu.xdata[0x01B1] & ~ocm_patch.TRANS_MASK | ocm_patch.TRANS_BURST
+        self.probe_pass(cpu)
+        self.assertEqual(cpu.xdata[ocm_patch.PROBE_STATUS], 0)
+        self.assertEqual(cpu.xdata[ocm_patch.DSC_SENT + 4], 1)
+
+    def test_refused_unless_the_ec_table(self):
+        cpu, _ = self.hook_machine(ocm_patch.REQ_DSC | ocm_patch.REQ_READ)
+        x = cpu.xdata
+        x[0x01A2] = 0x87                                    # HFP 135: not the EC's table
+        x.log.clear()
+        self.probe_pass(cpu)
+        self.assertEqual(x[ocm_patch.PROBE_STATUS], 0)
+        self.assertEqual(x[ocm_patch.PROBE_REQUEST], ocm_patch.REQ_READ)   # DSC dropped
+        self.assertEqual(x[ocm_patch.DSC_SENT + 4], 1)
+        self.assertEqual(self.dsi_writes(cpu), [])
+        self.assertEqual((x[0x0140] & 1, x[0x01B1] & 2, x[0x01A0]), (0, 0, 0x38))
+
+    def test_switch_only_asleep_in_a1_with_the_fix_on(self):
+        for kwargs in (dict(asleep=0), dict(state=0xA4), dict(enable=ocm_patch.DISABLED)):
+            with self.subTest(**kwargs):
+                cpu, _ = PanelProbe.probe_machine(self, {}, request=ocm_patch.REQ_DSC, **kwargs)
+                self.probe_pass(cpu, 2_000_000)
+                self.assertEqual(cpu.xdata[ocm_patch.PROBE_STATUS], 0)
+                self.assertEqual(cpu.xdata[0x01A0], 1080 & 0xFF)
+
+    def test_h_blank_follows_analogix(self):
+        # DSC_setting: ((HFP + HSYNC + HBP) x 3 x panels) x 12 / 10 + 1, from the panel-side values
+        self.assertEqual(ocm_patch.DSC_H_BLANK, (47 + 1 + 8) * 3 * 12 // 10 + 1)
+        self.assertEqual(3 * sum(ocm_patch.DSC_TABLE), 1248)          # what the GPU must send per line
+        self.assertEqual(3 * sum(ocm_patch.DSC_TABLE) % 4, 0)         # E18: a whole DSI byte clock per line (4 lanes)
+
+    # -- the wake ------------------------------------------------------------
+
+    def wake(self, request, status=0, replies=None, xdata=_PanelXdata):
+        cpu, st = self.machine(instructions_per_tick=400)
+        x = xdata(0x10000, lambda: st["ticks"], self.REPLIES if replies is None else replies)
+        x[:] = cpu.xdata
+        cpu.xdata = x
+        x[ocm_patch.ASLEEP], x[0xC034] = 1, 1
+        x[ocm_patch.PROBE_REQUEST], x[ocm_patch.PROBE_STATUS] = request, status
+        x.log.clear()
+        cpu.call(self.labels["restart"], 80_000_000)
+        return cpu, st
+
+    def e11_wake(self):
+        ref = Cpu(self.e11 + b"\xff" * (0x10000 - len(self.e11)))
+        ref.sfr[0x81] = 0xEF
+        ref.xdata = _LoggedXdata(0x10000, lambda: 0)
+        ref.xdata[0xC074], ref.xdata[0xC004] = 0x05, 0x01
+        ref.xdata[ocm_patch.ASLEEP], ref.xdata[0xC034] = 1, 1
+        ref.xdata.log.clear()
+        ref.call(self.e11_labels["restart"], 80_000_000)
+        return self.dsi_writes(ref)
+
+    @staticmethod
+    def long_write(command, data):
+        payload = bytes([command, *data])
+        words = [(0x70, int.from_bytes(payload[i:i + 4].ljust(4, b"\0"), "little"))
+                 for i in range(0, len(payload), 4)]
+        return words + [(0x6C, len(payload) << 8 | 0x39)]
+
+    ERROR_READ = []                 # E18-E20 read 05 after each packet (on page 1); E21 doesn't
+
+    def dsc_packets(self, width):
+        table = self.tables[width]
+        out = self.long_write(0xC6, table[:2]) + self.ERROR_READ
+        for cmd, first, count in ocm_patch.PPS_PANEL_PARTS:
+            out += self.long_write(cmd, table[2 + first:2 + first + count]) + self.ERROR_READ
+        out += self.pps_packet(width) + self.ERROR_READ
+        return out + [(0x6C, 0x0107)] + self.ERROR_READ
+
+    @staticmethod
+    def pps_packet(width):
+        """E19: the standard DSI PPS packet (type 0x0A) with all 128 PPS bytes."""
+        import dsc_pps
+        pps = dsc_pps.pack(dsc_pps.config_8bpp(width))
+        assert len(pps) == 128
+        words = [(0x70, int.from_bytes(pps[i:i + 4], "little")) for i in range(0, 128, 4)]
+        return words + [(0x6C, 128 << 8 | 0x0A)]
+
+    def test_no_dsc_wakes_exactly_like_e11(self):
+        for request in (0, ocm_patch.REQ_DSC, (ocm_patch.REQ_DSC | ocm_patch.REQ_ONE_SLICE)):   # asked for, not switched yet
+            with self.subTest(request=request):
+                cpu, _ = self.wake(request)
+                self.assertEqual(self.dsi_writes(cpu), self.e11_wake())
+                self.assertEqual(cpu.xdata.reads, [])
+                self.assertEqual(cpu.xdata[ocm_patch.PROBE_STATUS], 0)
+
+    def test_dsc_commands_after_the_wakes_page_1_write(self):
+        e11 = self.e11_wake()
+        b4 = next(i for i in range(e11.index((0x6C, 0x019F15)) + 1, len(e11)) if e11[i][0] == 0x6C) + 1
+        for status, width in ((ocm_patch.REQ_DSC, 540), ((ocm_patch.REQ_DSC | ocm_patch.REQ_ONE_SLICE), 1080)):
+            with self.subTest(width=width):
+                cpu, st = self.wake(status, status)
+                self.assertEqual(self.dsi_writes(cpu), e11[:b4] + self.dsc_packets(width) + e11[b4:])
+                x = cpu.xdata
+                self.assertEqual(x[ocm_patch.DSC_SENT + 2], 1)
+                self.assertEqual(x[ocm_patch.DSC_SENT + 1] & 0x08, 0)          # payload FIFO never full
+                self.assertEqual((x[ocm_patch.PROBE_STATUS], x[ocm_patch.PROBE_REQUEST]), (status, status))
+                self.assertEqual(x[0xC034], 0)                                  # video mode at the end
+                self.assertLessEqual(st["max_sp"], 0xEF + 8)
+        self.assertEqual(e11[b4], (0x34, 0))                    # the record sits right before video mode
+        self.assertIn((0x70, 0x5A5AFD), e11[:b4])               # unlocked (FD 5A 5A) before it
+
+    def test_panel_gets_chipones_split_of_the_pps(self):
+        import test_dsc_pps
+        table = self.tables[540]
+        self.assertEqual(table[:2], bytes([0x11, 0x8A]))
+        self.assertEqual(table[2:2 + 88], bytes(test_dsc_pps.CHIPONE_8BPP))
+        self.assertEqual(self.tables[1080][:2], bytes([0x11, 0x88]))
+        self.assertEqual([(first, count) for _, first, count in ocm_patch.PPS_PANEL_PARTS],
+                         [(0, 32), (32, 32), (64, 24)])                 # C7, C8, C9: bytes 0-87
+
+    def test_reads_after_the_dsc_commands(self):
+        request = ocm_patch.REQ_READ | ocm_patch.REQ_DSC
+        cpu, st = self.wake(request, ocm_patch.REQ_DSC)
+        x = cpu.xdata
+        self.assertEqual(x.reads, [c for c, _ in ocm_patch.DSC_READS])
+        h = [v for r, v in self.dsi_writes(cpu) if r == 0x6C]
+        page_0, first = h.index(ocm_patch.PAGE_0[1]), h.index(0x0A06)
+        self.assertLess(h.index(0x0107), page_0)               # compression on, then 9F 00, the reads,
+        self.assertLess(page_0, first)                         # then 9F 01 again (E21)
+        self.assertEqual(h[h.index(0xA206) + 1], ocm_patch.PAGE_1[1])
+        expected = b"".join(bytes(self.REPLIES[c])[:n].ljust(n, b"\0") for c, n in ocm_patch.DSC_READS)
+        self.assertEqual(bytes(x[0x1340:0x1340 + len(expected)]), expected)
+        self.assertEqual(x[ocm_patch.PROBE_STATUS], ocm_patch.REQ_READ | ocm_patch.REQ_DSC)
+        self.assertEqual(x[ocm_patch.PROBE_REQUEST], ocm_patch.REQ_DSC)
+        self.assertEqual(h[-1], 0x2905)
+        self.assertLessEqual(st["max_sp"], 0xEF + 8)
+
+    def test_reads_are_documented_and_fit(self):
+        # E21: only commands in the ICNA3512 datasheet's command list (no 03h/0Ch/0Dh there)
+        self.assertEqual([c for c, _ in ocm_patch.DSC_READS], [0x0A, 0x0E, 0x0F, 0x05, 0x8F, 0x49, 0x54, 0x0B, 0xA2])
+        self.assertEqual(ocm_patch.DSC_READS[-1], (0xA2, 8))
+        self.assertLessEqual(sum(n for _, n in ocm_patch.DSC_READS), ocm_patch.PROBE_BASELINE - ocm_patch.PROBE_DATA)
+        self.assertEqual(ocm_patch.PAGE_0[1], 0x009F15)
+
+    def test_reads_on_page_0_at_a_plain_wake_too(self):
+        # the restore's wake (DSC off): what the panel counted while DSC video ran
+        cpu, _ = self.wake(ocm_patch.REQ_READ, 0)
+        x = cpu.xdata
+        self.assertEqual(x.reads, [c for c, _ in ocm_patch.DSC_READS])
+        h = [v for r, v in self.dsi_writes(cpu) if r == 0x6C]
+        self.assertLess(h.index(ocm_patch.PAGE_0[1]), h.index(0x0A06))
+        self.assertEqual(h[h.index(0xA206) + 1], ocm_patch.PAGE_1[1])
+        self.assertNotIn(0x0107 , h[h.index(0x019F15) + 1:h.index(ocm_patch.PAGE_0[1])])   # no DSC packets
+
+    def test_no_panel_reads_without_the_read_bit(self):
+        replies = {**self.REPLIES, 0x05: b"\x07"}
+        cpu, st = self.wake(ocm_patch.REQ_DSC, ocm_patch.REQ_DSC, replies=replies)
+        x = cpu.xdata
+        self.assertEqual(x.reads, [])
+        self.assertEqual(list(x[ocm_patch.DSC_ERRORS:ocm_patch.DSC_ERRORS + 6]), [0] * 6)
+        self.assertLess(ocm_patch.DSC_DEBUG_AT + 3, ocm_patch.RAM_MARK)
+        self.assertEqual(x[ocm_patch.PROBE_STATUS], ocm_patch.REQ_DSC)    # no short replies counted
+        self.assertLessEqual(st["max_sp"], 0xEF + 8)
+
+    def test_dsc_debug_sampled_in_the_wake(self):
+        cpu, _ = self.wake(0)                                              # DSC off: nothing kept
+        self.assertEqual(list(cpu.xdata[ocm_patch.DSC_DEBUG_AT:ocm_patch.DSC_DEBUG_AT + 4]), [0] * 4)
+        cpu, st = self.machine(instructions_per_tick=400)
+        x = _PanelXdata(0x10000, lambda: st["ticks"], self.REPLIES)
+        x[:] = cpu.xdata
+        cpu.xdata = x
+        x[ocm_patch.ASLEEP], x[0xC034] = 1, 1
+        x[ocm_patch.PROBE_REQUEST] = ocm_patch.REQ_READ | ocm_patch.REQ_DSC
+        x[ocm_patch.PROBE_STATUS] = ocm_patch.REQ_DSC
+        x[ocm_patch.DSC_DEBUG] = 0x88
+        cpu.call(self.labels["restart"], 80_000_000)
+        self.assertEqual(list(x[ocm_patch.DSC_DEBUG_AT:ocm_patch.DSC_DEBUG_AT + 4]), [0, 0, 0x88, 0x88])
+        self.assertEqual(x[ocm_patch.DSC_DEBUG], 0x88)                     # read only, never written
+        self.assertEqual(x[ocm_patch.PROBE_STATUS], ocm_patch.REQ_READ | ocm_patch.REQ_DSC)
+
+    def test_dsc_debug_sampled_around_the_switch(self):
+        cpu, _ = self.hook_machine(ocm_patch.REQ_DSC)
+        cpu.xdata[ocm_patch.DSC_DEBUG] = 0x11
+        self.probe_pass(cpu)
+        self.assertEqual(cpu.xdata[ocm_patch.PROBE_STATUS], ocm_patch.REQ_DSC)
+        self.assertEqual(cpu.xdata[ocm_patch.DSC_DEBUG_AT], 0x11)
+        self.assertEqual(cpu.xdata[ocm_patch.DSC_DEBUG_AT + 1], 0x11)
+
+    def test_nothing_depends_on_0x1340_being_ram(self):
+        class NoRam(_PanelXdata):
+            def __setitem__(s, a, v):
+                if isinstance(a, int) and 0x1340 <= a <= 0x137F:
+                    return
+                super().__setitem__(a, v)
+
+            def __getitem__(s, a):
+                if isinstance(a, int) and 0x1340 <= a <= 0x137F:
+                    return 0
+                return super().__getitem__(a)
+        e11 = self.e11_wake()
+        b4 = next(i for i in range(e11.index((0x6C, 0x019F15)) + 1, len(e11)) if e11[i][0] == 0x6C) + 1
+        cpu, _ = self.wake(ocm_patch.REQ_READ | ocm_patch.REQ_DSC, ocm_patch.REQ_DSC, xdata=NoRam)
+        packets = [w for w in self.dsi_writes(cpu)                     # without the reads' own headers
+                   if w[0] == 0x70 or w[0] == 0x6C and w[1] & 0xFF not in (0x37, 0x06)]
+        pages = [(0x6C, ocm_patch.PAGE_0[1]), (0x6C, ocm_patch.PAGE_1[1])]   # E21: around the reads
+        self.assertEqual(packets, [w for w in e11[:b4] + self.dsc_packets(540) + pages + e11[b4:]
+                                   if w[0] == 0x70 or w[0] == 0x6C and w[1] & 0xFF not in (0x37, 0x06)])
+        self.assertEqual(cpu.xdata[0xC034], 0)
+        cpu, _ = self.wake(0, xdata=NoRam)
+        self.assertEqual(self.dsi_writes(cpu), e11)
+
+    def test_start_up_clears_the_results_area(self):
+        data = bytes(ocm_patch.build(self.stock, panel_restart=True, fast_restart=True, native_brightness=True,
+                                     advertise_oled=True, follow_panel_enable=True, valve_only=True,
+                                     advertise_hbr2=True, panel_dsc=True).data)
+        cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = bytearray(b"\xa5" * 0x10000)
+        cpu.call(data[ocm_patch.INIT_CALL + 1] << 8 | data[ocm_patch.INIT_CALL + 2], 10_000)
+        self.assertEqual(list(cpu.xdata[0x133D:0x137F]), [0] * 0x42)
+        self.assertEqual(cpu.xdata[ocm_patch.RAM_MARK], ocm_patch.RAM_MARK_VALUE)
+
+    def test_builds_and_leaves_e15_e13_e11_unchanged(self):
+        common = dict(panel_restart=True, fast_restart=True, native_brightness=True, advertise_oled=True,
+                      follow_panel_enable=True, valve_only=True)
+        hashes = {"E11": (dict(version_build=0xEB, advertise_hbr2=True), "198f1318"),
+                  "E13": (dict(version_build=0xED, advertise_hbr2=True, panel_probe=True), "6aaf28f5"),
+                  "E15": (dict(version_build=0xEF, advertise_hbr2=True, panel_scaler=True), "0dbe6fe8")}
+        for name, (extra, prefix) in hashes.items():
+            with self.subTest(name):
+                data = bytes(ocm_patch.build(self.stock, **common, **extra).data)
+                self.assertEqual(hashlib.sha256(data).hexdigest()[:8], prefix)
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, panel_dsc=True, **common)                       # needs E11's caps
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, panel_dsc=True, panel_scaler=True, advertise_hbr2=True, **common)
+
+
 class DphyExperiments(unittest.TestCase):
     """--stop-wait / --clock-noncontinuous: run the real DSI set-up (0x0103)
     and DSI reset (0x2AF3) on the emulator and check what they write."""
@@ -2407,6 +2910,62 @@ class BurstAndCleanReset(unittest.TestCase):
     def test_clean_reset_needs_the_restart(self):
         with self.assertRaises(ocm_patch.PatchError):
             ocm_patch.build(self.stock, clean_reset=True)
+
+
+@unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
+class StockDscTable(unittest.TestCase):
+    """The stock firmware's own set-up (as video_init runs it) with a 3:1 DSC
+    panel table: the compressed timing (360 wide), REG_PANEL_DSC_MODE and
+    DSC_EN (0x01:40 bit 0), as Analogix's host driver sets them. Shows what the
+    stock code already does for the bridge's DSC encoder."""
+
+    ROUTINES = (0x0666, 0x3712, 0x213F, 0x0103, 0x2DC5, 0x3DBF)
+
+    @classmethod
+    def setUpClass(cls):
+        with open(STOCK, "rb") as f:
+            cls.stock = f.read()
+
+    def run_table(self, cfg, dsc_en):
+        import decksight_panel as dp
+        cpu = Cpu(self.stock + b"\xff" * (0x10000 - len(self.stock)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.hooks[0x1BB5] = lambda c: None          # debug_printf (uses DA A, not emulated)
+        table = dp.ocm_table(cfg)
+        for reg, val in zip(table[0::2], table[1::2]):
+            cpu.xdata[0x0100 | reg] = val
+        if dsc_en:
+            cpu.xdata[0x0140] |= 1
+        cpu.xdata[0xC074] = 0x05
+        for routine in self.ROUTINES:
+            cpu.call(routine, 5_000_000)
+        return cpu
+
+    @staticmethod
+    def dsi(cpu, offset):
+        return int.from_bytes(bytes(cpu.xdata[0xC000 + offset:0xC004 + offset]), "little")
+
+    def test_stock_code_sets_up_the_encoder_path(self):
+        import decksight_panel as dp
+        plain = self.run_table(dp.OcmConfig(), False)
+        dsc = self.run_table(dp.OcmConfig(h_active=360, h_front=45, h_sync=1, h_back=8, dsc=True), True)
+        self.assertEqual((self.dsi(plain, 0x3C), self.dsi(dsc, 0x3C)), (1080, 360))     # VID_PKT_SIZE
+        self.assertEqual((self.dsi(plain, 0x50), self.dsi(dsc, 0x50)), (931, 311))      # VID_HLINE_TIME
+        self.assertEqual((self.dsi(plain, 0xF0), self.dsi(dsc, 0xF0)), (0, 1))          # compressed packets
+        self.assertEqual((plain.xdata[0x0148], dsc.xdata[0x0148]), (0x00, 0x15))
+        self.assertEqual((plain.xdata[0x7010], dsc.xdata[0x7010]), (0xC0, 0x80))
+        self.assertEqual((plain.iram[0x61], dsc.iram[0x61]), (0, 1))     # DSI PLL: x2 instead of x6
+        self.assertEqual(self.dsi(dsc, 0x34), 0)                          # still video mode
+        self.assertLess(dsc.xdata[0x0809], plain.xdata[0x0809])          # D-PHY timers follow the slower lanes
+        for cpu in (plain, dsc):                                          # the stock code never writes the PPS
+            self.assertEqual(bytes(cpu.xdata[0x0280:0x02F0]), bytes(0x70))
+
+    def test_e18_table_line_time(self):
+        import decksight_panel as dp
+        active, front, sync, back = ocm_patch.DSC_TABLE
+        dsc = self.run_table(dp.OcmConfig(h_active=active, h_front=front, h_sync=sync, h_back=back, dsc=True), True)
+        self.assertEqual(self.dsi(dsc, 0x3C), 360)
+        self.assertEqual(self.dsi(dsc, 0x50), 3 * sum(ocm_patch.DSC_TABLE) // 4)   # 312: 1248 bytes over 4 lanes
 
 
 if __name__ == "__main__":

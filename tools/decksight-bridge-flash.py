@@ -131,10 +131,11 @@ FLASH_LIMIT = 0x10000
 CRC_OFFSET = OCM_SIZE - 4
 VERSION_OFFSET = 0x100
 SERVICES = ("decksight-brightnessctrl.service", "decksight-panel.service")
-NATIVE_BRIGHTNESS_BUILDS = (0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF)   # images built with --native-brightness
+NATIVE_BRIGHTNESS_BUILDS = (0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6)   # images built with --native-brightness
 HBR2_BUILD = 0xEB                   # Fix v3: eDP advertised as 2 x 5.4 Gbps; needs the 40-90 Hz Lua
-PROBE_BUILDS = (0xEC, 0xED, 0xEE, 0xEF)   # E12-E15 tests: Fix v3 + panel reads and a DSC switch on request (E14/E15: + upscaler test)
-BROKEN_BUILDS = {0xEE: "E14 loses the end of every wake (black screen after boot and switches): use E15 (0xef)"}
+PROBE_BUILDS = (0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6)   # E12-E22 tests: Fix v3 + panel reads and a DSC switch on request (E14/E15: + upscaler test; E16/E17: the DSC encoder, panel told)
+BROKEN_BUILDS = {0xEE: "E14 loses the end of every wake (black screen after boot and switches): use E15 (0xef)",
+                 0xF0: "E16's DSC switch drops the eDP link (it rewrote DPCD 0x100 to 1.62 Gbps): use E22 (0xf6)"}
 STOCK_IMAGE = "/home/deck/Dev/rea-work/bios/ocm_stock.bin"   # extracted from the BIOS (developer copy)
 STOCK_SHA256 = "ee18a7cee281ffc31587f989445ad49b16579b64a6519a5c625a39b293aba9cf"   # stock OCM v1.06.04
 
@@ -875,7 +876,7 @@ def print_write_notes(image):
     else:
         print("If brightness control isn't running afterwards: sudo systemctl enable --now decksight-brightnessctrl")
     if image[0x102] in PROBE_BUILDS:
-        print("E12-E15 test build: Fix v3, plus tools/decksight-panel-probe.py (nothing changes until it is used).")
+        print("E12-E22 test build: Fix v3, plus tools/decksight-panel-probe.py (nothing changes until it is used).")
     if image[0x102] in (HBR2_BUILD, *PROBE_BUILDS):
         print("For 81-90 Hz in Game Mode: cp Gamescope/DeckSight.lua ~/.config/gamescope/scripts/DeckSight.lua")
     print("Fix v1-v3 don't need decksight-panel. To remove it: sudo bash tools/install-panel-service.sh uninstall")
