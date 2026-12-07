@@ -15,6 +15,11 @@ The reads happen at the next panel wake that doesn't power the bridge off
 (a mode change or screen off/on; a system sleep powers it off and clears the
 request). Up to 8 commands and 32 bytes of replies per run. Only commands on
 the list below can be asked for: the ICNA3512 datasheet's documented reads.
+
+Don't request reads on consecutive wakes: on 2026-12-07 a request before every
+wake (about 7 s apart) broke the panel link at a 90 -> 40 Hz switch, and the
+panel stayed black until a sleep and wake. One request at a time has always
+been fine.
 """
 import argparse
 import datetime
