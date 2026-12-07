@@ -40,9 +40,9 @@ SINK_CAP, LEVEL, CONTROL, ENABLE = 0x317, 0x320, 0x32E, 0x32F
 OLED_BIT = 0x10
 DPCD_PAGE = 0x13                    # bridge page for DPCD 0x300-0x3FF
 MIN_MILLINITS, MAX_MILLINITS = 1000, 496_000
-MANUAL_BUILD, NATIVE_BUILDS = 0xE1, (0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6)
+MANUAL_BUILD, NATIVE_BUILDS = 0xE1, (0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF8)
 WAKE_BUILD, PROPER_BUILD, VALVE_BUILD, ONLY_BUILD, START_BUILD, WAKE_ORDER = 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0x332
-HBR2_BUILD, PROBE_BUILDS = 0xEB, (0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6)   # E9 + eDP link advertised as 2 x 5.4 Gbps; E12-E22 = that + probe      # E6: 0x332 order (0 A, 1 B), 0x333 asleep, 0x334-0x336 counters
+HBR2_BUILD, READS_BUILD, PROBE_BUILDS = 0xEB, 0xF8, (0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6)   # E9 + eDP link advertised as 2 x 5.4 Gbps; E12-E22 = that + probe      # E6: 0x332 order (0 A, 1 B), 0x333 asleep, 0x334-0x336 counters
 # Floating DPCD zones, bridge page 0x31: (low, high) registers for zones 0-3.
 # Each value is DPCD address >> 5 (a 32-byte block). Only zones 2 and 3 are
 # ever written, with the values Valve's Galileo firmware writes there.
@@ -156,7 +156,7 @@ def status(aux, mailbox, out=print):
         note += "  (OLED: the driver uses AUX brightness)" if address == SINK_CAP and a[0] & OLED_BIT else ""
         out(f"  {name:13}{address:#05x}  AUX {a.hex(' '):24} bridge {b.hex(' '):24}"
             f"{'same' if a == b else 'DIFFERENT'}{note}")
-    if mailbox.read8(0x01, 0x99) in (HBR2_BUILD, *PROBE_BUILDS):
+    if mailbox.read8(0x01, 0x99) in (HBR2_BUILD, READS_BUILD, *PROBE_BUILDS):
         a, b = aux.read(0x001, 2), bytes(mailbox.read8(0x10, r) for r in (0x01, 0x02))
         link = aux.read(0x100, 2)
         same &= a == b
@@ -164,7 +164,7 @@ def status(aux, mailbox, out=print):
         out(f"  link caps    0x001  AUX {a.hex(' '):24} bridge {b.hex(' '):24}{'same' if a == b else 'DIFFERENT'}"
             f"  (advertised {a[1] & 0x1F} lanes x {rates.get(a[0], hex(a[0]))} Gbps; in use {link[1] & 0x1F} x "
             f"{rates.get(link[0], hex(link[0]))}; put back {bridge_bytes(mailbox, 0x33D, 1)[0]} times)")
-    if mailbox.read8(0x01, 0x99) in PROBE_BUILDS:
+    if mailbox.read8(0x01, 0x99) in (READS_BUILD, *PROBE_BUILDS):
         a, b = aux.read(0x33E, 2), bridge_bytes(mailbox, 0x33E, 2)
         same &= a == b
         out(f"  panel probe  0x33e  AUX {a.hex(' '):24} bridge {b.hex(' '):24}{'same' if a == b else 'DIFFERENT'}"

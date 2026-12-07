@@ -20,7 +20,7 @@ Read-only commands:
                        offsets Valve's firmware uses; never 0x80-0x8F)
 
 Writing commands (each asks you to type FLASH first):
-  install-v3           Fix v3 in one step: remove DeckSight Brightness Control,
+  install-v3           Fix v3.1 in one step: remove DeckSight Brightness Control,
                        decksight-panel and brightness-wrangler, flash
                        firmware/decksight-fix-v3.bin (--build: build it here
                        from your stock backup instead), install the 40-90 Hz
@@ -131,8 +131,9 @@ FLASH_LIMIT = 0x10000
 CRC_OFFSET = OCM_SIZE - 4
 VERSION_OFFSET = 0x100
 SERVICES = ("decksight-brightnessctrl.service", "decksight-panel.service")
-NATIVE_BRIGHTNESS_BUILDS = (0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6)   # images built with --native-brightness
+NATIVE_BRIGHTNESS_BUILDS = (0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF8)   # images built with --native-brightness
 HBR2_BUILD = 0xEB                   # Fix v3: eDP advertised as 2 x 5.4 Gbps; needs the 40-90 Hz Lua
+READS_BUILD = 0xF8                  # Fix v3.1 (E24): Fix v3 + the panel reader (tools/decksight-panel-read.py)
 PROBE_BUILDS = (0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6)   # E12-E22 tests: Fix v3 + panel reads and a DSC switch on request (E14/E15: + upscaler test; E16/E17: the DSC encoder, panel told)
 BROKEN_BUILDS = {0xEE: "E14 loses the end of every wake (black screen after boot and switches): use E15 (0xef)",
                  0xF0: "E16's DSC switch drops the eDP link (it rewrote DPCD 0x100 to 1.62 Gbps): use E22 (0xf6)"}
@@ -142,9 +143,10 @@ STOCK_SHA256 = "ee18a7cee281ffc31587f989445ad49b16579b64a6519a5c625a39b293aba9cf
 # install-v3
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
-FIX_V3_IMAGE = os.path.join(REPO, "firmware", "decksight-fix-v3.bin")
-FIX_V3_SHA256 = "198f13183f2cdb9c84331cf9dc4c5f156d96a58a5c97d1687a2809b4b74d2a8f"
-FIX_V3_OPTIONS = dict(version_build=0xEB, panel_restart=True, fast_restart=True, native_brightness=True,
+# install-v3 installs Fix v3.1 (E24); firmware/decksight-fix-v3.bin (0xEB) stays as the fallback
+FIX_V3_IMAGE = os.path.join(REPO, "firmware", "decksight-fix-v3.1.bin")
+FIX_V3_SHA256 = "26ed338b3ea2eda93332d9f8b80e0f5ab2cde71c64d893d3782b132092918a6a"
+FIX_V3_OPTIONS = dict(version_build=0xF8, panel_probe=True, panel_reads=True, panel_restart=True, fast_restart=True, native_brightness=True,
                       advertise_oled=True, follow_panel_enable=True, valve_only=True, advertise_hbr2=True)
 FIX_V3_LUA = os.path.join(REPO, "Gamescope", "DeckSight.lua")
 LUA_KEEP_SUFFIX = ".before-fix-v3"
@@ -877,7 +879,9 @@ def print_write_notes(image):
         print("If brightness control isn't running afterwards: sudo systemctl enable --now decksight-brightnessctrl")
     if image[0x102] in PROBE_BUILDS:
         print("E12-E22 test build: Fix v3, plus tools/decksight-panel-probe.py (nothing changes until it is used).")
-    if image[0x102] in (HBR2_BUILD, *PROBE_BUILDS):
+    if image[0x102] == READS_BUILD:
+        print("Fix v3.1: Fix v3 plus the panel reader (tools/decksight-panel-read.py; nothing changes until it is used).")
+    if image[0x102] in (HBR2_BUILD, READS_BUILD, *PROBE_BUILDS):
         print("For 81-90 Hz in Game Mode: cp Gamescope/DeckSight.lua ~/.config/gamescope/scripts/DeckSight.lua")
     print("Fix v1-v3 don't need decksight-panel. To remove it: sudo bash tools/install-panel-service.sh uninstall")
     print("(Only the stock bridge firmware needs it, for the older software fix.)")
@@ -940,7 +944,7 @@ def sha256(data):
 
 
 def fix_v3_image(build=False):
-    """The Fix v3 image: the copy in the repository, or (build=True) built here
+    """The Fix v3.1 image: the copy in the repository, or (build=True) built here
     from the stock image with ocm_patch.py. Either way it must match FIX_V3_SHA256."""
     if not build:
         if not os.path.exists(FIX_V3_IMAGE):
@@ -956,10 +960,10 @@ def fix_v3_image(build=False):
         try:
             image = ocm_patch.build(read_file(base), **FIX_V3_OPTIONS).finish()
         except ocm_patch.PatchError as error:
-            sys.exit(f"Building Fix v3 from {base} failed: {error}")
+            sys.exit(f"Building Fix v3.1 from {base} failed: {error}")
         source = f"built from {base}"
     if sha256(image) != FIX_V3_SHA256:
-        sys.exit(f"Refusing: the Fix v3 image ({source}) has SHA-256 {sha256(image)}, expected {FIX_V3_SHA256}.")
+        sys.exit(f"Refusing: the Fix v3.1 image ({source}) has SHA-256 {sha256(image)}, expected {FIX_V3_SHA256}.")
     problems = check_image(image)
     if problems:
         sys.exit("Refusing: " + "; ".join(problems))
@@ -1036,7 +1040,7 @@ def cmd_install_v3(args):
     if not os.path.exists(FIX_V3_LUA):
         sys.exit(f"{FIX_V3_LUA} is missing: update the repository.")
     if args.simulate:
-        print(f"Fix v3 image: {source}\n  {describe_image(image)}; SHA-256 matches")
+        print(f"Fix v3.1 image: {source}\n  {describe_image(image)}; SHA-256 matches")
         print("Simulating the write only; no service, file or bridge is touched.")
         start = bytes(random.Random(3).randrange(256) for _ in range(OCM_SIZE))
         return run_write(image, simulate_from=start)
@@ -1054,10 +1058,10 @@ def cmd_install_v3(args):
         sys.exit(f"EC display state is {state:#04x}: the bridge can't be reached now (nothing was changed)."
                  + (" If the bridge firmware is broken, add --recovery." if state in RECOVERY_STATES else ""))
     found = old_services(home)
-    print("Fix v3 install. This will:")
+    print("Fix v3.1 install. This will:")
     print("  1. remove " + (", ".join(what for _, what in found) if found
                             else "the old brightness/panel services (none found: nothing to remove)"))
-    print(f"  2. flash Fix v3 ({source}), about 8 minutes;"
+    print(f"  2. flash Fix v3.1 ({source}), about 8 minutes;"
           + (" the current firmware is saved to ~/decksight-bridge first" if not args.no_backup
              else " the current firmware is NOT saved (--no-backup)"))
     print("  3. install the 40-90 Hz Game Mode script (Gamescope/DeckSight.lua)")
@@ -1069,10 +1073,10 @@ def cmd_install_v3(args):
     remove_old_services(found, uid, home)
     if not found:
         print("  nothing to remove")
-    print("\n2. Flashing Fix v3")
+    print("\n2. Flashing Fix v3.1")
     rc = run_write(image, recovery=args.recovery, save_backup=not args.no_backup, confirmed=True, notes=False)
     if rc:
-        print("\nThe old services are removed, but Fix v3 isn't written. Run the same command again "
+        print("\nThe old services are removed, but Fix v3.1 isn't written. Run the same command again "
               "(DO NOT REBOOT first).")
         return rc
     print("\n3. Game Mode script\n  " + install_lua(uid, gid, home))
@@ -1295,7 +1299,7 @@ def main(argv=None):
     check.add_argument("file")
     check.set_defaults(func=cmd_check)
 
-    install = sub.add_parser("install-v3", help="Fix v3 in one step: remove the old brightness/panel "
+    install = sub.add_parser("install-v3", help="Fix v3.1 in one step: remove the old brightness/panel "
                              "services, flash Fix v3, install the 40-90 Hz Game Mode script")
     install.add_argument("--build", action="store_true", help="build Fix v3 here from your stock backup "
                          "instead of using firmware/decksight-fix-v3.bin (same SHA-256 either way)")

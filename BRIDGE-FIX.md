@@ -1,6 +1,6 @@
-# DeckSight colour, brightness and 90 Hz fix: Fix v3
+# DeckSight colour, brightness and 90 Hz fix: Fix v3.1
 
-Fix v3 is new firmware for the display bridge chip in your Steam Deck, plus an
+Fix v3.1 is new firmware for the display bridge chip in your Steam Deck, plus an
 updated Game Mode script. It:
 
 - **Fixes the green/colour cast and static** by starting the OLED panel the way
@@ -15,6 +15,10 @@ updated Game Mode script. It:
   (2 lanes x 5.4 Gbps instead of 2.7), so 80 Hz gets full 8-bit colour and
   there's room for 81-90 Hz.
 - **Adds 81-90 Hz to Game Mode** with an updated `DeckSight.lua`.
+- **New in v3.1: a built-in panel reader.** `tools/decksight-panel-read.py`
+  can read the panel's documented status and ID registers without flashing a
+  test build. It does nothing until you ask, and the reads happen while the
+  panel is asleep, before it wakes. Otherwise v3.1 is the same as Fix v3.
 
 It doesn't change the BIOS.
 
@@ -30,6 +34,11 @@ All testing was on **one Deck**. This is a community fix with no warranty.
 - **Fix v3 itself (`0xEB`):** the boot logo and Game Mode were normal, and the
   driver confirmed the faster link at every boot. 40 of 40 refresh changes at
   40-80 Hz were good, and then 40 of 40 at 40-90 Hz with the new script.
+- **Fix v3.1 (`0xF8`):** 10 of 10 screen off/on cycles right after a read
+  were good, and three read runs gave correct results. Its wake is exactly
+  Fix v3's in the emulator. It hasn't had Fix v3's longer testing yet: if
+  anything looks wrong, go back to Fix v3 (`firmware/decksight-fix-v3.bin`,
+  same steps).
 - **The faster link** ran for 10 minutes with video playing, with 0 errors.
 - **90 Hz in Game Mode:** a frame-timing test (`tools/display/decksight-ball.py`)
   ran at a steady 90 Hz with no missed frames.
@@ -51,7 +60,7 @@ support. It's been tested on Valve's 7.2.7 kernel.
 - In Desktop Mode, open Konsole. You need this repository and your `sudo`
   password. If the repository is somewhere else, change the path in step 1.
 
-## Install Fix v3
+## Install Fix v3.1
 
 **One command** (about 10 minutes):
 
@@ -66,8 +75,8 @@ It shows what it will do and asks you to type `FLASH`. Then it:
    (`decksight-panel`) and `brightness-wrangler`, if they're installed;
 2. reads the bridge firmware and saves a copy in `~/decksight-bridge/` (on the
    stock firmware this is your stock backup: copy it to another device and
-   keep it safe), then flashes `firmware/decksight-fix-v3.bin`. The image's
-   SHA-256 is checked first. If the bridge already has Fix v3, it isn't
+   keep it safe), then flashes `firmware/decksight-fix-v3.1.bin`. The image's
+   SHA-256 is checked first. If the bridge already has Fix v3.1, it isn't
    written again;
 3. installs the 40-90 Hz Game Mode script. Your current
    `~/.config/gamescope/scripts/DeckSight.lua` is kept as
@@ -99,7 +108,7 @@ These are the same steps the command does. Fix v2 and v1 use them too.
 
 > **Already using Fix v1, v2 or another custom image?** Skip step 2. In step 3,
 > set `BACKUP` to your original stock backup instead of using the `ls` line.
-> Or skip step 3 and flash `firmware/decksight-fix-v3.bin` in step 4.
+> Or skip step 3 and flash `firmware/decksight-fix-v3.1.bin` in step 4.
 
 **1. Go to the repository and remove the old services.**
 
@@ -131,31 +140,31 @@ sudo python3 tools/decksight-bridge-flash.py dump
 It should say `version header 01 06 04` and `valid`. If not, **stop**. Copy the
 backup from `~/decksight-bridge/` to another device and keep it safe.
 
-**3. Build Fix v3 from your backup.**
+**3. Build Fix v3.1 from your backup.**
 
 ```
 BACKUP=$(ls -t ~/decksight-bridge/bridge-flash-01000-09000-2*.bin | head -1)
-python3 tools/bios/ocm_patch.py "$BACKUP" ~/decksight-bridge/decksight-fix-v3.bin \
-    --version-build 0xEB --panel-restart --fast-restart \
+python3 tools/bios/ocm_patch.py "$BACKUP" ~/decksight-bridge/decksight-fix-v3.1.bin \
+    --version-build 0xF8 --panel-restart --fast-restart \
     --native-brightness --advertise-oled --follow-panel-enable \
-    --valve-only --advertise-hbr2
+    --valve-only --advertise-hbr2 --panel-probe --panel-reads
 ```
 
 The SHA-256 must be exactly:
 
 ```
-198f13183f2cdb9c84331cf9dc4c5f156d96a58a5c97d1687a2809b4b74d2a8f
+26ed338b3ea2eda93332d9f8b80e0f5ab2cde71c64d893d3782b132092918a6a
 ```
 
 If it's different or you see an error, **stop and don't flash**. `is not the
 stock v1.06.04 image` means you didn't use a supported stock backup.
 
-`firmware/decksight-fix-v3.bin` in the repository is this same file.
+`firmware/decksight-fix-v3.1.bin` in the repository is this same file.
 
 **4. Flash it** (about 8 minutes, including another backup).
 
 ```
-sudo python3 tools/decksight-bridge-flash.py write ~/decksight-bridge/decksight-fix-v3.bin
+sudo python3 tools/decksight-bridge-flash.py write ~/decksight-bridge/decksight-fix-v3.1.bin
 ```
 
 Type `FLASH` when asked. The screen may freeze or go dark. **Don't turn off the
@@ -192,7 +201,7 @@ sudo python3 tools/decksight-brightness.py status
 
 You should see:
 
-- `0x01:0x99 = 0xeb`, and `f2` at the end of the ready bytes
+- `0x01:0x99 = 0xf8` (`0xeb` on Fix v3), and `f2` at the end of the ready bytes
 - capabilities (`0x317`) is `13`
 - **`max_brightness 496000`** (it was 65535). If it's still 65535, the driver
   isn't using native brightness. See [Going back](#going-back).
@@ -215,7 +224,13 @@ Game Mode and set the refresh rate to 90. The large top number should say 90 and
 the lower number should stay at 0, both in green. B or Start quits. A log is
 saved in `~/decksight-dsc/`.
 
-## Use Fix v2 or v1 instead
+## Use Fix v3, v2 or v1 instead
+
+**Fix v3** (`0xEB`) is v3.1 without the panel reader. Flash
+`firmware/decksight-fix-v3.bin` in step 4 (SHA-256
+`198f13183f2cdb9c84331cf9dc4c5f156d96a58a5c97d1687a2809b4b74d2a8f`; build it
+with step 3's command without `--panel-probe --panel-reads` and with
+`--version-build 0xEB`). Everything else is the same.
 
 **Fix v2** has native brightness too, but it corrects the colour fault with a
 second start (a short black blink) instead of starting the panel once. It uses

@@ -31,7 +31,8 @@ Detailed working notes: [GREEN-CAST-FINDINGS.md](GREEN-CAST-FINDINGS.md) and
 
 ## Current status of the colour fault
 
-**Fix v3 is in the display bridge's own firmware. It also has native
+**Fix v3.1 is in the display bridge's own firmware (Fix v3 plus a built-in
+panel reader). It also has native
 brightness, replacing `decksight-brightnessctrl`, and a faster link that
 allows 81-90 Hz in Game Mode: see [BRIDGE-FIX.md](BRIDGE-FIX.md)** to install
 it, or [BRIDGE-FIX-HISTORY.md](BRIDGE-FIX-HISTORY.md) for how we got there.
