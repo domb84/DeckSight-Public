@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Read the panel's registers through the bridge firmware's built-in reader
+(Fix v3.1 = E24, build 0xF8). Nothing is flashed and the panel only gets
+reads, plus FD 5A 5A and the page select 9F 00 before them and 9F 01 after
+(commands every wake already sends). The reads run while the panel is asleep,
+before the wake starts; E23 read inside the wake and brought the fault back.
+
+  sudo python3 tools/decksight-panel-read.py request                 # the default list
+  sudo python3 tools/decksight-panel-read.py request --preset ids    # DA DB DC + A0 chip ID
+  sudo python3 tools/decksight-panel-read.py request 0A 0F A0:27     # your own list
+  sudo python3 tools/display/drm_modecycle.py -n 1 --same-mode       # one panel sleep + wake
+  sudo python3 tools/decksight-panel-read.py results
+
+The reads happen at the next panel wake that doesn't power the bridge off
+(a mode change or screen off/on; a system sleep powers it off and clears the
+request). Up to 8 commands and 32 bytes of replies per run. Only commands on
+the list below can be asked for: the ICNA3512 datasheet's documented reads.
+"""
+import argparse
+import datetime
+import importlib.util
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+BUILD = 0xF8
+REQUEST, STATUS = 0x33E, 0x33F          # DPCD (zone 3, AUX)
+LIST = 0x360                            # DPCD 0x360-0x36F: (command, length) x 8, length 0 ends
+PAGE = 0x13                             # the same RAM through the bridge mailbox: page 0x13
+DATA, DATA_END, COUNTS, BASELINE, DONE = 0x40, 0x60, 0x70, 0x78, 0x7C
+RAM_MARK, RAM_MARK_VALUE = 0x7F, 0x5A
+MAX_COMMANDS, MAX_BYTES = 8, 32
+READ_BIT = 0x01
+
+# command: (default length, name). Documented reads only (no manufacturer registers).
+ALLOWED = {
+    0x05: (1, "DSI error count"), 0x0A: (1, "power mode"), 0x0B: (1, "address mode"),
+    0x0E: (1, "signal mode"), 0x0F: (1, "self-diagnostic"), 0x43: (1, "upscaler (42h read back)"),
+    0x49: (1, "DSI mode (48h read back)"), 0x52: (2, "brightness"), 0x54: (1, "control display"),
+    0x8F: (1, "error flags"), 0xA0: (27, "chip ID (35 12 = ICNA3512, revision, lot)"),
+    0xA2: (8, "PPS held by the panel"), 0xDA: (1, "ID1"), 0xDB: (1, "ID2"), 0xDC: (1, "ID3"),
+    **{c: (3, f"colour coordinates {c:02X}h") for c in range(0x73, 0x7D)},
+}
+PRESETS = {
+    "status": ((0xDA, 1), (0xDB, 1), (0xDC, 1), (0x0A, 1), (0x0E, 1), (0x0F, 1), (0x05, 1), (0x54, 1)),
+    "ids": ((0xDA, 1), (0xDB, 1), (0xDC, 1), (0xA0, 27)),
+    "colour-1": tuple((c, 3) for c in range(0x73, 0x78)),
+    "colour-2": tuple((c, 3) for c in range(0x78, 0x7D)),
+}
+
+
+class ReadError(Exception):
+    pass
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(HERE, path))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def parse_list(items):
+    reads = []
+    for item in items:
+        match = re.fullmatch(r"([0-9A-Fa-f]{2})(?::(\d+))?", item)
+        if not match:
+            raise ReadError(f"{item!r}: give a hex command, optionally :length (e.g. 0A or A0:27)")
+        cmd = int(match.group(1), 16)
+        if cmd not in ALLOWED:
+            raise ReadError(f"{cmd:02X}h isn't on the allowed list (documented reads only): "
+                            + " ".join(f"{c:02X}" for c in sorted(ALLOWED)))
+        length = int(match.group(2)) if match.group(2) else ALLOWED[cmd][0]
+        if not 1 <= length <= MAX_BYTES:
+            raise ReadError(f"{cmd:02X}h: length must be 1-{MAX_BYTES}")
+        reads.append((cmd, length))
+    check_list(reads)
+    return tuple(reads)
+
+
+def check_list(reads):
+    if not reads:
+        raise ReadError("no commands")
+    if len(reads) > MAX_COMMANDS:
+        raise ReadError(f"at most {MAX_COMMANDS} commands per run")
+    if sum(n for _, n in reads) > MAX_BYTES:
+        raise ReadError(f"replies add up to {sum(n for _, n in reads)} bytes; at most {MAX_BYTES} per run")
+
+
+def encode(reads):
+    return bytes(b for pair in reads for b in pair).ljust(2 * MAX_COMMANDS, b"\0")
+
+
+def decode_list(raw):
+    reads = []
+    for i in range(0, len(raw), 2):
+        if raw[i + 1] == 0:
+            break
+        reads.append((raw[i], raw[i + 1]))
+    return reads
+
+
+def note(cmd, data):
+    """Plain-language notes for the fields the datasheet defines."""
+    if cmd == 0x0A:
+        return ", ".join(f"{name} {'on' if data[0] & bit else 'off'}" for bit, name in
+                         ((0x80, "booster"), (0x40, "idle"), (0x20, "partial"), (0x10, "sleep-out"),
+                          (0x08, "normal mode"), (0x04, "display")))
+    if cmd == 0x0E:
+        return "DSI ERROR flagged" if data[0] & 1 else "no DSI error flagged"
+    if cmd == 0x0F:
+        v = data[0]
+        return (f"OTP/registers {'same' if v & 0x80 else 'NOT same'}, booster/timing "
+                f"{'met' if v & 0x40 else 'NOT met'}, checksum {'DIFFERS' if v & 1 else 'same'}")
+    if cmd == 0x05:
+        return f"{data[0] & 0x7F} errors" + (" (overflowed)" if data[0] & 0x80 else "")
+    if cmd == 0x52:
+        return f"{int.from_bytes(data, 'big'):#x}"
+    if cmd == 0xA0 and len(data) >= 2:
+        return "ICNA3512" if data[:2] == b"\x35\x12" else f"NOT 35 12: {data[:2].hex(' ')}"
+    if cmd == 0x49:
+        return {0: "command mode", 1: "reserved", 2: "video through GRAM", 3: "video bypassing GRAM"}[data[0] & 3]
+    return ""
+
+
+class Bridge:
+    def __init__(self):
+        brightness = load("decksight_brightness", "decksight-brightness.py")
+        flash = load("bridge_flash", "decksight-bridge-flash.py")
+        self.aux = brightness.Aux(brightness.find_aux())
+        self.mailbox = flash.Mailbox()
+        try:
+            flash.preflight(self.mailbox)
+            self.build = self.mailbox.read8(0x01, 0x99)
+        except BaseException:
+            self.close()
+            raise
+        if self.build != BUILD:
+            self.close()
+            raise ReadError(f"needs Fix v3.1 (E24) (build {BUILD:#04x}); this one is {self.build:#04x}")
+
+    def close(self):
+        self.mailbox.close()
+        self.aux.close()
+
+    def ram(self, register, length):
+        return bytes(self.mailbox.read8(PAGE, register + i) for i in range(length))
+
+    def write_list(self, raw):
+        """AUX first (the host's path); the mailbox if the zone doesn't take AUX writes."""
+        self.aux.write(LIST, raw)
+        if self.ram(LIST & 0xFF, len(raw)) == raw:
+            return "AUX"
+        for i, b in enumerate(raw):
+            self.mailbox.write8(PAGE, (LIST & 0xFF) + i, b)
+        if self.ram(LIST & 0xFF, len(raw)) == raw:
+            return "mailbox"
+        raise ReadError("the list didn't stick (zones 4-5 not RAM?)")
+
+
+def cmd_request(bridge, args, out):
+    if bridge.ram(RAM_MARK, 1)[0] != RAM_MARK_VALUE:
+        raise ReadError("0x340-0x37F isn't RAM on this boot (the power-up mark is missing)")
+    reads = PRESETS[args.preset] if args.preset else parse_list(args.commands) if args.commands else None
+    if reads is not None:
+        how = bridge.write_list(encode(reads))
+        out(f"list written ({how}): " + " ".join(f"{c:02X}:{n}" for c, n in reads))
+    else:
+        reads = decode_list(bridge.ram(LIST & 0xFF, 2 * MAX_COMMANDS))
+        out("list as it is: " + (" ".join(f"{c:02X}:{n}" for c, n in reads) or "EMPTY"))
+    request = bridge.aux.read(REQUEST, 1)[0] | READ_BIT
+    bridge.aux.write(REQUEST, bytes([request]))
+    if bridge.ram(REQUEST & 0xFF, 1)[0] != request:
+        raise ReadError("the request didn't stick")
+    out("Requested. Now one panel sleep and wake without a system sleep, e.g.:")
+    out("  sudo python3 tools/display/drm_modecycle.py -n 1 --same-mode")
+    out("then: sudo python3 tools/decksight-panel-read.py results")
+
+
+def cmd_results(bridge, args, out):
+    request, status = bridge.aux.read(REQUEST, 1)[0], bridge.aux.read(STATUS, 1)[0]
+    if request & READ_BIT:
+        out("Still requested: no panel wake since the request (or the bridge lost power).")
+    if not status & READ_BIT:
+        out("No reads done since power-up.")
+        return 1
+    reads = decode_list(bridge.ram(LIST & 0xFF, 2 * MAX_COMMANDS))
+    done = bridge.ram(DONE, 1)[0]
+    data = bridge.ram(DATA, DATA_END - DATA)
+    counts = bridge.ram(COUNTS, MAX_COMMANDS)
+    silent = status >> 4
+    out(f"{done} of {len(reads)} commands read" + (f"; {silent} showed no reply (link reset after)" if silent else ""))
+    at = 0
+    for i, (cmd, length) in enumerate(reads[:done]):
+        reply = data[at:at + length]
+        at += length
+        name = ALLOWED.get(cmd, (0, "?"))[1]
+        text = note(cmd, reply) if any(reply) else ""
+        flag = "" if counts[i] else "  (status bit never showed a reply)"
+        out(f"  {cmd:02X}h {name:42} {reply.hex(' ')}" + (f"  -> {text}" if text else "") + flag)
+    out(f"read FIFO before the reads: {bridge.ram(BASELINE, 4).hex(' ')}")
+    return 0
+
+
+def save(lines, label):
+    home = os.path.expanduser("~" + os.environ.get("SUDO_USER", ""))
+    folder = os.path.join(home, "decksight-panel")
+    os.makedirs(folder, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    base = os.path.join(folder, f"{stamp}-read" + (f"-{label}" if label else ""))
+    for n in range(1, 100):
+        path = base + (f"-{n}" if n > 1 else "") + ".txt"
+        try:
+            with open(path, "x") as f:
+                f.write("\n".join(lines) + "\n")
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise ReadError(f"no free file name for {base}")
+    if os.environ.get("SUDO_UID"):
+        for p in (folder, path):
+            os.chown(p, int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"]))
+    return path
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    req = sub.add_parser("request", help="set the list (optional) and ask for reads at the next wake")
+    req.add_argument("commands", nargs="*", help="hex commands, optionally :length (e.g. 0A 0F A0:27)")
+    req.add_argument("--preset", choices=tuple(PRESETS), help="a ready-made list")
+    res = sub.add_parser("results", help="show the last reads")
+    sub.add_parser("allowed", help="list the commands that can be read")
+    for p in (req, res):
+        p.add_argument("--label", default="", help="added to the saved file name")
+    args = parser.parse_args(argv)
+    if args.command == "allowed":
+        for cmd, (length, name) in sorted(ALLOWED.items()):
+            print(f"  {cmd:02X}h  {length:2} bytes  {name}")
+        print("presets: " + "; ".join(f"{k}: " + " ".join(f"{c:02X}:{n}" for c, n in v) for k, v in PRESETS.items()))
+        return 0
+    if args.command == "request" and args.preset and args.commands:
+        parser.error("give --preset or a list, not both")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{0,32}", args.label):
+        parser.error("--label: letters, digits, - and _ only")
+    try:
+        if args.command == "request" and args.commands:
+            parse_list(args.commands)           # check before touching anything
+    except ReadError as error:
+        sys.exit(f"error: {error}")
+    if os.geteuid() != 0:
+        sys.exit("run as root: sudo python3 " + " ".join(sys.argv))
+    lines = []
+
+    def out(text):
+        print(text)
+        lines.append(text)
+    out(f"decksight-panel-read {args.command} {datetime.datetime.now().isoformat(timespec='seconds')}")
+    try:
+        bridge = Bridge()
+    except (ReadError, OSError) as error:
+        sys.exit(f"error: {error}")
+    try:
+        result = {"request": cmd_request, "results": cmd_results}[args.command](bridge, args, out)
+    except ReadError as error:
+        sys.exit(f"error: {error}")
+    finally:
+        bridge.close()
+    print(f"saved to {save(lines, args.label)}")
+    return result or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

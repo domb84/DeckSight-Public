@@ -1969,6 +1969,77 @@ only with an explicit go-ahead). Black or noise with `03` reading `01` and no
 at the bridge side (`H_BLANK`, slices). Remaining risks as above: slice support,
 `H_BLANK`'s exact meaning, whether the panel takes the PPS after sleep out.
 
+## E24 = Fix v3.1: Fix v3 with a built-in panel reader (`0xF8`, released 2026-12-06)
+
+**Result on the Deck:** `ids` read while asleep, then 10 screen off/on cycles:
+all 10 good, no colour cast. `A0` the same as E23's read (`35 12 00` +
+`UJJ5322106903`); `DA` read `50` (E23: `00`), `DB`/`DC` `00`. So reads while
+the panel sleeps work and leave the wake alone. Still to do as for any new
+image: Game <-> Desktop switches, refresh changes, sleep/wake over normal use.
+
+**E23 (`0xF7`, below) failed on the Deck:** it read inside the wake (E21's
+place, after the B4 write, before video mode). The first read run (`ids`:
+`DA DB DC A0:27`) worked (`A0` = `35 12 00` + `UJJ5322106903`: ICNA3512
+confirmed), but straight after it the colour cast (cross-feed) came back and
+the picture jumped up and rolled. A sleep/wake cleared it, and 10 screen
+off/on cycles without a request were all good. So reading between sleep-out
+and video start is what breaks it.
+
+**E24 = E23 with the reads moved to E13's place:** the asleep-A1 hook, while
+the panel is asleep and before the wake starts (FD 5A 5A, 9F 00, the list,
+9F 01). The wake is Fix v3's whether or not a read was requested (emulated).
+Image `~/decksight-bridge/ocm-v1.06.F8-reads-asleep.bin`, SHA-256
+`26ed338b3ea2eda93332d9f8b80e0f5ab2cde71c64d893d3782b132092918a6a`. Same DPCD
+layout and tool. Not yet known: whether every command answers while the panel
+is asleep (the datasheet allows reads in sleep).
+
+### E23 (superseded)
+
+Meant to replace Fix v3 permanently, so panel registers can be read without
+flashing a test build each time. Bridge registers never needed firmware: the
+EC mailbox reads them on any build (`decksight-anx-status.py --identity`).
+
+Build: `FIX_V3_OPTIONS` + `--panel-reads`, version byte `0xF7`. Image
+`~/decksight-bridge/ocm-v1.06.F7-panel-reads.bin`, SHA-256
+`5fb2bf06f98e9c9e5576486d6b0b8bd2b1f772d7ee123ded876a7a32db8fd428`.
+
+What it adds to Fix v3, and nothing else (no A1 hook, no DSC, scaler, size
+or bars code):
+
+- At power-up: DPCD zones 4-5 map `0x340`-`0x37F` as RAM (as E15/E21), the
+  area is cleared, the RAM mark `0x37F` = `0x5A` is set, and a default list is
+  written (`DA DB DC 0A 0E 0F 05 54`, one byte each).
+- One extra record in each wake, where E21 read (after the B4 write, before
+  video mode). Without a request it returns at once: the wake's packets are
+  exactly Fix v3's (emulated).
+- With DPCD `0x33E` bit 0 set: `9F 00`, the listed DCS reads, `9F 01`, then
+  the bit is cleared and `0x33F` bit 0 set. If a command never showed a reply,
+  `0x33F` bits 4-7 count it and the DSI link is reset once (E13's recovery).
+
+| DPCD | Use |
+|---|---|
+| `0x33E` | request (bit 0 = read at the next wake) |
+| `0x33F` | bit 0 = reads done, bits 4-7 = commands with no reply |
+| `0x340`-`0x35F` | replies, packed in list order (32 bytes) |
+| `0x360`-`0x36F` | list: up to 8 (command, length); length 0 ends it |
+| `0x370`-`0x377` | FIFO words the status bit showed, per command |
+| `0x378`-`0x37B` | read FIFO before the first read |
+| `0x37C` | commands read in the last run |
+
+Tool: `tools/decksight-panel-read.py` (`request [--preset ids|status|colour-1|colour-2]`
+or a list such as `0A A0:27`, then one panel wake, then `results`). It only
+accepts documented reads (`allowed` lists them); manufacturer registers and
+writes are refused.
+
+Costs: one flag check per wake (microseconds); a requested wake is longer by
+the reads (about 1-35 ms each, more if the panel stays silent); the reads
+happen only in wakes the bridge firmware sends (mode changes, screen off/on),
+not after a system sleep, which powers the bridge off and clears the request.
+
+Tests: `PanelReads` (79 emulator tests: every Fix v3 test on the new image,
+plus default list, host list, 32-byte limit, empty list, silent panel, no RAM
+at `0x1340`, power-up defaults, Fix v3 hash unchanged).
+
 ## Preventing the fault instead of correcting it: D-PHY experiments
 
 The restart can't be invisible (sleep-in/out needs ≥ 120 ms), and no readable

@@ -458,6 +458,7 @@ PAGE_1 = (GEN_HDR, 0x01 << 16 | 0x9F << 8 | 0x15)   # the wake's 9F 01 (after FD
 DSC_READS = ((0x0A, 1), (0x0E, 1), (0x0F, 1), (0x05, 1), (0x8F, 1), (0x49, 1), (0x54, 1), (0x0B, 1),
              (0xA2, 8))
 PAGE_0 = (GEN_HDR, 0x00 << 16 | 0x9F << 8 | 0x15)
+UNLOCK = (GEN_PLD_DATA, 0x5A5AFD)            # FD 5A 5A, sent (with header 0x0339) by every wake before 9F
 # E19: + C5 (still on page 1 at the reads): Chipone's script has "9F 01, C5 01 // DSC off". Read only.
 DSC_SENT = 0x1370                 # CMD_PKT_STATUS after the commands, OR of it after each payload word
                                   # (bit 3: payload FIFO full), wakes with DSC, switches, refusals
@@ -466,6 +467,18 @@ DSC_ERRORS = 0x1375               # E18-E20: the panel's 05 after each DSC packe
 DSC_DEBUG = 0x027C                # DSC_DEBUG_2: bits 7-4 FIFO overflow, 3-0 underflow (BUF00-11)
 DSC_DEBUG_AT = 0x137B             # E18: DSC_DEBUG_2 before a switch, after it, after the wake's DSC
                                   # commands, after the wake's reads (E19: 0x137B-0x137E)
+# --panel-reads (E24): reads only, meant to stay in the release. On request, while the panel
+# is asleep and before the wake (E13's A1 hook): FD 5A 5A, 9F 00, the host's list, 9F 01.
+# E23 read inside the wake (E21's place) and the Deck showed cross-feed + a rolling picture.
+# No DSC, scaler or size code. Results in the zone 4-5 RAM, as E15.
+READS_DATA, READS_DATA_END = 0x1340, 0x1360   # replies, packed in list order (32 bytes)
+READS_LIST, READS_MAX = 0x1360, 8             # host list: up to 8 (command, length); length 0 ends it
+READS_COUNTS = 0x1370                         # FIFO words the status bit showed, per command
+READS_BASELINE = 0x1378                       # 0xC070-0xC073 before the first read
+READS_DONE = 0x137C                           # commands read in the last run
+# Set at power-up, so a bare request works: IDs, power mode, signal mode, self-diagnostic,
+# DSI error count, control display, A0 chip ID (first 8 of its 27 bytes)
+DEFAULT_READS = ((0xDA, 1), (0xDB, 1), (0xDC, 1), (0x0A, 1), (0x0E, 1), (0x0F, 1), (0x05, 1), (0x54, 1))
 DISPLAY_OFF_TICKS = 20            # display off -> sleep in (r04 waits 64 ms; fix4 20)
 FOLLOW_MS = 1000                  # state A5: panel enabled this long (1130 ms) with no new "video
                                   # stable". On the Deck it came up to about 635 ms after enable
@@ -728,7 +741,7 @@ def _brightness_asm(gamma=None):
 
 def patch_brightness_init(image: Image, advertise: bool, follow=False, sleep=False, wake=False,
                           wake_order="A", linux=False, valve=False, only=False, start=False, hbr2=False,
-                          probe=False, scaler=False):
+                          probe=False, scaler=False, reads=False):
     """At video_init, before the EC is waited for and so before HPD rises:
     open DPCD 0x300-0x33F to the host (stock refuses AUX writes there), clear
     the backlight registers (RAM contents are unknown at power-up) and, if
@@ -777,6 +790,11 @@ def patch_brightness_init(image: Image, advertise: bool, follow=False, sleep=Fal
                 mov   dptr, #{RAM_MARK:#06x}
                 mov   a, #{RAM_MARK_VALUE:#04x}
                 movx  @dptr, a"""
+            if reads:             # the default list, until the host writes its own
+                enable += "".join(f"""
+                mov   dptr, #{READS_LIST + i:#06x}
+                mov   a, #{b:#04x}
+                movx  @dptr, a""" for i, b in enumerate(x for pair in DEFAULT_READS for x in pair))
         if start:                 # hold the host off at the first video start (the EC's)
             enable += f"""
                 mov   dptr, #{HOLD:#06x}
@@ -1151,10 +1169,14 @@ def _dsi_write32(register, value):
     return "\n".join(lines)
 
 
-def _panel_probe(source, scaler=False, dsc=False):
+def _panel_probe(source, scaler=False, dsc=False, reads=False):
     """--panel-probe (E12): runs from the main loop while the panel is asleep,
     the video is back (state A1) and the wake has not been sent. Jumped to, not
-    called, so the reads stay at the restart's stack depth (loop hook + 4)."""
+    called, so the reads stay at the restart's stack depth (loop hook + 4).
+    --panel-reads (E24): the same hook and place, the host's list instead of
+    a fixed table, no DSC switch (_reads_asm). E23 read inside the wake and
+    brought the fault back on the Deck."""
+    helper_text = _panel_probe("    sm_state:   mov   dptr, #{STATE:#06x}".format(STATE=STATE)) if reads else None
     old = f"""    sm_state:   mov   dptr, #{STATE:#06x}"""
     if source.count(old) != 1:
         raise PatchError("state machine start not found")
@@ -1170,6 +1192,8 @@ def _panel_probe(source, scaler=False, dsc=False):
                 jz    sm_go
                 ljmp  probe
     sm_go:      mov   dptr, #{STATE:#06x}""")
+    if reads:
+        return source + _reads_asm(helper_text)
     status = f"{DSI_PAGE << 8 | CMD_PKT_STATUS:#06x}"
     reads = DSC_READS if dsc else SCALER_READS if scaler else PROBE_READS
     table = "\n".join(f"    db {cmd:#04x}, {n}" for cmd, n in reads)
@@ -1372,6 +1396,118 @@ probe_reads:
     if dsc:                       # E16: its own switch instead of E12's flag-only one
         return source + _dsc_asm() + text[text.index(last):]
     return source + text[:text.index(first)] + _scaler_asm() + text[text.index(last):]
+
+
+def _reads_asm(probe_text):
+    """--panel-reads (E24): in E13's asleep-A1 hook, reads the host's list
+    (READS_LIST) on page 0, and nothing else. pr_read and pr_drain
+    are E13's, fetching the command and length from the list instead of a table
+    in code and counting into READS_COUNTS."""
+    first, last = "    ; DCS read of command PROBE_READS[R4]", "probe_reads:"
+    if probe_text.count(first) != 1 or probe_text.count(last) != 1:
+        raise PatchError("probe reads not found")
+    helpers = probe_text[probe_text.index(first):probe_text.index(last)]
+    fetch = """                mov   a, r4
+                rl    a
+                mov   r2, a
+                mov   dptr, #probe_reads
+                movc  a, @a+dptr
+                mov   r6, a
+                mov   a, r2
+                inc   a
+                movc  a, @a+dptr
+                mov   r3, a"""
+    count = f"mov   a, #{PROBE_COUNTS & 0xFF:#04x}"
+    if helpers.count(fetch) != 1 or helpers.count(count) != 1:
+        raise PatchError("pr_read's table fetch not found")
+    helpers = helpers.replace(fetch, f"""                mov   a, r4
+                rl    a
+                add   a, #{READS_LIST & 0xFF:#04x}
+                mov   dpl, a
+                mov   dph, #{READS_LIST >> 8:#04x}
+                movx  a, @dptr
+                mov   r6, a
+                inc   dptr
+                movx  a, @dptr
+                mov   r3, a""").replace(count, f"mov   a, #{READS_COUNTS & 0xFF:#04x}")
+    clear = lambda address, n, label: f"""
+                mov   dptr, #{address:#06x}
+                mov   r7, #{n}
+                clr   a
+    {label}:  movx  @dptr, a
+                inc   dptr
+                djnz  r7, {label}"""
+    return f"""
+    ; E24: asleep, video back, wake not sent (E13's place): the host's list on
+    ; page 0, then 9F 01 as the last wake left it. The wake itself is untouched.
+    probe:      mov   dptr, #{PROBE_REQUEST:#06x}
+                movx  a, @dptr
+                jb    acc.0, rt_read
+                ljmp  sm_go
+    rt_read:
+{_dsi_write32(MODE_CFG, 1)}
+                lcall wait_tick
+                mov   r7, #{GEN_PLD_DATA:#04x}          ; the data register before any read
+                mov   r5, #{READS_BASELINE & 0xFF:#04x}
+    rt_base:    mov   dph, #{DSI_PAGE:#04x}
+                mov   dpl, r7
+                movx  a, @dptr
+                mov   dph, #{READS_BASELINE >> 8:#04x}
+                mov   dpl, r5
+                movx  @dptr, a
+                inc   r5
+                inc   r7
+                cjne  r7, #{GEN_PLD_DATA + 4:#04x}, rt_base
+                mov   dptr, #{PROBE_STATUS:#06x}
+                clr   a
+                movx  @dptr, a{clear(READS_DATA, READS_DATA_END - READS_DATA, "rt_clr1")}{clear(READS_COUNTS, READS_MAX, "rt_clr2")}
+{_dsi_write32(GEN_PLD_DATA, UNLOCK[1])}
+{_dsi_write32(GEN_HDR, 0x0339)}
+                lcall rt_wait                       ; FD 5A 5A, as every wake sends first
+{_dsi_write32(GEN_HDR, PAGE_0[1])}
+                lcall rt_wait                       ; 9F 00: the user command set for the reads
+                mov   r4, #0
+                mov   r5, #{READS_DATA & 0xFF:#04x}
+    rt_next:    mov   a, r4                         ; length 0 ends the list
+                rl    a
+                add   a, #{(READS_LIST & 0xFF) + 1:#04x}
+                mov   dpl, a
+                mov   dph, #{READS_LIST >> 8:#04x}
+                movx  a, @dptr
+                jz    rt_end
+                add   a, r5                         ; and so does a reply past the data area
+                jc    rt_end
+                clr   c
+                subb  a, #{(READS_DATA_END & 0xFF) + 1:#04x}
+                jnc   rt_end
+                lcall pr_read
+                inc   r4
+                cjne  r4, #{READS_MAX}, rt_next
+    rt_end:     mov   dptr, #{READS_DONE:#06x}
+                mov   a, r4
+                movx  @dptr, a
+                lcall pr_drain
+{_dsi_write32(GEN_HDR, PAGE_1[1])}
+                lcall rt_wait                       ; 9F 01 again, as the last wake left it
+                mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                anl   a, #0xf0
+                jz    rt_flags
+{_dsi_write32(PWR_UP, 0)}
+{_dsi_write32(PWR_UP, 1)}
+    rt_flags:   mov   dptr, #{PROBE_REQUEST:#06x}
+                movx  a, @dptr
+                anl   a, #{~REQ_READ & 0xFF:#04x}
+                movx  @dptr, a
+                mov   dptr, #{PROBE_STATUS:#06x}
+                movx  a, @dptr
+                orl   a, #{REQ_READ:#04x}
+                movx  @dptr, a
+                ljmp  sm_go
+    rt_wait:    lcall ps_fifo
+                ljmp  wait_tick
+{helpers}
+"""
 
 
 def _window_asm(width):
@@ -1985,8 +2121,8 @@ dsc_one:
 
 def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False, gamma=None, sleep=False,
                         wake=False, linux=False, valve=False, only=False, start=False, hbr2=False,
-                        probe=False, scaler=False, dsc=False):
-    if (scaler or dsc) and not probe:
+                        probe=False, scaler=False, dsc=False, reads=False):
+    if (scaler or dsc or reads) and not probe:
         raise PatchError("--panel-scaler and --panel-dsc are built on --panel-probe (E13)")
     if scaler and dsc:
         raise PatchError("--panel-dsc replaces --panel-scaler's test: use one")
@@ -2386,7 +2522,7 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
     if probe:
         if not hbr2 or start:
             raise PatchError("--panel-probe is built on --advertise-hbr2 (E11)")
-        source = _panel_probe(source, scaler, dsc)
+        source = _panel_probe(source, scaler, dsc, reads)
     if start:
         if not (valve and only and linux):
             raise PatchError("--bridge-start needs the --valve-only design")
@@ -2501,10 +2637,12 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
           follow_panel_enable=False, brightness_gamma=None, sleep_on_panel_off=False,
           wake_after_sleep=False, wake_order="A", proper_wake=False, valve_wake=False,
           valve_only=False, bridge_start=False, advertise_hbr2=False, panel_probe=False,
-          panel_scaler=False, panel_dsc=False) -> Image:
+          panel_scaler=False, panel_dsc=False, panel_reads=False) -> Image:
     if panel_scaler and panel_dsc:
         raise PatchError("--panel-dsc replaces --panel-scaler's test: use one")
-    if panel_scaler or panel_dsc:
+    if panel_reads and (panel_scaler or panel_dsc):
+        raise PatchError("--panel-reads is the reads alone: not with --panel-scaler or --panel-dsc")
+    if panel_scaler or panel_dsc or panel_reads:
         panel_probe = True        # E14 = E13 + the scaler test; E16 = E13 + DSC, with E15's wake reads
     if panel_probe and not advertise_hbr2:
         raise PatchError("--panel-probe is built on --advertise-hbr2 (E11)")
@@ -2560,13 +2698,14 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
                                              follow_panel_enable, brightness_gamma, sleep_on_panel_off,
                                              wake_after_sleep, linux, valve_wake, valve_only,
                                              bridge_start, advertise_hbr2, panel_probe,
-                                             panel_scaler, panel_dsc)   # + counters
+                                             panel_scaler, panel_dsc, panel_reads)   # + counters
     elif probe_counters:
         patch_probe_counters(image)
     if native_brightness:
         patch_brightness_init(image, advertise_oled, follow_panel_enable, sleep_on_panel_off,
                               wake_after_sleep, wake_order, linux, valve_wake, valve_only,
-                              bridge_start, advertise_hbr2, panel_probe, panel_scaler or panel_dsc)
+                              bridge_start, advertise_hbr2, panel_probe, panel_scaler or panel_dsc or panel_reads,
+                              panel_reads)
     if stop_wait is not None:
         patch_stop_wait(image, stop_wait)
     if clock_noncontinuous:
@@ -2619,6 +2758,9 @@ def main(argv=None):
                         help="--panel-probe (E16): on request the bridge's DSC encoder (3:1) from the next "
                              "video start, and the panel told in every wake (C6, PPS in C7-C9, 07 01); "
                              "replaces --panel-scaler's test")
+    parser.add_argument("--panel-reads", action="store_true",
+                        help="--panel-probe reads only (E23): on request in DPCD 0x33E, the next wake reads "
+                             "the panel commands listed at 0x360 (page 0); no DSC, scaler or A1 hook")
     parser.add_argument("--bridge-start", action="store_true",
                         help="--valve-only, and the bridge owns the panel start-up (Galileo): the DSI host "
                              "is held off while the EC sends its start-up, then the bridge starts the panel once")
@@ -2659,7 +2801,8 @@ def main(argv=None):
                       proper_wake=args.proper_wake, valve_wake=args.valve_wake,
                       valve_only=args.valve_only, bridge_start=args.bridge_start,
                       advertise_hbr2=args.advertise_hbr2, panel_probe=args.panel_probe,
-                      panel_scaler=args.panel_scaler, panel_dsc=args.panel_dsc)
+                      panel_scaler=args.panel_scaler, panel_dsc=args.panel_dsc,
+                      panel_reads=args.panel_reads)
     except PatchError as error:
         sys.exit(f"error: {error}")
     data = bytes(image.data)

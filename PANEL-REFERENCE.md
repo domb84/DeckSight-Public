@@ -27,6 +27,15 @@ place, with how each one is known.
 | Module specs (HG070FH002): 800 nits typical (720-880), HBM 1000, gamma 2.2 +/- 0.2, white (0.310, 0.316), touch FocalTech FT3519 | MOD |
 | Measured on one DeckSight panel (DeckSight's own ICC profile): picture gamma about 2.36, white (0.3117, 0.3197), 84.66 nits at an unrecorded brightness setting | SRC (ICC/DeckSight.icc) |
 
+### Read on the Deck (2026-12-06, `decksight-panel-read.py --preset ids`, E23 and E24 agree on `A0`)
+
+| Command | Reply | Meaning |
+|---|---|---|
+| `A0` (27 bytes) | `35 12 00 55 4a 4a 35 33 32 32 31 30 36 39 30 33` then zeros | **Controller confirmed: ICNA3512**, revision `00`, then ASCII `UJJ5322106903` (lot or serial number) |
+| `DA` / `DB` / `DC` | `00` / `00` / `00` read during the wake (E23); `50` / `00` / `00` read while asleep (E24) | Probably not programmed. `DA` = `50` only while asleep: unexplained (`50` has turned up as an odd reply before, e.g. `43`) |
+| `73`-`7C` (3 bytes each, asleep) | all `00 00 00`; the panel replied (the status bit showed data) | Colour coordinates not programmed, or only loaded after sleep-out (not checked: reading after sleep-out broke the wake in E23) |
+| `05` `0E` `0F` `0A` `52` (asleep, 60 Hz baseline) | `00` `00` `00` `08` `00 00` | `0A` = `08`: asleep (sleep-out, booster and display off), confirming when Fix v3.1 reads. No DSI errors counted or flagged. `0F` and `52` read 0 while asleep, so they say nothing about the running panel |
+
 ## 2. Connectors and pins
 
 ### 2.1 The Deck's LCD connector (stock BOE TV070WXM-TV1 panel)
