@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Read the panel's registers through the bridge firmware's built-in reader
-(Fix v3.1 = E24, build 0xF8). Nothing is flashed and the panel only gets
+(Fix v3.1 = E24, build 0xF8; also Fix v3.2, 0xF9). Nothing is flashed and the panel only gets
 reads, plus FD 5A 5A and the page select 9F 00 before them and 9F 01 after
 (commands every wake already sends). The reads run while the panel is asleep,
 before the wake starts; E23 read inside the wake and brought the fault back.
@@ -31,6 +31,7 @@ import sys
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD = 0xF8
+BUILDS = (0xF8, 0xF9)                   # Fix v3.1 (E24); Fix v3.2 (E25) has the same reader
 REQUEST, STATUS = 0x33E, 0x33F          # DPCD (zone 3, AUX)
 LIST = 0x360                            # DPCD 0x360-0x36F: (command, length) x 8, length 0 ends
 PAGE = 0x13                             # the same RAM through the bridge mailbox: page 0x13
@@ -142,7 +143,7 @@ class Bridge:
         except BaseException:
             self.close()
             raise
-        if self.build != BUILD:
+        if self.build not in BUILDS:
             self.close()
             raise ReadError(f"needs Fix v3.1 (E24) (build {BUILD:#04x}); this one is {self.build:#04x}")
 

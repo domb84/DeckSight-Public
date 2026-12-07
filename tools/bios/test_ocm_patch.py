@@ -2898,6 +2898,59 @@ class PanelReads(AdvertiseHbr2):
                 ocm_patch.build(self.stock, panel_reads=True, **common, **extra)
 
 
+class FixV32Start(BridgeStart, AdvertiseHbr2):
+    """E25 = Fix v3.2 (0xF9): Fix v3.1 (E24) + --bridge-start (E10). Every E9, E11
+    and E10 test on the combined image: the hold at the first start after
+    power-up (a wake from sleep, boot, a Game/Desktop switch) works with HBR2 and
+    the panel reader built in."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        image = ocm_patch.Image(cls.stock)
+        cls.labels = ocm_patch.patch_panel_restart(image, True, True, True, None, True, True, True, True, True,
+                                                   True, True, True, reads=True)
+        cls.data = image.finish()
+
+
+class FixV32Reads(PanelReads):
+    """E25: every E24 reader test on the combined image (nothing is held: the
+    reader only runs asleep after our own sleep, the hold only at power-up)."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        image = ocm_patch.Image(cls.stock)
+        cls.labels = ocm_patch.patch_panel_restart(image, True, True, True, None, True, True, True, True, True,
+                                                   True, True, True, reads=True)
+        cls.data = image.finish()
+
+    OPTIONS = dict(panel_restart=True, fast_restart=True, native_brightness=True, advertise_oled=True,
+                   follow_panel_enable=True, bridge_start=True, advertise_hbr2=True, panel_reads=True)
+
+    def test_start_up_clears_and_writes_the_default_list(self):
+        """Power-up: the hold armed (0x33A = 1), E10's counters cleared, the reader's
+        list written and its RAM mark set."""
+        data = bytes(ocm_patch.build(self.stock, **self.OPTIONS).data)
+        cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = bytearray(b"\xa5" * 0x10000)
+        cpu.call(data[ocm_patch.INIT_CALL + 1] << 8 | data[ocm_patch.INIT_CALL + 2], 10_000)
+        x = cpu.xdata
+        self.assertEqual((x[ocm_patch.HOLD], x[ocm_patch.BRIDGE_STARTS], x[ocm_patch.RELEASE_STATUS]), (1, 0, 0))
+        flat = bytes(b for pair in ocm_patch.DEFAULT_READS for b in pair)
+        self.assertEqual(bytes(x[0x1360:0x1370]), flat)
+        self.assertEqual(x[ocm_patch.RAM_MARK], ocm_patch.RAM_MARK_VALUE)
+
+    def test_builds_and_leaves_v3_unchanged(self):
+        data = bytes(ocm_patch.build(self.stock, version_build=0xF9, **self.OPTIONS).data)
+        self.assertEqual(data[0x102], 0xF9)
+        common = dict(self.OPTIONS, bridge_start=False, valve_only=True)
+        data = bytes(ocm_patch.build(self.stock, version_build=0xF8, **common).data)
+        self.assertEqual(hashlib.sha256(data).hexdigest()[:8], "26ed338b")     # v3.1 unchanged
+
+
+@unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
 class DphyExperiments(unittest.TestCase):
     """--stop-wait / --clock-noncontinuous: run the real DSI set-up (0x0103)
     and DSI reset (0x2AF3) on the emulator and check what they write."""

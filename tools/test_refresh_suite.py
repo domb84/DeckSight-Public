@@ -137,6 +137,17 @@ class InfoText(unittest.TestCase):
             self.assertLessEqual(left + sx + rs.text_width(text, scale), self.H, text)
             self.assertLessEqual(sy + 7 * scale, rs.INFO_H, text)
 
+    def test_legend_columns_dont_touch(self):
+        for keys, meaning, _ in rs.REFRESH_LEGEND:
+            self.assertLess(rs.text_width(keys, 3), 340 - 18, keys)
+            self.assertLess(340 + rs.text_width(meaning, 3), 900 - 18, meaning)
+        for keys, *_ in rs.WAKE_LEGEND:
+            self.assertLess(rs.text_width(keys, 5), 540 - 30, keys)
+
+    def test_both_screens_share_the_fault_buttons(self):
+        self.assertEqual(rs.REFRESH_LEGEND[:2], rs.WAKE_LEGEND[1:3])
+        self.assertEqual(rs.REFRESH_LEGEND[-1], rs.WAKE_LEGEND[-1])
+
     def test_text_lands_in_the_info_band_only(self):
         for flip in (False, True):
             c = rs.Canvas(bytearray(self.PITCH * self.H), self.W, self.H, self.PITCH, flip)
@@ -251,6 +262,201 @@ class Today(unittest.TestCase):
                       link={"link_ok": True, "symbol_errors": [4027, 4027]})]
         problems, notes = rs.judge(holds)
         self.assertEqual(problems, ["eDP symbol errors [4027, 4027] at 40 Hz (switch 1)"])
+
+
+class WakeTest(unittest.TestCase):
+    def test_upper_95(self):
+        self.assertAlmostEqual(rs.upper_95(0, 20), 0.168, places=3)     # the "rule of three"-ish bound
+        self.assertAlmostEqual(rs.upper_95(1, 20), 0.249, places=3)
+        self.assertEqual(rs.upper_95(0, 0), 1.0)
+        self.assertEqual(rs.upper_95(3, 3), 1.0)
+
+    def test_summary(self):
+        wakes = [{"index": 1, "label": "ok", "slept": 6.2, "link": {"link_ok": True}, "kernel": []},
+                 {"index": 2, "label": "cross-feed", "slept": 6.1, "link": {"link_ok": False},
+                  "kernel": ["[drm] Failed to add display topology, DTM TA is not initialized."]},
+                 {"index": 3, "slept": 6.0, "link": {"link_ok": True}, "kernel": []}]
+        lines = rs.wake_summary({"started": "t", "duration": 60, "build": "0xf8", "wakes": 20, "sleep": 6,
+                                 "stopped": "stopped by you"}, wakes)
+        text = "\n".join(lines)
+        self.assertIn("2/20 wakes labelled", text)
+        self.assertIn("stopped early (stopped by you)", text)
+        self.assertIn("RESULT: 1 fault(s) in 2 wakes (50%)", text)
+        self.assertIn("faults: 1 cross-feed", text)
+        self.assertIn("eDP link not locked/aligned after wake(s) [2]", text)
+        self.assertNotIn("DTM TA", text)
+
+    def run_wake_test(self, labels, slept=6.3, n=5, build="0xf9"):
+        import tempfile
+        import types
+        from unittest import mock
+        clock = [1000.0]
+        calls, shown = [], []
+        labels = iter(labels)
+
+        def run(cmd, **kw):
+            calls.append(cmd[0])
+            if cmd[0] == "rtcwake":
+                clock[0] += slept
+            return types.SimpleNamespace(returncode=0 if cmd[0] != "systemctl" else 3, stdout="", stderr="")
+
+        class FakeScreen:
+            def __init__(self, folder):
+                pass
+
+            def show(self, card):
+                shown.append(card)
+
+            def alive(self):
+                return True
+
+            def close(self):
+                shown.append("closed")
+        fake_repro = types.SimpleNamespace(aux_device=lambda: "/dev/null",
+                                           KernelLog=lambda: types.SimpleNamespace(new=lambda: []),
+                                           snapshot=lambda dev: {"decoded": {"link_ok": True}})
+        fake_inputs = types.SimpleNamespace(fds={}, flush=lambda: None)
+        bridge = bytes([2, 1, 0, 0, 2, 0, 0, 0, 0, 1, 0, 1, 0x15])       # E25 after a wake: started by the bridge
+
+        class FakeWatch:
+            def __init__(self, path, limit=5.0):
+                self.samples = [(10.0, bridge)]
+
+            def run(self):
+                pass
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.dict(sys.modules, {"greencast_repro": fake_repro, "drm_modecycle": types.SimpleNamespace()}), \
+                mock.patch.object(rs.subprocess, "run", run), \
+                mock.patch.object(rs.time, "time", lambda: clock[0]), \
+                mock.patch.object(rs.time, "sleep", lambda t: None), \
+                mock.patch.object(rs, "user_home", lambda: home), \
+                mock.patch.object(rs, "Inputs", lambda mc: fake_inputs), \
+                mock.patch.object(rs, "WakeScreen", FakeScreen), \
+                mock.patch.object(rs, "BridgeWatch", FakeWatch), \
+                mock.patch.object(rs, "read_build", lambda: build), \
+                mock.patch.object(rs, "wait_wake_label", lambda inputs: next(labels)), \
+                mock.patch.object(rs.importlib.util, "spec_from_file_location", side_effect=OSError), \
+                mock.patch("builtins.print"):
+            rs.wake_test(types.SimpleNamespace(wake_test=n, sleep_seconds=6, wake_settle=3))
+            folder = os.path.join(home, rs.SUITE_DIR)
+            name = [f for f in os.listdir(folder) if f.endswith("-summary.txt")][0]
+            with open(os.path.join(folder, name)) as f:
+                return f.read(), calls, shown
+
+    def test_loop(self):
+        text, calls, shown = self.run_wake_test(["ok", "cross-feed", "ok", "quit"])
+        self.assertEqual(calls.count("rtcwake"), 4)
+        self.assertIn("RESULT: 1 fault(s) in 3 wakes", text)
+        self.assertIn("stopped early (stopped by you)", text)
+        self.assertEqual(shown[-1], "closed")                # the window always goes
+        self.assertEqual(len([c for c in shown if c != "closed"]), 4)
+
+    def test_all_wakes(self):
+        text, calls, _ = self.run_wake_test(["ok"] * 3, n=3)
+        self.assertIn("RESULT: 0 fault(s) in 3 wakes (0%)", text)
+        self.assertIn("bridge 0x15", text)                   # started by the bridge, queues empty
+        self.assertIn("bridge start-up: 3 of 3 wakes, the EC's packets dropped every time", text)
+        self.assertNotIn("stopped early", text)
+
+    def test_no_sleep_stops(self):
+        text, calls, shown = self.run_wake_test([], slept=0.1)
+        self.assertEqual(calls.count("rtcwake"), 3)          # retried before giving up
+        self.assertIn("didn't sleep", text)
+        self.assertIn("no wakes labelled", text)
+        self.assertEqual(shown[-1], "closed")
+
+    def test_buttons_and_keys(self):
+        key = lambda code: rs.wake_event_label(rs.EV_KEY, code, 1)
+        self.assertEqual([key(c) for c in (28, 304, 46, 103, 308, 31, 108, 307, 24, 106, 1, 16, 305)],
+                         ["ok", "ok", "cross-feed", "cross-feed", "cross-feed", "static", "static", "static",
+                          "other", "other", "quit", "quit", "quit"])
+        self.assertIsNone(key(116))                          # the power button (waking the Deck) is ignored
+        self.assertIsNone(rs.wake_event_label(rs.EV_KEY, 28, 0))   # key release
+        self.assertEqual(rs.wake_event_label(rs.EV_ABS, rs.ABS_HAT0Y, -1), "cross-feed")
+        self.assertEqual(rs.wake_event_label(rs.EV_ABS, rs.ABS_HAT0Y, 1), "static")
+        self.assertEqual(rs.wake_event_label(rs.EV_ABS, rs.ABS_HAT0X, 1), "other")
+        self.assertIsNone(rs.wake_event_label(rs.EV_ABS, rs.ABS_HAT0X, 0))
+
+    def test_card(self):
+        for build, started in (("?", None), ("0xf9", "bridge 0x14 QUEUED")):
+            card = rs.wake_card(20, 20, "cross-feed", 12, 19, build, started)
+            self.assertLessEqual(card.extent, rs.CARD_W)
+            self.assertEqual(card.missing, set())
+        card = rs.wake_card(20, 20, "cross-feed", 12, 19)
+        self.assertLessEqual(card.extent, rs.CARD_W)
+        self.assertEqual(card.missing, set())
+        for text, *_ in rs.WAKE_LEGEND:
+            self.assertFalse({ch for ch in text if ch != " " and ch not in rs.FONT_ROWS})
+        px = lambda x, y: tuple(card.buf[3 * (y * card.w + x):3 * (y * card.w + x) + 3])
+        self.assertEqual([px(100 + 384 * n, 900) for n in range(5)], rs.BANDS)
+        self.assertEqual(px(5, 5), (0, 0, 0))
+        png = card.png()
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        import zlib
+        at = png.index(b"IDAT")
+        size = int.from_bytes(png[at - 4:at], "big")
+        self.assertEqual(len(zlib.decompress(png[at + 4:at + 4 + size])), (3 * rs.CARD_W + 1) * rs.CARD_H)
+
+class Timing(unittest.TestCase):
+    @staticmethod
+    def counters(sleeps=0, asleep=0, wakes=0, ec=0, hold=0, starts=0, release=0):
+        return bytes([sleeps, 0, 0, asleep, wakes, 0, 0, 0, 0, ec, hold, starts, release])
+
+    def test_refresh_change(self):
+        c = self.counters
+        samples = [(100.000, c()), (100.300, c(sleeps=1, asleep=1)), (100.700, c(sleeps=1, wakes=1))]
+        out = rs.switch_timing(samples, t_start=100.0, t_mode=100.0, t_mode_done=100.120)
+        self.assertEqual(out["modeset_ms"], 120)
+        self.assertEqual(out["dark_from_ms"], round((0.300 - rs.SLEEP_TAIL_S) * 1000))
+        self.assertEqual(out["picture_ms"], round((0.700 + rs.WAKE_TABLE_S) * 1000))
+        self.assertEqual(out["dark_ms"], out["picture_ms"] - out["dark_from_ms"])
+        self.assertEqual((out["picture_ms"], out["dark_ms"]), (886, 763))   # 700 + 186; 886 - (300 - 177)
+
+    def test_no_counters_moved(self):
+        out = rs.switch_timing([(1.0, self.counters())], 1.0, 1.0, 1.05)
+        self.assertEqual(out, {"modeset_ms": 50})
+        self.assertIsNone(rs.switch_timing([], 1.0, 1.0, 1.05))
+
+    def test_summary_lines(self):
+        holds = [{"index": 0, "hz": None, "off_on": False},
+                 hold(1, 90, timing={"picture_ms": 800, "dark_ms": 500}),
+                 hold(2, 40, timing={"picture_ms": 1000, "dark_ms": 600}),
+                 hold(3, 60, off_on=True, timing={"picture_ms": 1900, "dark_ms": 1700})]
+        text = "\n".join(rs.timing_lines(holds))
+        self.assertIn("rate switches: picture back 900 ms on average after the change began (slowest 1000 ms, "
+                      "40 Hz, switch 2); panel dark 550 ms on average (500-600)", text)
+        self.assertIn("off/on switches: picture back 1900 ms", text)
+        self.assertEqual(rs.timing_lines([holds[0]]), [])
+
+    def test_wake_start_up(self):
+        c = self.counters
+        done = [(5.2, c(ec=1, starts=1, release=0x15))]
+        info = rs.wake_start_up(done, 5.0, "0xf9")
+        self.assertEqual((info["bridge_starts"], info["release"], info["first_look_ms"]), (1, 0x15, 200))
+        self.assertNotIn("picture_ms", info)
+        self.assertEqual(rs.start_up_text(info), "bridge 0x15")
+        held = [(5.1, c(ec=1, hold=2)), (5.4, c(ec=1, starts=1, release=0x15))]
+        info = rs.wake_start_up(held, 5.0, "0xf9")
+        self.assertEqual(info["picture_ms"], round((0.4 + rs.START_TABLE_S) * 1000))
+        queued = rs.wake_start_up([(5.2, c(ec=1, starts=1, release=0x14))], 5.0, "0xf9")
+        self.assertEqual(rs.start_up_text(queued), "bridge 0x14 QUEUED")
+        self.assertEqual(rs.start_up_text(rs.wake_start_up([(5.2, c(ec=1))], 5.0, "0xf8")), "EC x1")
+        self.assertEqual(rs.start_up_text(rs.wake_start_up([(5.2, c(ec=1))], 5.0, "0xf9")), "EC only")
+        self.assertEqual(rs.start_up_text(None), "?")
+
+    def test_watch_reads_the_span_and_keeps_changes(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(bytes(0x330) + self.counters(sleeps=3, release=0x15) + bytes(16))
+            f.flush()
+            watch = rs.BridgeWatch(f.name, limit=0.05)
+            watch.run()
+        self.assertEqual(len(watch.samples), 1)              # unchanged: one sample
+        self.assertEqual(watch.samples[0][1], self.counters(sleeps=3, release=0x15))
+        short = rs.BridgeWatch("/dev/null", limit=0.05)
+        short.run()
+        self.assertEqual(short.samples, [])
+        self.assertGreater(short.errors, 0)
 
 
 if __name__ == "__main__":

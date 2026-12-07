@@ -3,11 +3,12 @@
 
   sudo python3 tools/display/decksight-refresh-suite.py            # 30 switches, 8 s each (~6 min)
   sudo python3 tools/display/decksight-refresh-suite.py --quick    # 10 switches, 5 s each (~1.5 min)
+  sudo python3 tools/display/decksight-refresh-suite.py --wake-test 20   # separate: 20 sleeps and wakes
 
 Desktop mode, from a terminal. Like drm_modecycle.py it switches to a spare text
 console, takes the display itself and does Game Mode's full modesets with the
 installed DeckSight.lua timings. The desktop comes back at the end (and if the
-script dies). --panel-reads needs Fix v3.1 (bridge build 0xF8).
+script dies). --panel-reads needs Fix v3.1 or later (bridge build 0xF8 or 0xF9).
 
 On the panel, for each rate:
   - colour bars (red, green, blue, white, grey): a cross-feed turns them
@@ -48,6 +49,7 @@ import argparse
 import ctypes
 import datetime
 import fcntl
+import importlib.util
 import json
 import math
 import mmap
@@ -59,7 +61,9 @@ import select
 import struct
 import subprocess
 import sys
+import threading
 import time
+import zlib
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -82,7 +86,7 @@ STRIP = 120                                     # black strip with the frame box
 BOXES = 30
 BOX_W, BOX_H, BOX_Y = 28, 80, 20
 BALL_R = 60
-INFO_H = 210                                    # info band along the screen's top edge
+INFO_H = 290                                    # info band along the screen's top edge
 INFO_BIG = 14                                   # the rate's font scale (7 x 14 = 98 px tall)
 BALL_SPEED = 900                                # pixels per second, constant at every rate
 BANDS = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255), (128, 128, 128)]
@@ -90,8 +94,8 @@ BOX_OFF, BOX_ON, BALL = (48, 48, 48), (255, 255, 255), (0, 0, 0)
 
 # Keys: evdev codes -> label
 FAULT_KEYS = {
-    46: "cross-feed", 103: "cross-feed", 544: "cross-feed", 307: "cross-feed",   # C, Up, dpad up, Y
-    31: "static", 108: "static", 545: "static", 308: "static",                   # S, Down, dpad down, X
+    46: "cross-feed", 103: "cross-feed", 544: "cross-feed", 308: "cross-feed",   # C, Up, dpad up, Y (BTN_Y = 308)
+    31: "static", 108: "static", 545: "static", 307: "static",                   # S, Down, dpad down, X (BTN_X = 307)
     36: "stutter", 105: "stutter", 546: "stutter",                               # J, Left, dpad left
     24: "other", 106: "other", 547: "other",                                     # O, Right, dpad right
 }
@@ -222,6 +226,8 @@ FONT_ROWS = {
     "/": ("    #", "    #", "   # ", "  #  ", " #   ", "#    ", "#    "),
     "-": ("     ", "     ", "     ", "#####", "     ", "     ", "     "),
     ".": ("     ", "     ", "     ", "     ", "     ", " ##  ", " ##  "),
+    ",": ("     ", "     ", "     ", "     ", " ##  ", "  #  ", " #   "),
+    "?": (" ### ", "#   #", "    #", "   # ", "  #  ", "     ", "  #  "),
     ":": ("     ", " ##  ", " ##  ", "     ", " ##  ", " ##  ", "     "),
     "=": ("     ", "     ", "#####", "     ", "#####", "     ", "     "),
     ">": (" #   ", "  #  ", "   # ", "    #", "   # ", "  #  ", " #   "),
@@ -249,9 +255,28 @@ def text_width(text, scale):
     return len(text) * 6 * scale
 
 
-def info_items(hz, index, total, previous, off_on, clock_khz, timings, build, reads, note=None):
+YELLOW, GREEN, GREY = (255, 210, 0), (90, 230, 90), (170, 170, 170)
+# The buttons and keys, the same on both test screens: (buttons / keys, meaning, colour)
+LEGEND_FAULTS = (("Y  /  UP  /  C", "CROSS-FEED: COLOURS WRONG", YELLOW),
+                 ("X  /  DOWN  /  S", "STATIC", YELLOW))
+LEGEND_OTHER = ("RIGHT  /  O", "SOMETHING ELSE", YELLOW)
+LEGEND_STOP = ("B  /  ESC  /  Q", "STOP THE TEST", GREY)
+REFRESH_LEGEND = LEGEND_FAULTS + (("LEFT  /  J", "STUTTER: BALL OR BOXES JUMP", YELLOW), LEGEND_OTHER, LEGEND_STOP)
+WAKE_LEGEND = (("A  /  ENTER", "LOOKS RIGHT", GREEN),) + LEGEND_FAULTS + (LEGEND_OTHER, LEGEND_STOP)
+
+
+def last_switch_text(timing):
+    if not timing or "picture_ms" not in timing:
+        return None
+    return (f"LAST SWITCH: PICTURE BACK IN {timing['picture_ms']} MS"
+            + (f", DARK {timing['dark_ms']} MS" if "dark_ms" in timing else ""))
+
+
+def info_items(hz, index, total, previous, off_on, clock_khz, timings, build, reads, note=None,
+               last=None, faults=0):
     """What the info band shows: (text, scale, colour, x, y) in screen coordinates
-    (landscape, from the band's top-left corner)."""
+    (landscape, from the band's top-left corner). last: the previous switch's
+    timing text; faults: switches you have flagged so far."""
     big = f"{hz} HZ"
     x2 = text_width(big, INFO_BIG) + 50
     detail = f"SWITCH {index} OF {total}" + (f"   FROM {previous} HZ" if previous else "   FROM THE DESKTOP")
@@ -260,13 +285,158 @@ def info_items(hz, index, total, previous, off_on, clock_khz, timings, build, re
     items = [(big, INFO_BIG, (255, 255, 255), 0, 12),
              (detail, 4, (255, 255, 255), x2, 12),
              (f"{clock_khz / 1000:.1f} MHZ   {timings.upper()}", 4, (170, 170, 170), x2, 52),
-             (f"BRIDGE BUILD {build[2:].upper()}   PANEL READS {'ON' if reads else 'OFF'}", 4,
-              (170, 170, 170), x2, 92),
-             ("C/UP CROSS-FEED   S/DOWN STATIC   J/LEFT STUTTER   O/RIGHT OTHER   ESC/B STOP", 3,
-              (255, 210, 0), 0, 140)]
+             (f"BRIDGE BUILD {build[2:].upper()}   PANEL READS {'ON' if reads else 'OFF'}", 4, GREY, x2, 92)]
+    status = (last or "LAST SWITCH: -") + f"   FAULTS SO FAR: {faults}"
+    items.append((status, 3, (255, 90, 90) if faults else (150, 150, 150), 0, 128))
+    # the legend in two columns of three rows
+    for n, (keys, meaning, rgb) in enumerate(REFRESH_LEGEND):
+        col, row = divmod(n, 3)
+        x, y = col * 900, 162 + row * 30
+        items.append((keys, 3, rgb, x, y))
+        items.append((meaning, 3, rgb, x + 340, y))
     if note:
-        items.append((note, 4, (255, 60, 60), 0, 172))
+        items.append((note, 4, (255, 60, 60), 0, 254))
     return items
+
+
+# Timing from the bridge's own counters (E9-based builds), polled over AUX. DPCD
+# 0x330-0x33B: 0 sleeps, 3 asleep, 4 wakes, 6 full restarts, 9 EC start-ups,
+# 10 hold, 11 bridge start-ups. The sleep counter goes up when the sleep has
+# FINISHED (display off, 45 ticks, sleep in, 107 ticks, command mode); the wake
+# counter just BEFORE the wake table runs (160 ticks of waits, display on near
+# the end). 1 bridge tick = 1.13 ms (measured).
+TIMING_BUILDS = ("0xe9", "0xeb", "0xf8", "0xf9")
+TICK_S = 0.00113
+SLEEP_TAIL_S = (45 + 107) * TICK_S + 0.005      # display off -> sleep counter
+WAKE_TABLE_S = 160 * TICK_S + 0.005             # wake counter -> display on
+START_TABLE_S = 233 * TICK_S + 0.005            # bridge start-up counter -> display on (E10's start)
+TIMING_SPAN = (0x330, 13)                       # ... 12 = E10's release status
+POLL_S = 0.004
+
+
+class BridgeWatch(threading.Thread):
+    """Reads DPCD 0x330-0x33B in one AUX transfer every few ms and keeps the
+    changes: [(monotonic seconds, bytes)]. Stops after the limit, or a little
+    after the picture should be back."""
+
+    def __init__(self, path, limit=5.0):
+        super().__init__(daemon=True)
+        self.path, self.limit = path, limit
+        self.samples, self.errors = [], 0
+        self.done = threading.Event()
+
+    def run(self):
+        try:
+            fd = os.open(self.path, os.O_RDONLY)
+        except OSError:
+            self.errors += 1
+            return
+        try:
+            end = time.monotonic() + self.limit
+            while not self.done.is_set() and time.monotonic() < end:
+                try:
+                    data = os.pread(fd, TIMING_SPAN[1], TIMING_SPAN[0])
+                except OSError:
+                    self.errors += 1
+                    time.sleep(0.02)
+                    continue
+                if len(data) != TIMING_SPAN[1]:
+                    self.errors += 1
+                    time.sleep(0.02)
+                    continue
+                now = time.monotonic()
+                if not self.samples or self.samples[-1][1] != data:
+                    self.samples.append((now, data))
+                time.sleep(POLL_S)
+        finally:
+            os.close(fd)
+
+    def stop(self):
+        self.done.set()
+        self.join(1.0)
+
+
+def first_change(samples, index, after=None):
+    """Time the byte at index first differs from its first sample."""
+    if not samples:
+        return None
+    base = samples[0][1][index]
+    for t, data in samples:
+        if data[index] != base and (after is None or t >= after):
+            return t
+    return None
+
+
+def switch_timing(samples, t_start, t_mode, t_mode_done):
+    """Estimated times (ms) for one switch. t_start: the output went off (off/on
+    switches) or the mode change began; t_mode: the mode change call."""
+    if not samples:
+        return None
+    out = {"modeset_ms": round((t_mode_done - t_mode) * 1000)}
+    slept = first_change(samples, 0)
+    woke = first_change(samples, 4)
+    started = first_change(samples, 11)
+    if slept is not None:
+        out["dark_from_ms"] = round((slept - SLEEP_TAIL_S - t_start) * 1000)
+    if woke is not None:
+        out["picture_ms"] = round((woke + WAKE_TABLE_S - t_start) * 1000)
+    elif started is not None:
+        out["picture_ms"] = round((started + START_TABLE_S - t_start) * 1000)
+    if "dark_from_ms" in out and "picture_ms" in out:
+        out["dark_ms"] = out["picture_ms"] - out["dark_from_ms"]
+    return out
+
+
+START_BUILDS = ("0xea", "0xf9")                 # E10 / Fix v3.2: the bridge starts the panel at power-up
+
+
+def wake_start_up(samples, t_return, build):
+    """Who started the panel after this wake, from the counters right after it.
+    The bridge powers up, so its counters start again from 0 at every wake."""
+    if not samples:
+        return None
+    first = samples[0][1]
+    out = {"ec_starts": first[9], "first_look_ms": round((samples[0][0] - t_return) * 1000)}
+    if build in START_BUILDS:
+        out.update(bridge_starts=first[11], hold=first[10], release=first[12])
+        if first[10]:                           # still holding when we looked: time the release
+            done = first_change(samples, 11)
+            if done is not None:
+                out["picture_ms"] = round((done + START_TABLE_S - t_return) * 1000)
+        last = samples[-1][1]
+        out.update(bridge_starts=last[11], hold=last[10], release=last[12])
+    return out
+
+
+def start_up_text(info):
+    if not info:
+        return "?"
+    if "bridge_starts" not in info:
+        return f"EC x{info['ec_starts']}"
+    if info["bridge_starts"]:
+        ok = info["release"] & 0x0F == 0x05
+        return f"bridge {info['release']:#04x}" + ("" if ok else " QUEUED")
+    return "HELD" if info["hold"] else "EC only"
+
+
+def timing_lines(holds):
+    """Averages and extremes, switches and off/on separately."""
+    lines = []
+    for kind, pick in (("rate switches", lambda h: not h["off_on"]), ("off/on switches", lambda h: h["off_on"])):
+        rows = [h for h in holds if h["index"] and pick(h) and (h.get("timing") or {}).get("picture_ms") is not None]
+        if not rows:
+            continue
+        pic = [h["timing"]["picture_ms"] for h in rows]
+        dark = [h["timing"]["dark_ms"] for h in rows if "dark_ms" in h["timing"]]
+        slow = max(rows, key=lambda h: h["timing"]["picture_ms"])
+        text = (f"  {kind}: picture back {sum(pic) / len(pic):.0f} ms on average after the change began "
+                f"(slowest {slow['timing']['picture_ms']} ms, {slow['hz']} Hz, switch {slow['index']})")
+        if dark:
+            text += f"; panel dark {sum(dark) / len(dark):.0f} ms on average ({min(dark)}-{max(dark)})"
+        lines.append(text)
+    if lines:
+        lines.insert(0, "Timing (estimated from the bridge's counters, about +-10 ms):")
+    return lines
 
 
 class Ball:
@@ -472,7 +642,7 @@ def summary_lines(meta, holds, problems, notes):
              f"{meta['switches_done']}/{meta['switches']} switches, {meta['hold']:g} s each"
              + (f", stopped early ({meta['stopped']})" if meta.get("stopped") else ""),
              "",
-             " #  rate   via      measured  flips miss  panel 05 0A 0E 0F 8F 54   link  you"]
+             " #  rate   via      measured  flips miss  panel 05 0A 0E 0F 8F 54   link  picture  dark  you"]
     for h in holds:
         p = h.get("panel") or {}
         if "values" in p:
@@ -486,12 +656,20 @@ def summary_lines(meta, holds, problems, notes):
         link_text = "ok" if link.get("link_ok") else ("BAD" if link else "?")
         hz = f"{h['measured_hz']:.2f}" if h.get("measured_hz") else "-"
         faults = ",".join(sorted({f for f, _ in h.get("faults", [])})) or "-"
+        timing = h.get("timing") or {}
+        picture = f"{timing['picture_ms']}" if "picture_ms" in timing else "-"
+        dark = f"{timing['dark_ms']}" if "dark_ms" in timing else "-"
         lines.append(f"{h['index']:2d}  {h['hz']:3d}   {'off/on' if h['off_on'] else 'switch':7}  {hz:>8}  "
-                     f"{h.get('flips', 0):5d} {h.get('missed', 0):4d}        {vals}   {link_text:4}  {faults}")
+                     f"{h.get('flips', 0):5d} {h.get('missed', 0):4d}        {vals}   {link_text:4}  "
+                     f"{picture:>7}  {dark:>4}  {faults}")
     lines.append("")
     lines.append("RESULT: " + ("PASS, nothing found" if not problems else f"{len(problems)} problem(s)"))
     lines += [f"  ! {p}" for p in problems]
     lines += [f"  - {n}" for n in notes]
+    lines += timing_lines(holds)
+    if any(h.get("timing") for h in holds):
+        lines.append("picture/dark: ms from the change starting (off/on: the output going off) to the picture "
+                     "back, and how long the panel was dark (bridge counters, estimated).")
     lines.append("Panel columns: the read at the NEXT wake, so they cover the time at that rate "
                  "(05 = DSI errors, cleared by each read).")
     return lines
@@ -590,7 +768,7 @@ class PanelReader:
 
     def __init__(self, pr):
         self.pr = pr
-        self.bridge = pr.Bridge()                       # checks build 0xF8, services, EC idle
+        self.bridge = pr.Bridge()                       # checks build 0xF8/0xF9, services, EC idle
         if self.bridge.ram(pr.RAM_MARK, 1)[0] != pr.RAM_MARK_VALUE:
             self.bridge.close()
             raise pr.ReadError("0x340-0x37F isn't RAM on this boot (the power-up mark is missing)")
@@ -633,10 +811,10 @@ def user_home():
     return pwd.getpwnam(os.environ.get("SUDO_USER") or pwd.getpwuid(os.getuid()).pw_name).pw_dir
 
 
-def output_paths():
+def output_paths(kind=""):
     folder = os.path.join(user_home(), SUITE_DIR)
     os.makedirs(folder, exist_ok=True)
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + kind
     base = os.path.join(folder, stamp)
     n = 1
     while os.path.exists(base + ".jsonl") or os.path.exists(base + "-summary.txt"):
@@ -721,6 +899,323 @@ def recover(seconds):
     time.sleep(RESUME_SETTLE_SECONDS)
 
 
+SLEEP_TRIES = 3
+WAKE_LABELS = {"": "ok", "c": "cross-feed", "s": "static", "o": "other"}
+STOCK_RATE = "stock firmware: about 5 faults in 100 restarts (r04, 5/102)"
+
+
+def upper_95(k, n):
+    """Upper end of the 95% range for a fault rate of k in n (Clopper-Pearson)."""
+    if n == 0 or k >= n:
+        return 1.0
+
+    def at_most_k(p):
+        return sum(math.comb(n, i) * p ** i * (1 - p) ** (n - i) for i in range(k + 1))
+    lo, hi = k / n, 1.0
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        if at_most_k(mid) > 0.025:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def wake_summary(meta, wakes):
+    labelled = [w for w in wakes if w.get("label")]
+    faults = [w for w in labelled if w["label"] != "ok"]
+    n, k = len(labelled), len(faults)
+    lines = [f"DeckSight wake test {meta['started']}  ({meta['duration']:.0f} s)",
+             f"bridge build {meta['build']}, {n}/{meta['wakes']} wakes labelled, {meta['sleep']} s asleep each"
+             + (f", stopped early ({meta['stopped']})" if meta.get("stopped") else ""),
+             "",
+             " #  you          link  woke after  started by       kernel"]
+    for w in wakes:
+        link = w.get("link") or {}
+        link_text = "ok" if link.get("link_ok") else ("BAD" if link else "?")
+        bad = [line for line in w.get("kernel") or [] if kernel_bad(line)]
+        lines.append(f"{w['index']:2d}  {w.get('label') or '-':12} {link_text:4}  {w.get('slept', 0):6.1f} s   "
+                     f"{start_up_text(w.get('start_up')):15}  " + (bad[0][:60] if bad else "-"))
+    lines.append("")
+    if n:
+        lines.append(f"RESULT: {k} fault(s) in {n} wakes ({100 * k / n:.0f}%); the true rate is likely "
+                     f"below {100 * upper_95(k, n):.0f}% (95%)")
+        kinds = {}
+        for w in faults:
+            kinds[w["label"]] = kinds.get(w["label"], 0) + 1
+        if kinds:
+            lines.append("  faults: " + ", ".join(f"{v} {label}" for label, v in sorted(kinds.items())))
+    else:
+        lines.append("RESULT: no wakes labelled")
+    starts = [w.get("start_up") for w in wakes if w.get("start_up") and "bridge_starts" in w["start_up"]]
+    if starts:
+        by_bridge = [st for st in starts if st["bridge_starts"]]
+        queued = [st for st in by_bridge if st["release"] & 0x0F != 0x05]
+        lines.append(f"  bridge start-up: {len(by_bridge)} of {len(starts)} wakes" +
+                     (f"; {len(queued)} with the EC's packets left QUEUED (a double start)" if queued else
+                      ", the EC's packets dropped every time" if by_bridge else ""))
+        timed = [st["picture_ms"] for st in starts if "picture_ms" in st]
+        if timed:
+            rest = len(starts) - len(timed)
+            lines.append(f"  picture back {sum(timed) / len(timed):.0f} ms on average after the system resumed "
+                         f"({min(timed)}-{max(timed)} ms, timed on {len(timed)} of {len(starts)} wakes"
+                         + (f"; on {rest} the start-up was over before the first look)" if rest else ")"))
+        else:
+            lines.append("  the bridge's start-up was always done before the first look, about "
+                         f"{min(st['first_look_ms'] for st in starts)} ms after the system resumed, so its "
+                         "length can't be timed from here")
+    links = [w["index"] for w in wakes if (w.get("link") or {}).get("link_ok") is False]
+    if links:
+        lines.append(f"  ! eDP link not locked/aligned after wake(s) {links}")
+    lines.append(f"  - for comparison, {STOCK_RATE}")
+    return lines
+
+
+# Wake test card: a normal full-screen window in the desktop (no mode change: a
+# modeset restarts the panel and would hide the fault being looked for).
+CARD_W, CARD_H = 1920, 1080
+CARD_TOP = 460                                  # black band with the text; bars below
+WAKE_KEYS = {
+    28: "ok", 96: "ok", 304: "ok",                                               # Enter, keypad Enter, A
+    46: "cross-feed", 103: "cross-feed", 544: "cross-feed", 308: "cross-feed",   # C, Up, d-pad up, Y (BTN_Y = 308)
+    31: "static", 108: "static", 545: "static", 307: "static",                   # S, Down, d-pad down, X (BTN_X = 307)
+    24: "other", 106: "other", 547: "other",                                     # O, Right, d-pad right
+    1: "quit", 16: "quit", 305: "quit",                                          # Esc, Q, B
+}
+WAKE_HAT = {(ABS_HAT0Y, -1): "cross-feed", (ABS_HAT0Y, 1): "static", (ABS_HAT0X, 1): "other"}
+
+
+def wake_event_label(typ, code, val):
+    if typ == EV_KEY and val == 1:
+        return WAKE_KEYS.get(code)
+    if typ == EV_ABS:
+        return WAKE_HAT.get((code, val))
+    return None
+
+
+class Card:
+    """A landscape RGB picture: colour bars under a black band of text."""
+
+    def __init__(self, w=CARD_W, h=CARD_H):
+        self.w, self.h = w, h
+        self.buf = bytearray(3 * w * h)
+        band = w // len(BANDS)
+        for x0 in range(0, w, band):
+            self.rect(x0, CARD_TOP, band, h - CARD_TOP, BANDS[min(x0 // band, len(BANDS) - 1)])
+
+    def rect(self, x, y, w, h, rgb):
+        x0, x1, y0, y1 = max(0, x), min(self.w, x + w), max(0, y), min(self.h, y + h)
+        if x1 <= x0 or y1 <= y0:
+            return
+        line = bytes(rgb) * (x1 - x0)
+        for yy in range(y0, y1):
+            at = 3 * (yy * self.w + x0)
+            self.buf[at:at + len(line)] = line
+
+    def text(self, text, scale, rgb, x, y):
+        self.extent = max(getattr(self, "extent", 0), x + text_width(text, scale))
+        self.missing = getattr(self, "missing", set()) | {c for c in text.upper() if c != " " and c not in FONT_ROWS}
+        for i, ch in enumerate(text):
+            for col, row, n in glyph_runs(ch):
+                self.rect(x + (6 * i + col) * scale, y + row * scale, scale, n * scale, rgb)
+
+    def png(self):
+        rows = b"".join(b"\0" + bytes(self.buf[3 * self.w * y:3 * self.w * (y + 1)]) for y in range(self.h))
+
+        def chunk(kind, data):
+            return (struct.pack(">I", len(data)) + kind + data
+                    + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", self.w, self.h, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(rows, 6)) + chunk(b"IEND", b""))
+
+
+def wake_card(index, total, last=None, faults=0, labelled=0, build="?", started=None):
+    """started: who started the panel at the last wake (start_up_text)."""
+    card = Card()
+    card.text(f"WAKE {index} OF {total}", 10, (255, 255, 255), 60, 30)
+    card.text(f"BRIDGE BUILD {build[2:].upper() if build.startswith('0x') else build}", 4, GREY, 900, 50)
+    status = (f"LAST WAKE: {last.upper()}" + (f", STARTED BY {started.upper()}" if started else "")
+              if last else "LAST WAKE: -") + f"   FAULTS SO FAR: {faults} OF {labelled}"
+    card.text(status, 3, (255, 90, 90) if faults else (150, 150, 150), 60, 115)
+    card.text("SLEEPS NOW AND WAKES ITSELF. AFTER THE WAKE, LOOK AT THE BARS BELOW:", 4, (200, 200, 200), 60, 150)
+    card.text("RED  GREEN  BLUE  WHITE  GREY.  ANY OTHER COLOURS = CROSS-FEED.", 4, (200, 200, 200), 60, 190)
+    for n, (keys, meaning, rgb) in enumerate(WAKE_LEGEND):
+        y = 240 + n * 42
+        card.text(keys, 5, rgb, 60, y)
+        card.text(meaning, 5, rgb, 600, y)
+    return card
+
+
+class WakeScreen:
+    """The card in a full-screen ffplay window in the user's desktop session."""
+
+    def __init__(self, folder):
+        import greencast_repro as repro
+        self.session = repro.Session(False)
+        self.path = os.path.join(folder, ".wake-card.png")
+        self.proc = None
+
+    def show(self, card):
+        tmp = self.path + ".new"
+        with open(tmp, "wb") as f:
+            f.write(card.png())
+        chown(tmp)
+        os.replace(tmp, self.path)
+        old = self.proc
+        cmd = self.session._wrap(["env", "SDL_VIDEODRIVER=wayland", "ffplay", "-hide_banner", "-loglevel",
+                                  "error", "-nostats", "-an", "-fs", "-window_title", "DeckSight wake test",
+                                  self.path], True)
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, start_new_session=True)
+        time.sleep(1.5)                         # the new window is up before the old one goes
+        if old is not None:
+            old.terminate()
+        if self.proc.poll() is not None:
+            raise OSError("ffplay didn't start (is the desktop session running?)")
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def close(self):
+        if self.proc is not None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        for p in (self.path, self.path + ".new"):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+def wait_wake_label(inputs):
+    """Block until a label key or button (or a line in the terminal)."""
+    watch = list(inputs.fds) + ([sys.stdin.fileno()] if sys.stdin.isatty() else [])
+    while True:
+        ready, _, _ = select.select(watch, [], [], 1.0)
+        for fd in ready:
+            if fd == sys.stdin.fileno():
+                answer = sys.stdin.readline().strip().lower()
+                if answer == "q":
+                    return "quit"
+                if answer in WAKE_LABELS:
+                    return WAKE_LABELS[answer]
+                continue
+            data = inputs.mc.read_events(inputs.fds, fd)
+            size = inputs.mc.EVENT.size
+            for off in range(0, len(data) - size + 1, size):
+                _, _, typ, code, val = inputs.mc.EVENT.unpack_from(data, off)
+                label = wake_event_label(typ, code, val)
+                if label:
+                    return label
+
+
+def read_build():
+    """The bridge firmware's build byte ("0xf9"), or "?" (only when nothing else uses the mailbox)."""
+    if not subprocess.run(["systemctl", "is-active", "--quiet", BRIGHTNESS_SERVICE]).returncode:
+        return "?"
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "bridge_flash", os.path.join(os.path.dirname(HERE), "decksight-bridge-flash.py"))
+        flash = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(flash)
+        mailbox = flash.Mailbox()
+        try:
+            return f"{mailbox.read8(0x01, 0x99):#04x}"
+        finally:
+            mailbox.close()
+    except Exception:
+        return "?"
+
+
+def wake_test(a):
+    """Sleep and wake the Deck a.wake_test times. Before each sleep a full-screen
+    card (colour bars + what to press) goes up as a normal desktop window, so it is
+    on screen the moment the panel wakes, without any mode change of ours."""
+    import drm_modecycle as mc
+    import greencast_repro as repro
+    build = read_build()
+    folder, log_path, summary_path = output_paths("-wake")
+    started, wakes, stopped = time.time(), [], None
+    dev = repro.aux_device()
+    klog = repro.KernelLog()
+    inputs = Inputs(mc)
+    screen = WakeScreen(folder)
+    print(f"Wake test: {a.wake_test} sleeps of {a.sleep_seconds} s. The test screen shows what to press "
+          "(controller or keyboard). Input from: " + (", ".join(sorted(set(inputs.fds.values()))) or "the terminal only"))
+    last, faults = None, 0
+    try:
+        for i in range(1, a.wake_test + 1):
+            started_by = start_up_text(wakes[-1].get("start_up")) if wakes and wakes[-1].get("start_up") else None
+            screen.show(wake_card(i, a.wake_test, last, faults, len([w for w in wakes if w.get("label")]),
+                                  build, started_by))
+            print(f"[{i}/{a.wake_test}] sleeping...", flush=True)
+            subprocess.run(["sync"])
+            for attempt in range(1, SLEEP_TRIES + 1):
+                # The kernel refuses a sleep while a wake event is pending (2026-12-07: "rtcwake:
+                # write error" right after a button press), so try again after a pause.
+                time.sleep(1.0)
+                inputs.flush()
+                t0 = time.time()
+                result = subprocess.run(["rtcwake", "-m", "mem", "-s", str(a.sleep_seconds)],
+                                        capture_output=True, text=True)
+                slept = time.time() - t0
+                if not result.returncode and slept >= a.sleep_seconds - 1:
+                    break
+                print(f"  sleep attempt {attempt} failed: "
+                      + (result.stderr.strip() or ("returned at once" if not result.returncode
+                                                   else f"exit {result.returncode}")), flush=True)
+                time.sleep(3.0)
+            else:
+                stopped = ("rtcwake failed: " + (result.stderr.strip() or f"exit {result.returncode}")
+                           if result.returncode else "the Deck didn't sleep (rtcwake returned at once)")
+                stopped += f" ({SLEEP_TRIES} tries)"
+                break
+            inputs.flush()                      # presses made while asleep (e.g. the power button)
+            t_return = time.monotonic()
+            watch = BridgeWatch(dev, limit=a.wake_settle)
+            watch.run()                             # in this thread: polls for wake_settle seconds
+            snap = repro.snapshot(dev)
+            wake = {"index": i, "time": t0, "slept": round(slept, 1), "link": snap["decoded"],
+                    "kernel": klog.new(), "card_shown": screen.alive(),
+                    "start_up": wake_start_up(watch.samples, t_return, build),
+                    "bridge_samples": [(round(t - t_return, 4), d.hex()) for t, d in watch.samples]}
+            wakes.append(wake)
+            if not wake["card_shown"]:
+                print("  the test screen closed during the sleep; showing it again")
+                screen.show(wake_card(i, a.wake_test, last, faults, len(wakes) - 1, build))
+            print(f"  wake {i}: press on the controller or keyboard (or type Enter/c/s/o/q here)", flush=True)
+            label = wait_wake_label(inputs)
+            if label == "quit":
+                stopped = "stopped by you"
+                break
+            wake["label"] = last = label
+            faults += label != "ok"
+            print(f"  wake {i}: {label}")
+    except (KeyboardInterrupt, EOFError):
+        stopped = "stopped by you"
+        print()
+    finally:
+        screen.close()
+    with open(log_path, "w") as f:
+        for w in wakes:
+            f.write(json.dumps(w) + "\n")
+    meta = {"started": datetime.datetime.fromtimestamp(started).isoformat(timespec="seconds"),
+            "duration": time.time() - started, "build": build, "wakes": a.wake_test,
+            "sleep": a.sleep_seconds, "stopped": stopped}
+    lines = wake_summary(meta, wakes) + [f"full log {log_path}"]
+    with open(summary_path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    chown(folder, log_path, summary_path)
+    print("\n".join(lines))
+    if wakes and wakes[-1].get("label") not in (None, "ok"):
+        print("\nThe panel is still faulted: sleep and wake it, or change the refresh rate, to clear it.")
+    print(f"\nsaved to {summary_path}")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-n", "--switches", type=int, default=30, help="rate switches (default 30)")
@@ -736,18 +1231,32 @@ def main():
     ap.add_argument("--no-recover", action="store_true",
                     help="skip the sleep and wake at the start (only if the panel is known to be fine)")
     ap.add_argument("--sleep-seconds", type=int, default=6,
-                    help="how long the recovery sleep lasts before the Deck wakes itself (default 6)")
+                    help="how long each sleep (the recovery one, or --wake-test's) lasts (default 6)")
     ap.add_argument("--keep-going", action="store_true",
                     help="don't stop when the panel stops answering reads or its DSI error count overflows")
     ap.add_argument("--panel-reads", action="store_true",
                     help="read the panel's error registers at every wake (Fix v3.1). OFF by default: on "
                          "2026-12-07 reads at every wake broke the panel link at a 90 -> 40 Hz switch")
     ap.add_argument("--no-panel-reads", action="store_true", help=argparse.SUPPRESS)   # the old default's opt-out
+    ap.add_argument("--no-timing", action="store_true",
+                    help="don't poll the bridge's counters over AUX to time each change")
     ap.add_argument("--flip-text", action="store_true",
                     help="turn the on-screen text 180 degrees (if it shows upside down)")
     ap.add_argument("--vt", type=int, default=5, help="spare console to switch to (default 5)")
+    ap.add_argument("--wake-test", type=int, metavar="N",
+                    help="a SEPARATE test: sleep and wake the Deck N times. Colour bars and the buttons to "
+                         "press are on screen (a desktop window, no mode change); label each wake with the "
+                         "controller or keyboard. No rate switches")
+    ap.add_argument("--wake-settle", type=float, default=3.0,
+                    help="with --wake-test: seconds after each wake before the checks (default 3)")
     ap.add_argument("--dry-run", action="store_true", help="show the plan only")
     a = ap.parse_args()
+    if a.wake_test is not None:
+        if a.wake_test < 1 or a.sleep_seconds < 3 or a.wake_settle < 0:
+            ap.error("--wake-test needs N >= 1, --sleep-seconds >= 3")
+        if os.getuid() != 0:
+            sys.exit("run as root: sudo python3 " + " ".join(sys.argv))
+        return wake_test(a)
     if a.quick:
         a.switches, a.hold = 10, 5.0
     if a.switches < 1 or a.hold <= 0 or a.off_every < 0 or a.off_seconds < 0 or a.settle < 0:
@@ -866,27 +1375,40 @@ def main():
             hz = step["hz"]
             if reader and i > 1:
                 reader.request()
+            watch = BridgeWatch(dev) if build in TIMING_BUILDS and not a.no_timing else None
+            if watch:
+                watch.start()
+                time.sleep(2 * POLL_S)                 # a first sample before anything changes
+            t_start = time.monotonic()
             if step["off_on"]:
                 mc.drm.drmModeSetCrtc(fd, crtc_id, 0, 0, 0, None, 0, None)
                 time.sleep(a.off_seconds)
             mode = mc.make_mode(hz)
 
-            def info(note=None, i=i, hz=hz, step=step, previous=previous, mode=mode):
+            last_text = last_switch_text(holds[-1].get("timing")) if len(holds) > 1 else None
+            flagged = sum(1 for h in holds if h.get("faults"))
+
+            def info(note=None, i=i, hz=hz, step=step, previous=previous, mode=mode, last_text=last_text,
+                     flagged=flagged):
                 return info_items(hz, i, len(plan), previous, step["off_on"], mode.clock, timings, build,
-                                  bool(reader), note)
+                                  bool(reader), note, last_text, flagged + bool(note))
 
             def on_fault(label, t, now, info=info):
                 screen.set_info(info(f"YOU FLAGGED {label} AT {t:.1f} S"), now)
             screen.set_info(info(), now=True)           # on the buffer the modeset shows
             t0 = time.time()
             screen.front = 0
+            t_mode = time.monotonic()
             rc = mc.drm.drmModeSetCrtc(fd, crtc_id, screen.bufs[0]["fb"], 0, 0, ctypes.byref(conn), 1,
                                        ctypes.byref(mode))
+            t_mode_done = time.monotonic()
             hold = {"index": i, "hz": hz, "from_hz": previous, "off_on": step["off_on"],
                     "clock_khz": mode.clock, "time": t0}
             if rc:
                 hold["error"] = f"the kernel rejected {hz} Hz: {os.strerror(ctypes.get_errno())}"
                 holds.append(hold)
+                if watch:
+                    watch.stop()
                 continue
             # watch for keys while settling: a fault often shows right at the switch
             inputs.flush()
@@ -924,6 +1446,10 @@ def main():
                 raise
             hold.update(faults=faults + more, flips=stats.flips, missed=stats.missed,
                         measured_hz=stats.hz(), max_gap_ms=round(stats.max_gap * 1000, 2))
+            if watch:
+                watch.stop()
+                hold["timing"] = switch_timing(watch.samples, t_start, t_mode, t_mode_done)
+                hold["bridge_samples"] = [(round(t - t_start, 4), d.hex()) for t, d in watch.samples]
             if error:
                 hold["error"] = error
             for label, t in faults + more:

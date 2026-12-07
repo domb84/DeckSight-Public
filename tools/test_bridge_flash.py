@@ -289,7 +289,7 @@ class InstallV3(unittest.TestCase):
     def test_repository_image_is_fix_v3(self):
         image, _ = tool.fix_v3_image()
         self.assertEqual(tool.sha256(image), tool.FIX_V3_SHA256)
-        self.assertEqual(image[0x102], tool.READS_BUILD)
+        self.assertEqual(image[0x102], tool.V32_BUILD)
 
     def test_build_gives_the_same_bytes(self):
         if not os.path.exists(IMAGES["stock"]):

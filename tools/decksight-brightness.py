@@ -40,8 +40,9 @@ SINK_CAP, LEVEL, CONTROL, ENABLE = 0x317, 0x320, 0x32E, 0x32F
 OLED_BIT = 0x10
 DPCD_PAGE = 0x13                    # bridge page for DPCD 0x300-0x3FF
 MIN_MILLINITS, MAX_MILLINITS = 1000, 496_000
-MANUAL_BUILD, NATIVE_BUILDS = 0xE1, (0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF8)
+MANUAL_BUILD, NATIVE_BUILDS = 0xE1, (0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF8, 0xF9)
 WAKE_BUILD, PROPER_BUILD, VALVE_BUILD, ONLY_BUILD, START_BUILD, WAKE_ORDER = 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0x332
+V32_BUILD = 0xF9                     # E25 = Fix v3.2 candidate: Fix v3.1 + E10's bridge start-up
 HBR2_BUILD, READS_BUILD, PROBE_BUILDS = 0xEB, 0xF8, (0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6)   # E9 + eDP link advertised as 2 x 5.4 Gbps; E12-E22 = that + probe      # E6: 0x332 order (0 A, 1 B), 0x333 asleep, 0x334-0x336 counters
 # Floating DPCD zones, bridge page 0x31: (low, high) registers for zones 0-3.
 # Each value is DPCD address >> 5 (a 32-byte block). Only zones 2 and 3 are
@@ -122,11 +123,11 @@ def set_order(aux, mailbox, order, out=print):
 
 def status(aux, mailbox, out=print):
     out(f"bridge firmware build byte = {mailbox.read8(0x01, 0x99):#04x}"
-        "  (0xde Fix v1, 0xe1 brightness test, 0xe2 native brightness, 0xe3 Fix v2, 0xe4 2.2-curve test, 0xe5 early sleep test, 0xe6 wake order test, 0xe7 proper wake test, 0xe8 Valve design test, 0xe9 Valve-only (reference), 0xea bridge start-up test, 0xeb E9 + 5.4 Gbps link (Fix v3), 0xec/0xed Fix v3 + panel probe E12/E13, 0xef E15 upscaler test, 0xf0 E16 DSC test (drops the link), 0xf1 E17 DSC test, 0xf2 E18 DSC test, 0xf3 E19 DSC test, 0xf4 E20 DSC test (burst), 0xf5 E21 DSC + colour-bar test, 0xf6 E22 DSC timing test)")
+        "  (0xde Fix v1, 0xe1 brightness test, 0xe2 native brightness, 0xe3 Fix v2, 0xe4 2.2-curve test, 0xe5 early sleep test, 0xe6 wake order test, 0xe7 proper wake test, 0xe8 Valve design test, 0xe9 Valve-only (reference), 0xea bridge start-up test, 0xeb E9 + 5.4 Gbps link (Fix v3), 0xec/0xed Fix v3 + panel probe E12/E13, 0xef E15 upscaler test, 0xf0 E16 DSC test (drops the link), 0xf1 E17 DSC test, 0xf2 E18 DSC test, 0xf3 E19 DSC test, 0xf4 E20 DSC test (burst), 0xf5 E21 DSC + colour-bar test, 0xf6 E22 DSC timing test, 0xf8 Fix v3.1, 0xf9 Fix v3.2: v3.1 + bridge start-up)")
     out(f"switch 0x01:0xB9 = {mailbox.read8(0x01, 0xB9):#04x}  (0x00 all on, 0xd1 fix off, 0xd2 brightness off)")
     out(f"AUX device {aux.path}")
     same = True
-    wake_bytes = 11 if mailbox.read8(0x01, 0x99) == START_BUILD else 8    # E10 adds 0x33A-0x33C
+    wake_bytes = 11 if mailbox.read8(0x01, 0x99) in (START_BUILD, V32_BUILD) else 8    # E10 adds 0x33A-0x33C
     for name, address, length in (("capabilities", SINK_CAP, 1), ("level", LEVEL, 4),
                                   ("transition", LEVEL + 4, 2), ("read-back", 0x326, 8),
                                   ("control", CONTROL, 1), ("panel enable", ENABLE, 1),
@@ -135,7 +136,7 @@ def status(aux, mailbox, out=print):
         same &= a == b
         note = f"  = {int.from_bytes(a, 'little') / 1000:g} nits" if address == LEVEL else ""
         note += (f"  ({a[0]} sent; last: {SLEEP_RESULTS.get(a[1], hex(a[1]))})"
-                 if address == 0x330 and mailbox.read8(0x01, 0x99) in (0xE5, WAKE_BUILD, PROPER_BUILD, VALVE_BUILD, ONLY_BUILD, START_BUILD, HBR2_BUILD, *PROBE_BUILDS) else "")
+                 if address == 0x330 and mailbox.read8(0x01, 0x99) in (0xE5, WAKE_BUILD, PROPER_BUILD, VALVE_BUILD, ONLY_BUILD, START_BUILD, HBR2_BUILD, READS_BUILD, V32_BUILD, *PROBE_BUILDS) else "")
         build = mailbox.read8(0x01, 0x99)
         note += (f"  (order {'AB'[a[0]] if a[0] < 2 else hex(a[0])}, asleep {a[1]}; wakes A {a[2]}, B {a[3]}; full restarts {a[4]})"
                  if address == WAKE_ORDER and build == WAKE_BUILD else "")
@@ -146,9 +147,12 @@ def status(aux, mailbox, out=print):
         note += (f"  (asleep {a[1]}; wakes {a[2]}; EC start-ups {a[7]}; restarts not sent {a[4]}; "
                  f"safety-net wakes {a[5]}; light resets {a[6]})"
                  if address == WAKE_ORDER and build in (ONLY_BUILD, HBR2_BUILD, *PROBE_BUILDS) else "")
-        if address == WAKE_ORDER and build == START_BUILD:
+        if address == WAKE_ORDER and build in (START_BUILD, V32_BUILD):
             hold = {0: "none", 1: "armed, never used", 2: "HOLDING"}.get(a[8], hex(a[8]))
-            release = (f"{a[10]:#04x}" + (" (FIFOs empty)" if a[10] & 0x7F == 0x05 else " (EC packets left queued)")
+            # CMD_PKT_STATUS: bit 0 command FIFO empty, bit 2 write-payload FIFO empty (bits 1/3 = full);
+            # bit 4 = read FIFO empty, set on the real chip (0x15 on the Deck, 2026-12-07), not in the emulator
+            release = (f"{a[10]:#04x}" + (" (FIFOs empty: the EC's packets were dropped)" if a[10] & 0x0F == 0x05
+                                          else " (EC packets left queued)")
                        + (", RELEASED EARLY by something else" if a[10] & 0x80 else "")) if a[9] else "none yet"
             note += (f"  (EC start-ups {a[7]}; bridge start-ups {a[9]}; hold {hold}; release {release}; "
                      f"asleep {a[1]}; wakes {a[2]}; restarts not sent {a[4]}; safety-net wakes {a[5]}; "
@@ -156,7 +160,7 @@ def status(aux, mailbox, out=print):
         note += "  (OLED: the driver uses AUX brightness)" if address == SINK_CAP and a[0] & OLED_BIT else ""
         out(f"  {name:13}{address:#05x}  AUX {a.hex(' '):24} bridge {b.hex(' '):24}"
             f"{'same' if a == b else 'DIFFERENT'}{note}")
-    if mailbox.read8(0x01, 0x99) in (HBR2_BUILD, READS_BUILD, *PROBE_BUILDS):
+    if mailbox.read8(0x01, 0x99) in (HBR2_BUILD, READS_BUILD, V32_BUILD, *PROBE_BUILDS):
         a, b = aux.read(0x001, 2), bytes(mailbox.read8(0x10, r) for r in (0x01, 0x02))
         link = aux.read(0x100, 2)
         same &= a == b
@@ -164,7 +168,7 @@ def status(aux, mailbox, out=print):
         out(f"  link caps    0x001  AUX {a.hex(' '):24} bridge {b.hex(' '):24}{'same' if a == b else 'DIFFERENT'}"
             f"  (advertised {a[1] & 0x1F} lanes x {rates.get(a[0], hex(a[0]))} Gbps; in use {link[1] & 0x1F} x "
             f"{rates.get(link[0], hex(link[0]))}; put back {bridge_bytes(mailbox, 0x33D, 1)[0]} times)")
-    if mailbox.read8(0x01, 0x99) in (READS_BUILD, *PROBE_BUILDS):
+    if mailbox.read8(0x01, 0x99) in (READS_BUILD, V32_BUILD, *PROBE_BUILDS):
         a, b = aux.read(0x33E, 2), bridge_bytes(mailbox, 0x33E, 2)
         same &= a == b
         out(f"  panel probe  0x33e  AUX {a.hex(' '):24} bridge {b.hex(' '):24}{'same' if a == b else 'DIFFERENT'}"

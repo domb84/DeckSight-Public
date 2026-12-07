@@ -2520,7 +2520,10 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
                 ret
     sm_state:   mov   dptr, #{STATE:#06x}""")
     if probe:
-        if not hbr2 or start:
+        # E25 (Fix v3.2) = E24 + --bridge-start: the probe only runs asleep after our own
+        # sleep (ASLEEP = 1), the hold only at the first start after power-up (ASLEEP = 0),
+        # and their DPCD bytes don't overlap (0x33A-0x33C vs 0x33E-0x37F).
+        if not hbr2:
             raise PatchError("--panel-probe is built on --advertise-hbr2 (E11)")
         source = _panel_probe(source, scaler, dsc, reads)
     if start:

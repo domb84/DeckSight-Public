@@ -31,8 +31,8 @@ Detailed working notes: [GREEN-CAST-FINDINGS.md](GREEN-CAST-FINDINGS.md) and
 
 ## Current status of the colour fault
 
-**Fix v3.1 is in the display bridge's own firmware (Fix v3 plus a built-in
-panel reader). It also has native
+**Fix v3.2 is in the display bridge's own firmware (Fix v3 plus a built-in
+panel reader, and a clean start-up after sleep). It also has native
 brightness, replacing `decksight-brightnessctrl`, and a faster link that
 allows 81-90 Hz in Game Mode: see [BRIDGE-FIX.md](BRIDGE-FIX.md)** to install
 it, or [BRIDGE-FIX-HISTORY.md](BRIDGE-FIX-HISTORY.md) for how we got there.
@@ -41,6 +41,10 @@ it, or [BRIDGE-FIX-HISTORY.md](BRIDGE-FIX-HISTORY.md) for how we got there.
   sleeps before the bridge's video output resets and wakes once the new video is
   stable. On one Deck, 140 of 140 refresh-rate changes had the right colours with
   no double flash, and Game/Desktop switches were all good.
+- **Fix v3.2 also fixes wakes from sleep:** the bridge is off during sleep, and
+  the Deck's own start-up used to run the panel the stock way, so about 2 wakes
+  in 4 had the fault on v3.1. Now the bridge drops that start-up and starts the
+  panel itself. 20 of 20 wakes were good.
 - Fix v2 and v1 instead correct a bad start with a second panel start. With Fix v1,
   40 out of 40 refresh-rate switches ended with a clean picture
   (2 showed the fault for a moment before it cleared), and sleep/wake was fine.

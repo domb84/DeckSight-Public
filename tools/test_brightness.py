@@ -223,9 +223,12 @@ class Tests(unittest.TestCase):
         text = "\n".join(lines)
         self.assertIn("(asleep 0; wakes 7; EC start-ups 2; restarts not sent 3; safety-net wakes 0; light resets 9)", text)
         self.assertIn("(advertised 2 lanes x 5.4 Gbps; in use 2 x 5.4; put back 1 times)", text)
-        for release, text in ((0x05, "release 0x05 (FIFOs empty);"),
-                              (0x80, "release 0x80 (EC packets left queued), RELEASED EARLY by something else;")):
-            bridge = Bridge(0xEA)
+        for build, release, text in (
+                (0xEA, 0x05, "release 0x05 (FIFOs empty: the EC's packets were dropped);"),
+                (0xF9, 0x15, "release 0x15 (FIFOs empty: the EC's packets were dropped);"),   # the Deck, read FIFO bit
+                (0xF9, 0x14, "release 0x14 (EC packets left queued);"),
+                (0xEA, 0x80, "release 0x80 (EC packets left queued), RELEASED EARLY by something else;")):
+            bridge = Bridge(build)
             for i, v in enumerate((0, 0, 7, 0, 0, 0, 9, 1, 0, 1, release)):
                 bridge.mem[0x332 + i] = v
             lines = []

@@ -271,8 +271,8 @@ EV_KEY, EV_ABS, ABS_HAT0X, ABS_HAT0Y = 1, 3, 16, 17
 KEY_POWER = 116
 KEYMAP = {
     28: "ok", 96: "ok", 304: "ok",                                   # Enter, KP Enter, A
-    46: "cross-feed", 103: "cross-feed", 544: "cross-feed", 307: "cross-feed",  # C, Up, dpad up, Y
-    31: "static", 108: "static", 545: "static", 308: "static",       # S, Down, dpad down, X
+    46: "cross-feed", 103: "cross-feed", 544: "cross-feed", 308: "cross-feed",  # C, Up, dpad up, Y (BTN_Y = 308)
+    31: "static", 108: "static", 545: "static", 307: "static",       # S, Down, dpad down, X (BTN_X = 307)
     1: None, 16: None, 305: None, KEY_POWER: None,                    # Esc, Q, B button, power -> quit
 }
 CLEARED_KEYS = (33, 105, 546)                                        # F, Left, dpad left

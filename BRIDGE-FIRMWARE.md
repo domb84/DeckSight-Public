@@ -1969,6 +1969,85 @@ only with an explicit go-ahead). Black or noise with `03` reading `01` and no
 at the bridge side (`H_BLANK`, slices). Remaining risks as above: slice support,
 `H_BLANK`'s exact meaning, whether the panel takes the PPS after sleep out.
 
+## E25 = Fix v3.2: Fix v3.1 + the bridge starts the panel (`0xF9`, released 2026-12-07)
+
+**Why:** v3.1 faulted after a wake from sleep. `--wake-test` (the refresh
+suite's sleep/wake loop, colour bars on screen) on 2026-12-07: wake 1 good,
+wake 2 cross-feed (logged as "static": the X and Y buttons were swapped in the
+tool, since fixed), plus one cross-feed seen right after the suite's recovery
+sleep earlier that day. Boot has never faulted.
+
+**Cause:** a system sleep powers the bridge off. At the wake the EC runs its
+stock panel start-up (as at boot) and the host then starts video with the
+panel already awake, so E9 sends nothing ("restart not sent", `0x336`) and the
+panel keeps whatever the stock start-up gave it, at r04's odds. Refresh
+changes always go through E9's own sleep and wake, which is why they are clean
+(140/140). Boot is probably clean because the driver's later panel off/on runs
+E9's wake. This is the case E10 (`0xEA`, below) was built for and kept for.
+
+**E25 = E24 + `--bridge-start` (E10).** At the first video start after a
+power-up (a wake from sleep, boot, a Game/Desktop switch) the bridge holds the
+DSI host off while the EC sends its start-up, then sends the proven start once
+itself (details and fallbacks under E10). Everything else is v3.1: E9's sleep
+and wake, the HBR2 link and the panel reader. The reader and the hold don't
+meet: the reader only runs while the panel is asleep after our own sleep, the
+hold only at the first start after power-up, and their DPCD bytes don't
+overlap (`0x33A`-`0x33C` against `0x33E`-`0x37F`). `ocm_patch.py` no longer
+refuses `--panel-probe` with `--bridge-start`.
+
+Cost, as for E10: about 0.2-0.3 s more black at every boot, wake and
+Game/Desktop switch. The user chose this over a wakes-only version (needs a
+way to tell a boot from a wake first) and over correcting after the EC's start
+(a visible double start).
+
+Image `~/decksight-bridge/ocm-v1.06.F9-v3.2-bridge-start.bin`, SHA-256
+`c3dc08888d1131b2cf4563fb6ecd9aa3313b64da9f1e8d3312c41a0201f93448`. Build:
+Fix v3.1's options with `--bridge-start` in place of `--valve-only` and
+`--version-build 0xF9`. Tests: `FixV32Start` (every E9, E11 and E10 test on
+the combined image) and `FixV32Reads` (every E24 reader test on it, the
+power-up arming the hold and writing the reader's list). `status` shows E10's
+fields: EC start-ups, bridge start-ups, hold state and release status.
+
+To check on the Deck: `--wake-test` (the main test), the boot look, Game/Desktop
+switches, the refresh suite, and `status` after a wake: bridge start-ups going
+up with each wake, hold back to "none", and the release status with bits 0 and
+2 set and 1 and 3 clear (both write queues empty: the EC's packets were
+dropped while held; otherwise they were queued and sent at the release, a
+double start). The real chip also sets bit 4 (read queue empty), so expect
+`0x15`, not the emulator's `0x05`.
+
+**First boot on the Deck (2026-12-07):** EC start-ups 1, bridge start-ups 1,
+hold none, release `0x15` (queues empty), then 2 sleeps and 2 wakes of our own
+(the desktop starting) and 12 light resets. The hold worked at boot. The
+`status` tool first called `0x15` "left queued" (it wanted exactly `0x05`);
+fixed.
+
+**Wake test on the Deck (`decksight-refresh-suite.py --wake-test 20`,
+2026-12-07):** 20 of 20 wakes looked right (colour bars and on-screen labels,
+no user setup). The bridge did the start-up on every wake and the release
+was `0x15` every time (the EC's packets dropped). Picture back about 310 ms
+after the system resumed. v3.1 had the fault on about 2 of 4 wakes; 20 good
+in a row by chance at that rate is about 2 %.
+
+**Refresh suite (`--quick`, 10 switches 40-90 Hz, 2 of them off/on):** all
+10 links ok, no faults seen. Picture back 866 ms on average after a rate
+change began (803-902 ms dark), 1844 ms for an off/on. Status afterwards:
+EC start-ups 1, bridge start-ups 1, hold none, release `0x15`, wakes 11,
+restarts not sent 0. The hold isn't involved in refresh changes.
+
+One flag from the suite: switch 1 (90 Hz, the first change after the tool
+takes the screen from the desktop) stalled after 47 flips (one flip took more
+than 0.5 s), with the link ok, no kernel messages, and the bridge counters
+showing an ordinary E9 sleep and wake that had finished before the stall.
+Switch 1 was already short on 0xF8 runs (369 and 375 flips where 451 are
+expected) and every later switch is full, so this is the first change after
+the VT switch, not the firmware.
+
+Game Mode / Desktop Mode switches: good. **Released as Fix v3.2**
+(`firmware/decksight-fix-v3.2.bin`, SHA-256 `c3dc0888...`, rebuilt
+byte-for-byte from the stock backup with `ocm_patch.py ... --bridge-start`);
+`install-v3` installs it, v3.1 and v3 stay as fallbacks.
+
 ## E24 = Fix v3.1: Fix v3 with a built-in panel reader (`0xF8`, released 2026-12-06)
 
 **Result on the Deck:** `ids` read while asleep, then 10 screen off/on cycles:
