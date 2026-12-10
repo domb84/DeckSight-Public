@@ -75,6 +75,12 @@ SUITE_DIR = "decksight-suite"
 BRIGHTNESS_SERVICE = "decksight-brightnessctrl.service"
 DESKTOP_SETTLE_SECONDS = 4
 RESUME_SETTLE_SECONDS = 10
+# 2026-12-07: the first switch after the suite takes the screen from the desktop
+# was always short of flips (0xF8: 369/375 of 451) and once stalled (0xF9: 47
+# flips, then one flip took > 0.5 s), with the link, kernel log and bridge
+# counters all normal. Every later switch was full. So one switch that isn't
+# counted goes first.
+WARM_UP_HZ, WARM_UP_SECONDS = 60, 2.0
 IDLE_WAIT_SECONDS = 3.0
 FLIP_TIMEOUT = 0.5
 DRM_MODE_PAGE_FLIP_EVENT = 0x01
@@ -279,7 +285,10 @@ def info_items(hz, index, total, previous, off_on, clock_khz, timings, build, re
     timing text; faults: switches you have flagged so far."""
     big = f"{hz} HZ"
     x2 = text_width(big, INFO_BIG) + 50
-    detail = f"SWITCH {index} OF {total}" + (f"   FROM {previous} HZ" if previous else "   FROM THE DESKTOP")
+    if index == 0:
+        detail = "WARM-UP, NOT COUNTED"
+    else:
+        detail = f"SWITCH {index} OF {total}" + (f"   FROM {previous} HZ" if previous else "   FROM THE DESKTOP")
     if off_on:
         detail += "   SCREEN OFF/ON FIRST"
     items = [(big, INFO_BIG, (255, 255, 255), 0, 12),
@@ -305,7 +314,7 @@ def info_items(hz, index, total, previous, off_on, clock_khz, timings, build, re
 # FINISHED (display off, 45 ticks, sleep in, 107 ticks, command mode); the wake
 # counter just BEFORE the wake table runs (160 ticks of waits, display on near
 # the end). 1 bridge tick = 1.13 ms (measured).
-TIMING_BUILDS = ("0xe9", "0xeb", "0xf8", "0xf9")
+TIMING_BUILDS = ("0xe9", "0xeb", "0xf8", "0xf9", "0xfa")
 TICK_S = 0.00113
 SLEEP_TAIL_S = (45 + 107) * TICK_S + 0.005      # display off -> sleep counter
 WAKE_TABLE_S = 160 * TICK_S + 0.005             # wake counter -> display on
@@ -387,7 +396,7 @@ def switch_timing(samples, t_start, t_mode, t_mode_done):
     return out
 
 
-START_BUILDS = ("0xea", "0xf9")                 # E10 / Fix v3.2: the bridge starts the panel at power-up
+START_BUILDS = ("0xea", "0xf9", "0xfa")         # E10 / Fix v3.2: the bridge starts the panel at power-up
 
 
 def wake_start_up(samples, t_return, build):
@@ -878,6 +887,24 @@ def hold_rate(mc, screen, crtc, ball, hz, seconds, inputs, frame_no, t_start, on
     return stats, faults, error, frame_no
 
 
+def warm_up(mc, fd, crtc, conn, screen, ball, inputs, timings, build, total, reads, frame_no):
+    """The uncounted first switch (see WARM_UP_HZ). Returns (rate, frame_no);
+    nothing here is judged. A stall is printed, not counted."""
+    mode = mc.make_mode(WARM_UP_HZ)
+    screen.set_info(info_items(WARM_UP_HZ, 0, total, None, False, mode.clock, timings, build, reads), now=True)
+    screen.front = 0
+    if mc.drm.drmModeSetCrtc(fd, crtc, screen.bufs[0]["fb"], 0, 0, ctypes.byref(conn), 1, ctypes.byref(mode)):
+        print(f"warm-up: the kernel rejected {WARM_UP_HZ} Hz ({os.strerror(ctypes.get_errno())}); going on")
+        return None, frame_no
+    time.sleep(1.0)
+    t0 = time.time()
+    stats, faults, error, frame_no = hold_rate(mc, screen, crtc, ball, WARM_UP_HZ, WARM_UP_SECONDS, inputs,
+                                               frame_no, t0)
+    print(f"warm-up: {WARM_UP_HZ} Hz, {stats.flips} flips" + (f" ({error}, not counted)" if error else "")
+          + "".join(f"; you flagged {label} (not counted)" for label, _ in faults))
+    return WARM_UP_HZ, frame_no
+
+
 def recover(seconds):
     """Start every run from a freshly powered bridge and panel: a system sleep and
     wake (the bridge loses power, the EC's normal resume brings everything back up).
@@ -1240,6 +1267,8 @@ def main():
     ap.add_argument("--no-panel-reads", action="store_true", help=argparse.SUPPRESS)   # the old default's opt-out
     ap.add_argument("--no-timing", action="store_true",
                     help="don't poll the bridge's counters over AUX to time each change")
+    ap.add_argument("--no-warm-up", action="store_true",
+                    help=f"skip the uncounted {WARM_UP_HZ} Hz switch before the plan")
     ap.add_argument("--flip-text", action="store_true",
                     help="turn the on-screen text 180 degrees (if it shows upside down)")
     ap.add_argument("--vt", type=int, default=5, help="spare console to switch to (default 5)")
@@ -1279,7 +1308,8 @@ def main():
         print(f"{len(plan)} switches, {a.hold:g} s each, rates {min(rates)}-{max(rates)} Hz, seed {seed} "
               f"(about {len(plan) * (a.hold + a.settle + 1) / 60:.0f} min); timings {timings} from {lua}")
         print("plan: " + " ".join(f"{p['hz']}{'*' if p['off_on'] else ''}" for p in plan)
-              + "   (* = output off and on first)")
+              + "   (* = output off and on first)"
+              + ("" if a.no_warm_up else f"; first an uncounted {WARM_UP_HZ} Hz warm-up"))
     if a.dry_run:
         return 0
     if os.getuid() != 0:
@@ -1368,6 +1398,10 @@ def main():
         ball = Ball(mc.H_ACTIVE, mc.V_ACTIVE, STRIP, screen.bufs[0]["canvas"].ball_x_range())
         conn = ctypes.c_uint32(conn_id)
         previous = None
+        if not a.no_warm_up:
+            previous, frame_no = warm_up(mc, fd, crtc_id, conn, screen, ball, inputs, timings, build,
+                                         len(plan), bool(reader), frame_no)
+            holds[0]["warm_up"] = previous
         for i, step in enumerate(plan, 1):
             if mc.active_vt() != a.vt:
                 stopped = "console switched away"

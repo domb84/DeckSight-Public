@@ -267,6 +267,10 @@ DELAY_RECORD, END_RECORD = 0xAA, 0xFF
 DELAY_SCALE = 1                   # ticks per stated ms. Measured on the Deck: 1 tick = 1.13 ms
                                   # (fix2), so 1 tick per ms meets every stated minimum
 DISPLAY_ON = (GEN_HDR, 0x29 << 8 | 0x05)   # DCS short write 0x29 (set_display_on)
+# 53h WRCTRL. Datasheet: bit 3 = dimming. r04 sends 69 (dimming on). Seen on the Deck
+# 2026-12-07: with 69 a brightness jump fades; with 61 (sent live) it is instant.
+WRCTRL_R04 = (GEN_HDR, 0x69 << 16 | 0x53 << 8 | 0x15)
+WRCTRL_NO_DIMMING = (GEN_HDR, 0x61 << 16 | 0x53 << 8 | 0x15)
 DISPLAY_ON_DELAY_MS = 40          # ~2 frames of video before display-on
 SETTLE_MS, EC_TIMEOUT_MS, POST_EC_MS, COOLDOWN_MS = 250, 1000, 100, 500
 FIFO_TICKS = 20
@@ -572,13 +576,17 @@ def proven_records():
     return records
 
 
-def restart_records(fast=False, brightness=False):
+def restart_records(fast=False, brightness=False, dimming=True):
     """The proven sequence with one change, as Valve's Galileo firmware does it:
     display-on (DCS 0x29) is sent after video has started (plus ~2 frames),
     not at the end of the init while still in command mode. Sent in command
     mode, the lit panel shows its internal memory (static) until video
     arrives. DCS in video mode works on the Deck (brightness uses it)."""
     records = proven_records()
+    if not dimming:               # --no-panel-dimming: 53 61, brightness changes take effect at once
+        if records.count(WRCTRL_R04) != 1:
+            raise PatchError("expected exactly one 53 69 in the proven sequence")
+        records[records.index(WRCTRL_R04)] = WRCTRL_NO_DIMMING
     if records.count(DISPLAY_ON) != 1:
         raise PatchError("expected exactly one display-on in the proven sequence")
     records.remove(DISPLAY_ON)
@@ -1137,12 +1145,12 @@ def _dsc_record_at(records):
     return after
 
 
-def wake_records(fast=False, brightness=False, link_reset=True, linux=False):
+def wake_records(fast=False, brightness=False, link_reset=True, linux=False, dimming=True):
     """The restart without its first part (display off, sleep in, wait): it
     starts at the switch to command mode. Order B keeps the link reset as
     video starts (PWR_UP 0, 5 ms, video mode, PWR_UP 1); order A drops the
     PWR_UP writes and that wait. Nothing else changes."""
-    records = restart_records(fast, brightness)
+    records = restart_records(fast, brightness, dimming)
     start = records.index((MODE_CFG, 1))
     wake = records[start:]
     if linux:                     # Linux's wait after sleep out
@@ -2121,7 +2129,7 @@ dsc_one:
 
 def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False, gamma=None, sleep=False,
                         wake=False, linux=False, valve=False, only=False, start=False, hbr2=False,
-                        probe=False, scaler=False, dsc=False, reads=False):
+                        probe=False, scaler=False, dsc=False, reads=False, dimming=True):
     if (scaler or dsc or reads) and not probe:
         raise PatchError("--panel-scaler and --panel-dsc are built on --panel-probe (E13)")
     if scaler and dsc:
@@ -2394,7 +2402,7 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
     vs_done:    ret
     """
     def wake_table(link_reset, label):
-        records = wake_records(fast, brightness, link_reset, linux)
+        records = wake_records(fast, brightness, link_reset, linux, dimming)
         if scaler:                # the test commands and reads, right after the wake's own 48 03
             if records.count(TEST_AFTER) != 1:
                 raise PatchError("the wake's 48 03 not found")
@@ -2402,7 +2410,7 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
         if dsc:                   # E16: after the wake's 9F 01 (page 1, unlocked) and its B4 write
             records.insert(_dsc_record_at(records), (TEST_RECORD, 0))
         return "\n" + _table_asm(records, label)
-    source = _counters_asm(state_machine) + "\n" + follow_rest + routines + "\n" + _table_asm(restart_records(fast, brightness)) + (
+    source = _counters_asm(state_machine) + "\n" + follow_rest + routines + "\n" + _table_asm(restart_records(fast, brightness, dimming)) + (
         wake_table(False, "wake_a_table") + wake_table(True, "wake_b_table") if wake else "")
     if wake:          # the EC's own init (A2) wakes the panel itself
         source = source.replace("mov   r7, #0xa2", f"""mov   dptr, #{ASLEEP:#06x}
@@ -2640,7 +2648,7 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
           follow_panel_enable=False, brightness_gamma=None, sleep_on_panel_off=False,
           wake_after_sleep=False, wake_order="A", proper_wake=False, valve_wake=False,
           valve_only=False, bridge_start=False, advertise_hbr2=False, panel_probe=False,
-          panel_scaler=False, panel_dsc=False, panel_reads=False) -> Image:
+          panel_scaler=False, panel_dsc=False, panel_reads=False, panel_dimming=True) -> Image:
     if panel_scaler and panel_dsc:
         raise PatchError("--panel-dsc replaces --panel-scaler's test: use one")
     if panel_reads and (panel_scaler or panel_dsc):
@@ -2691,6 +2699,9 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
         raise PatchError("--advertise-oled needs --native-brightness")
     if fast_restart and not panel_restart:
         raise PatchError("--fast-restart needs --panel-restart")
+    if not panel_dimming and not bridge_start:
+        raise PatchError("--no-panel-dimming is built on --bridge-start (otherwise the EC's start-up "
+                         "still sends 53 69 at every power-up)")
     check_base(base, allow_other_base)
     image = Image(base)
     if version_build is not None:
@@ -2701,7 +2712,8 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
                                              follow_panel_enable, brightness_gamma, sleep_on_panel_off,
                                              wake_after_sleep, linux, valve_wake, valve_only,
                                              bridge_start, advertise_hbr2, panel_probe,
-                                             panel_scaler, panel_dsc, panel_reads)   # + counters
+                                             panel_scaler, panel_dsc, panel_reads,
+                                             dimming=panel_dimming)   # + counters
     elif probe_counters:
         patch_probe_counters(image)
     if native_brightness:
@@ -2764,6 +2776,9 @@ def main(argv=None):
     parser.add_argument("--panel-reads", action="store_true",
                         help="--panel-probe reads only (E23): on request in DPCD 0x33E, the next wake reads "
                              "the panel commands listed at 0x360 (page 0); no DSC, scaler or A1 hook")
+    parser.add_argument("--no-panel-dimming", action="store_true",
+                        help="with --bridge-start: every start-up sends 53 61 instead of r04's 53 69, so "
+                             "the panel's brightness dimming (fade) is off and changes take effect at once")
     parser.add_argument("--bridge-start", action="store_true",
                         help="--valve-only, and the bridge owns the panel start-up (Galileo): the DSI host "
                              "is held off while the EC sends its start-up, then the bridge starts the panel once")
@@ -2805,7 +2820,7 @@ def main(argv=None):
                       valve_only=args.valve_only, bridge_start=args.bridge_start,
                       advertise_hbr2=args.advertise_hbr2, panel_probe=args.panel_probe,
                       panel_scaler=args.panel_scaler, panel_dsc=args.panel_dsc,
-                      panel_reads=args.panel_reads)
+                      panel_reads=args.panel_reads, panel_dimming=not args.no_panel_dimming)
     except PatchError as error:
         sys.exit(f"error: {error}")
     data = bytes(image.data)

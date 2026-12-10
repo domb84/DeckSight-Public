@@ -196,7 +196,7 @@ manufacturer register contents.
 | `28` / `29` | display off / on | HW |
 | `48 03` (WRDSIM) | DSI mode = video, bypassing the panel's frame memory (GRAM) | HW: required. Bits 1:0: `00` command via GRAM, `01` reserved, `10` video via GRAM, `11` video bypass. Bits 5:4: frame-rate (HFR) mode, normal / HF1 / HF2 / HF3. `48 00`/`02` made the picture go white, `01` gave lines; `48 02` was black in E15 (the datasheet mentions an undocumented "mode change sequence") |
 | `49` | read back `48` | HW: reads `03` (or what was last sent) |
-| `53 69` (WRCTRL) | brightness control. DS: bits 7:6 HBM threshold, bit 5 BCTL, bit 3 dimming, bit 2 DC mode, bit 0 HBM enable. `69` = BCTL on, dimming on, HBM on, threshold `01` (decode INF) | EC, HW (read back `69` with `54`). Linux and the bench code send `E0` |
+| `53 69` (WRCTRL) | brightness control. DS: bits 7:6 HBM threshold, bit 5 BCTL, bit 3 dimming, bit 2 DC mode, bit 0 HBM enable. `69` = BCTL on, dimming on, HBM on, threshold `01` (decode INF) | EC, HW (read back `69` with `54`). **HW 2026-12-07: bit 3 is dimming** (with `69` a brightness jump fades; `53 61` sent live made it instant). Linux and the bench code send `E0` |
 | `51` (WRDISBV) | brightness level, 12-bit, sent MSB first as 2 bytes (`51 0D BB`) | HW: Fix v2 sends `0x0280`-`0x0900` (visible changes); r04 sends `51 09 00 00 00 00`. Over `0x0900` untested |
 | `34`, `44 00 10`, `35` | TE off, TE scanline 16, TE on | EC |
 | `07 01` then `07 00` | Compression mode packet on, then off | EC (r04 sends both); the `A2` read shows the PPS selected by the last one |

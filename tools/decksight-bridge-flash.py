@@ -131,10 +131,11 @@ FLASH_LIMIT = 0x10000
 CRC_OFFSET = OCM_SIZE - 4
 VERSION_OFFSET = 0x100
 SERVICES = ("decksight-brightnessctrl.service", "decksight-panel.service")
-NATIVE_BRIGHTNESS_BUILDS = (0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF8, 0xF9)   # images built with --native-brightness
+NATIVE_BRIGHTNESS_BUILDS = (0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF8, 0xF9, 0xFA)   # images built with --native-brightness
 HBR2_BUILD = 0xEB                   # Fix v3: eDP advertised as 2 x 5.4 Gbps; needs the 40-90 Hz Lua
 READS_BUILD = 0xF8                  # Fix v3.1 (E24): Fix v3 + the panel reader (tools/decksight-panel-read.py)
 V32_BUILD = 0xF9                    # Fix v3.2 (E25): Fix v3.1 + the bridge owns the start-up (E10)
+NO_DIMMING_BUILD = 0xFA             # E26: Fix v3.2 with the panel's dimming off (53 61, --no-panel-dimming)
 PROBE_BUILDS = (0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6)   # E12-E22 tests: Fix v3 + panel reads and a DSC switch on request (E14/E15: + upscaler test; E16/E17: the DSC encoder, panel told)
 BROKEN_BUILDS = {0xEE: "E14 loses the end of every wake (black screen after boot and switches): use E15 (0xef)",
                  0xF0: "E16's DSC switch drops the eDP link (it rewrote DPCD 0x100 to 1.62 Gbps): use E22 (0xf6)"}
@@ -887,7 +888,10 @@ def print_write_notes(image):
         print("Fix v3.2: Fix v3.1, and the bridge starts the panel itself after every power-up (wake "
               "from sleep, boot, Game/Desktop switch): about 0.2-0.3 s more black there. "
               "Check: sudo python3 tools/decksight-brightness.py status")
-    if image[0x102] in (HBR2_BUILD, READS_BUILD, V32_BUILD, *PROBE_BUILDS):
+    if image[0x102] == NO_DIMMING_BUILD:
+        print("E26 test: Fix v3.2 with the panel's dimming off (53 61): brightness changes take effect at once "
+              "instead of fading. Back to Fix v3.2: write firmware/decksight-fix-v3.2.bin")
+    if image[0x102] in (HBR2_BUILD, READS_BUILD, V32_BUILD, NO_DIMMING_BUILD, *PROBE_BUILDS):
         print("For 81-90 Hz in Game Mode: cp Gamescope/DeckSight.lua ~/.config/gamescope/scripts/DeckSight.lua")
     print("Fix v1-v3 don't need decksight-panel. To remove it: sudo bash tools/install-panel-service.sh uninstall")
     print("(Only the stock bridge firmware needs it, for the older software fix.)")

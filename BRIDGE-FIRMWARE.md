@@ -2048,6 +2048,30 @@ Game Mode / Desktop Mode switches: good. **Released as Fix v3.2**
 byte-for-byte from the stock backup with `ocm_patch.py ... --bridge-start`);
 `install-v3` installs it, v3.1 and v3 stay as fallbacks.
 
+## E26 = Fix v3.2 with the panel's dimming off (`0xFA`, 2026-12-07, emulator-tested, not flashed)
+
+r04's start-up sends `53 69`. The datasheet gives `53` bit 3 as dimming. On
+the Deck (Fix v3.2, no firmware change): brightness jumps through sysfs
+(50000 <-> 496000) **faded** with `69`. With `53 61` sent live
+(`decksight-panel-dcs.py 53 61 --hold 60`) they were **instant**. The bridge
+sends each level once (transition `0x324` = 0), so the fade is the panel's.
+
+Why off: HDR/EDR changes the panel level and the picture together. A panel
+that fades lags the compositor, and highlights come up late.
+
+`ocm_patch.py --no-panel-dimming` (needs `--bridge-start`, since otherwise the
+EC's own start-up still sends `69` at every power-up) swaps `69` for `61` in
+the proven sequence. The image has three such records (the full restart table
+and the two wake tables) and differs from Fix v3.2 in 8 bytes only (build
+byte, CRC, three parameters). Bits 7-6 (HBM threshold) and bit 0 (HBM enable)
+are left as r04 has them.
+
+Image `~/decksight-bridge/ocm-v1.06.FA-v3.2-no-dimming.bin`, SHA-256
+`3426fa716b9fecf80f3ed1020368cf4aa6e4746277fbd558727d64493b291e59`, Fix v3.2's
+build command plus `--no-panel-dimming --version-build 0xFA`. Tests:
+`NoDimmingStart` reruns every E9/E11/E10 test on it (the start-up's packets
+are v2's with `53 61`); `NoDimming` checks the swap and that v3.2 is unchanged.
+
 ## E24 = Fix v3.1: Fix v3 with a built-in panel reader (`0xF8`, released 2026-12-06)
 
 **Result on the Deck:** `ids` read while asleep, then 10 screen off/on cycles:

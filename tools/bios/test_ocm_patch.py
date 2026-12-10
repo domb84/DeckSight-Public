@@ -1594,6 +1594,7 @@ class BridgeStart(ValveOnly):
     power-up), plus the bridge owning the panel start-up."""
 
     HOLD = 0
+    WRCTRL = ocm_patch.WRCTRL_R04[1]                # 53 69, as r04 sends it
 
     @classmethod
     def setUpClass(cls):
@@ -1644,7 +1645,12 @@ class BridgeStart(ValveOnly):
         FollowPanelEnable.setUpClass()
         other, _ = v2.machine(instructions_per_tick=400)
         other.call(FollowPanelEnable.labels["restart"], 40_000_000)
-        self.assertEqual(writes[2:], [(r & 0xFF, v) for _, r, v in v2.registers(other.xdata.log)])
+        expected = [(r & 0xFF, v) for _, r, v in v2.registers(other.xdata.log)]
+        r04 = (ocm_patch.GEN_HDR, ocm_patch.WRCTRL_R04[1])
+        if self.WRCTRL != r04[1]:                         # E26: the same start with 53 61
+            self.assertEqual(expected.count(r04), 1)
+            expected[expected.index(r04)] = (ocm_patch.GEN_HDR, self.WRCTRL)
+        self.assertEqual(writes[2:], expected)
         self.assertEqual(self.dcs(writes)[:4], [0x28, 0x10, 0x9C, 0x11])
         self.assertEqual(self.dcs(writes)[-1], 0x29)
         x = cpu.xdata
@@ -2948,6 +2954,55 @@ class FixV32Reads(PanelReads):
         common = dict(self.OPTIONS, bridge_start=False, valve_only=True)
         data = bytes(ocm_patch.build(self.stock, version_build=0xF8, **common).data)
         self.assertEqual(hashlib.sha256(data).hexdigest()[:8], "26ed338b")     # v3.1 unchanged
+
+
+class NoDimmingStart(FixV32Start):
+    """E26 (0xFA) = Fix v3.2 + --no-panel-dimming: every E9, E11 and E10 test on
+    an image whose start-ups send 53 61 instead of 53 69 (the panel's dimming
+    off; seen on the Deck 2026-12-07: 61 makes brightness jumps instant)."""
+
+    WRCTRL = ocm_patch.WRCTRL_NO_DIMMING[1]
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        image = ocm_patch.Image(cls.stock)
+        cls.labels = ocm_patch.patch_panel_restart(image, True, True, True, None, True, True, True, True, True,
+                                                   True, True, True, reads=True, dimming=False)
+        cls.data = image.finish()
+
+
+@unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
+class NoDimming(unittest.TestCase):
+    OPTIONS = dict(panel_restart=True, fast_restart=True, native_brightness=True, advertise_oled=True,
+                   follow_panel_enable=True, bridge_start=True, advertise_hbr2=True, panel_reads=True)
+
+    @classmethod
+    def setUpClass(cls):
+        with open(STOCK, "rb") as f:
+            cls.stock = f.read()
+
+    def test_records_swap_only_the_53_parameter(self):
+        on = ocm_patch.wake_records(True, True, True, True)
+        off = ocm_patch.wake_records(True, True, True, True, dimming=False)
+        self.assertEqual([i for i, (x, y) in enumerate(zip(on, off)) if x != y], [on.index(ocm_patch.WRCTRL_R04)])
+        self.assertEqual(off[on.index(ocm_patch.WRCTRL_R04)], ocm_patch.WRCTRL_NO_DIMMING)
+        self.assertEqual(len(on), len(off))
+
+    def test_image_differs_only_in_the_53_bytes(self):
+        v32 = bytes(ocm_patch.build(self.stock, version_build=0xF9, **self.OPTIONS).data)
+        self.assertEqual(hashlib.sha256(v32).hexdigest()[:8], "c3dc0888")     # v3.2 unchanged
+        e26 = bytes(ocm_patch.build(self.stock, version_build=0xFA, panel_dimming=False, **self.OPTIONS).data)
+        record = lambda p: bytes([ocm_patch.GEN_HDR, 0x15, 0x53, p, 0])
+        self.assertEqual((v32.count(record(0x69)), v32.count(record(0x61))), (3, 0))
+        self.assertEqual((e26.count(record(0x69)), e26.count(record(0x61))), (0, 3))
+        differ = [i for i in range(len(v32)) if v32[i] != e26[i]]
+        self.assertEqual(len(differ), 8)               # build byte, 4 CRC bytes, three 53 parameters
+
+    def test_needs_the_bridge_start(self):
+        common = dict(self.OPTIONS, bridge_start=False, valve_only=True)
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, panel_dimming=False, **common)
 
 
 @unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")

@@ -131,6 +131,12 @@ class InfoText(unittest.TestCase):
             missing = {ch for ch in text.upper() if ch != " " and ch not in rs.FONT_ROWS}
             self.assertFalse(missing, text)
 
+    def test_warm_up_is_labelled_and_drawable(self):
+        items = self.items(hz=rs.WARM_UP_HZ, index=0, previous=None, off_on=False, note=None)
+        self.assertIn("WARM-UP, NOT COUNTED", [t for t, *_ in items])
+        for text, *_ in items:
+            self.assertFalse({ch for ch in text.upper() if ch != " " and ch not in rs.FONT_ROWS}, text)
+
     def test_fits_the_band_and_the_screen(self):
         left = rs.STRIP + 30
         for text, scale, _, sx, sy in self.items():
