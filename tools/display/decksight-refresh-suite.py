@@ -10,7 +10,7 @@
 Desktop mode, from a terminal. Like drm_modecycle.py it switches to a spare text
 console, takes the display itself and does Game Mode's full modesets with the
 installed DeckSight.lua timings. The desktop comes back at the end (and if the
-script dies). --panel-reads needs Fix v3.1 or later (bridge build 0xF8 or 0xF9).
+script dies). --panel-reads needs Fix v3.1 or later (bridge build 0xF8, 0xF9 or 0xFC).
 
 On the panel, for each rate:
   - colour bars (red, green, blue, white, grey): a cross-feed turns them

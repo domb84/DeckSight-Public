@@ -139,7 +139,7 @@ IDENTITY = (
     ("CHIP_ID_HIGH", 0x0196, 0x75, "ANX75xx: the family firmware picks the chip from OTP"),
     ("CHIP_ID_LOW", 0x0197, 0x80, "0x80 = ANX7580 (0x30 would be 7530, 0x33 7533)"),
     ("OCM_VERSION_MAJOR", 0x0198, None, "firmware version"),
-    ("OCM_BUILD_NUM", 0x0199, 0xF9, "0xF9 = Fix v3.2 (0xF8 = Fix v3.1, 0xEB = Fix v3)"),
+    ("OCM_BUILD_NUM", 0x0199, 0xFC, "0xFC = Fix v3.3 (0xF9 = Fix v3.2, 0xF8 = Fix v3.1, 0xEB = Fix v3)"),
     ("SW_PANEL_FRAME_RATE", 0x019D, 0x50, "EC panel table: 80"),
     ("MISC_NOTIFY_OCM0", 0x019E, 0xC0, "EC: MCU_LOAD_DONE + PANEL_INFO_SET_DONE"),
     ("MISC_NOTIFY_OCM1", 0x019F, 0x7B, "EC: DSI lanes at 123 % of the pixel rate"),

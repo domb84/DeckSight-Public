@@ -421,7 +421,8 @@ For **Fix v1**, also put DeckSight Brightness Control back before step 6 (see
   - if the panel is still asleep 0.5 seconds after the driver turned it on,
     wakes it again;
   - at boot, wake from suspend and Game Mode/Desktop Mode switches the bridge
-    loses power, and the EC starts the panel as before;
+    loses power. At the first video start after that, it drops the EC's stock
+    panel start-up and starts the panel itself, the same way (since v3.2);
   - lets the driver use the AMD brightness registers (DPCD `0x300`-`0x33F`),
     tells it that this is an OLED with brightness control, and turns the
     driver's level into the panel's brightness command within the old
@@ -444,10 +445,9 @@ exactly the stock v1.06.04 image.
 - 90 Hz is about the limit at 1080 x 1920. The bridge handles about 200 million
   pixels a second, and 90 Hz with the script's short blanking uses 199.6
   million. Higher rates would need bridge changes that haven't been made.
-- If the panel's EC start-up at boot, wake or a Game Mode/Desktop Mode switch
-  ever shows the colour fault, Fix v3 won't correct it (Fix v2 would). It
-  hasn't been seen in testing. A refresh-rate change or sleep and wake clears
-  it.
+- The bridge starts the panel once and doesn't repair a bad start with a
+  second one (Fix v2 did). No bad start has been seen since v3.2; if one ever
+  shows, a refresh-rate change or sleep and wake clears it.
 - Brightness levels are estimates because the panel's light output hasn't been
   measured. At boot and wake, the screen may briefly be brighter before your
   setting is applied.

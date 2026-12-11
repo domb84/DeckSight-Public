@@ -51,7 +51,7 @@ on that page.
 | 1 | TE | Tearing effect | out |
 | 2 | VPP | No connection (BOE VCOM OTP only) | - |
 | 3 | TP_RST | Touch reset, 1.8 V | in |
-| 4 | TP_INT | Touch interrupt, 1.8 V | out |
+| 4 | TP_INT | Touch interrupt, 1.8 V | out (the sheet says I; see below) |
 | 5 | TP_I2C_SDA | Touch I2C data, 1.8 V | I/O |
 | 6 | TP_I2C_SCL | Touch I2C clock, 1.8 V | I/O |
 | 7 | GND | | P |
@@ -72,6 +72,17 @@ on that page.
 
 (Direction is from the panel's side. The stock BOE LCD also has a separate
 9-pin touch connector and a 4-pin backlight connector.)
+
+Pin 4: BOE's sheet marks TP_INT as an input (I), but in the same column TE
+and LCD_PWM are outputs and LCM_RST is an input, i.e. the panel's side, so
+an input would mean the host drives the touch interrupt. On the Deck (checked
+2026-12-11) the touch controller is a FocalTech FTS3528 (HID over I2C,
+`i2c-1`, ACPI `\_SB_.I2CB.TPNL`, USB-style ID `2808:1015`), and its interrupt
+arrives at the APU on AMD GPIO 68 (`/proc/interrupts`: `amd_gpio 68
+FTS3528:00`, 2280 interrupts since boot). So the touch chip drives the line
+and "out" is right; the sheet's "I" is most likely an error. Not checked:
+whether the Deck routes TP_INT through this connector at all, since the
+stock panel also has a 9-pin touch connector.
 
 ### 2.2 The OLED module's connector
 

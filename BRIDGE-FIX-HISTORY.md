@@ -205,13 +205,35 @@ With the faster link, the next limit is the bridge's pixel clock, at about
 90 Hz into 199.6 MHz, and 40 of 40 refresh changes at 40-90 Hz were good.
 `0xEB` and the 40-90 Hz Game Mode script were released together as Fix v3.
 
+## 8. Fix v3.1 to v3.3: reads, wakes and instant brightness
+
+- **Fix v3.1 (`0xF8`)** added a panel reader: the panel's documented status
+  and ID registers can be read without a test build. Reading inside the wake
+  brought the colour fault back (`0xF7`), so v3.1 reads while the panel is
+  still asleep. It confirmed the panel's driver chip is an ICNA3512.
+- **Fix v3.2 (`0xF9`)** fixed wakes from sleep. The bridge is off during
+  sleep, and the EC's stock start-up then ran the panel; about 2 wakes in 4 on
+  v3.1 had the fault. This is `0xEA`'s idea from above: at the first video
+  start after a power-up, the bridge drops the EC's start-up and does its
+  own. 20 of 20 wakes were good, and the picture is back about 0.3 s after a
+  wake.
+- **Fix v3.3 (`0xFC`)** turns off the panel's own dimming. The start-up sent
+  `53 69`, and bit 3 makes the panel fade slowly to each new level, so HDR
+  highlights and brightness changes lagged the picture. With `53 61` changes
+  are instant. The firmware also serves its name (`DeckSight Fix v3.3`) at
+  DPCD `0x380`, so the tools show a name instead of a build byte. A feature
+  test (`decksight-refresh-suite.py --feature-test`) checks the dimming, the
+  light sensor, and SDR against HDR. Steam's adaptive brightness works too,
+  once the setting is turned off and on. v3.3 is the reference build: later
+  builds are compared against it.
+
 ## What's next
 
-- **720p:** the panel may be able to scale a 1280 x 720 picture itself. That
-  would need far fewer pixels per frame, so higher refresh rates might fit
-  under the bridge's limit.
+- **720p:** the panel can be told to scale, but every 720p input or panel
+  scaling setting tried so far gave a black screen. Parked.
 - **Compression (DSC)** between the bridge and the panel, which would also be
-  needed for 120 Hz and above at full resolution.
+  needed for 120 Hz and above at full resolution. The first test build
+  (`0xFB`, branch `dsc-e27`) gave a black screen. Parked.
 
 Fix v2 repairs the colour fault but doesn't prevent it. In all three changes in
 the `0xE2` recording, the panel signal turned off about 0.1-0.15 seconds
