@@ -4,6 +4,8 @@
   sudo python3 tools/display/decksight-refresh-suite.py            # 30 switches, 8 s each (~6 min)
   sudo python3 tools/display/decksight-refresh-suite.py --quick    # 10 switches, 5 s each (~1.5 min)
   sudo python3 tools/display/decksight-refresh-suite.py --wake-test 20   # separate: 20 sleeps and wakes
+  sudo python3 tools/display/decksight-refresh-suite.py --feature-test   # separate: dimming, sensor, HDR
+  sudo python3 tools/display/decksight-refresh-suite.py --adaptive-test  # separate: Steam's adaptive brightness
 
 Desktop mode, from a terminal. Like drm_modecycle.py it switches to a spare text
 console, takes the display itself and does Game Mode's full modesets with the
@@ -68,6 +70,7 @@ import zlib
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import decksight_features as features  # noqa: E402
 
 # Panel reads (Fix v3.1). 52h and the IDs aren't useful here; 8F is the error-flag register.
 READS = ((0x05, 1), (0x0A, 1), (0x0E, 1), (0x0F, 1), (0x8F, 1), (0x54, 1))
@@ -314,7 +317,7 @@ def info_items(hz, index, total, previous, off_on, clock_khz, timings, build, re
 # FINISHED (display off, 45 ticks, sleep in, 107 ticks, command mode); the wake
 # counter just BEFORE the wake table runs (160 ticks of waits, display on near
 # the end). 1 bridge tick = 1.13 ms (measured).
-TIMING_BUILDS = ("0xe9", "0xeb", "0xf8", "0xf9", "0xfa")
+TIMING_BUILDS = ("0xe9", "0xeb", "0xf8", "0xf9", "0xfa", "0xfc")
 TICK_S = 0.00113
 SLEEP_TAIL_S = (45 + 107) * TICK_S + 0.005      # display off -> sleep counter
 WAKE_TABLE_S = 160 * TICK_S + 0.005             # wake counter -> display on
@@ -396,7 +399,7 @@ def switch_timing(samples, t_start, t_mode, t_mode_done):
     return out
 
 
-START_BUILDS = ("0xea", "0xf9", "0xfa")         # E10 / Fix v3.2: the bridge starts the panel at power-up
+START_BUILDS = ("0xea", "0xf9", "0xfa", "0xfc")  # E10 / Fix v3.2: the bridge starts the panel at power-up
 
 
 def wake_start_up(samples, t_return, build):
@@ -1278,8 +1281,26 @@ def main():
                          "controller or keyboard. No rate switches")
     ap.add_argument("--wake-settle", type=float, default=3.0,
                     help="with --wake-test: seconds after each wake before the checks (default 3)")
+    ap.add_argument("--feature-test", nargs="*", metavar="TEST", choices=features.TESTS,
+                    help="a SEPARATE test of a release's features: " + ", ".join(features.TESTS)
+                         + " (default all). See tools/display/decksight_features.py")
+    ap.add_argument("--adaptive-test", action="store_true",
+                    help="a SEPARATE test: start a background log, then test Steam's adaptive brightness "
+                         "in Game Mode; read it back with --adaptive-report")
+    ap.add_argument("--adaptive-report", nargs="?", const="", metavar="LOG",
+                    help="results of the last --adaptive-test (or of LOG)")
+    ap.add_argument("--minutes", type=int, default=10, help="with --adaptive-test: how long to log (default 10)")
+    ap.add_argument("--adaptive-log", help=argparse.SUPPRESS)          # the background logger itself
     ap.add_argument("--dry-run", action="store_true", help="show the plan only")
     a = ap.parse_args()
+    if a.adaptive_log:
+        return features.adaptive_log(a.adaptive_log, a.minutes)
+    if a.adaptive_test:
+        return features.adaptive_start(sys.modules[__name__], a.minutes)
+    if a.adaptive_report is not None:
+        return features.adaptive_report(sys.modules[__name__], a.adaptive_report or None)
+    if a.feature_test is not None:
+        return features.feature_test(sys.modules[__name__], a)
     if a.wake_test is not None:
         if a.wake_test < 1 or a.sleep_seconds < 3 or a.wake_settle < 0:
             ap.error("--wake-test needs N >= 1, --sleep-seconds >= 3")

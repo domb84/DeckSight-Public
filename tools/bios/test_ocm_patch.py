@@ -3006,6 +3006,57 @@ class NoDimming(unittest.TestCase):
 
 
 @unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
+class FirmwareName(unittest.TestCase):
+    """--name (E28 on): the firmware's name at DPCD 0x380-0x39F (zone 6), copied at
+    power-up from a db block that the tools can also find in an image file."""
+
+    OPTIONS = dict(NoDimming.OPTIONS, panel_dimming=False)
+    NAME = "DeckSight Fix v3.3"
+
+    @classmethod
+    def setUpClass(cls):
+        with open(STOCK, "rb") as f:
+            cls.stock = f.read()
+        cls.data = bytes(ocm_patch.build(cls.stock, version_build=0xFC, name=cls.NAME, **cls.OPTIONS).data)
+
+    def start_up(self, data):
+        cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = bytearray(b"\xa5" * 0x10000)
+        cpu.call(data[ocm_patch.INIT_CALL + 1] << 8 | data[ocm_patch.INIT_CALL + 2], 10_000)
+        return cpu.xdata
+
+    def test_start_up_serves_the_name_in_zone_6(self):
+        x = self.start_up(self.data)
+        self.assertEqual((x[0x31B0], x[0x31B4]), (0x380 >> 5, 0))
+        self.assertEqual(bytes(x[0x1380:0x13A0]), self.NAME.encode().ljust(32, b"\0"))
+        self.assertEqual(x[0x13A0], 0xA5)                       # nothing past the 32 bytes
+
+    def test_rest_of_the_start_up_unchanged(self):
+        """Everything E26's start-up writes is written the same with the name."""
+        named, plain = self.start_up(self.data), self.start_up(
+            bytes(ocm_patch.build(self.stock, version_build=0xFA, **self.OPTIONS).data))
+        differ = [a for a in range(0x10000) if named[a] != plain[a]]
+        self.assertEqual(differ, list(range(0x1380, 0x13A0)) + [0x31B0, 0x31B4])
+
+    def test_name_found_in_the_image(self):
+        self.assertEqual(ocm_patch.image_name(self.data), self.NAME)
+        self.assertEqual(self.data[0x102], 0xFC)
+        e26 = bytes(ocm_patch.build(self.stock, version_build=0xFA, **self.OPTIONS).data)
+        self.assertEqual(hashlib.sha256(e26).hexdigest()[:8], "3426fa71")     # E26 unchanged
+        self.assertIsNone(ocm_patch.image_name(e26))
+        self.assertIsNone(ocm_patch.image_name(self.stock))
+
+    def test_bad_names_refused(self):
+        for name in ("Fix v3.3", "DeckSight " + "x" * 22, "DeckSight \u00e9", "DeckSight \n"):
+            with self.assertRaises(ocm_patch.PatchError):
+                ocm_patch.build(self.stock, name=name, **self.OPTIONS)
+        ocm_patch.build(self.stock, name="DeckSight " + "x" * 21, **self.OPTIONS)        # 31: fits
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, name=self.NAME, panel_restart=True)          # no brightness start-up
+
+
+@unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
 class DphyExperiments(unittest.TestCase):
     """--stop-wait / --clock-noncontinuous: run the real DSI set-up (0x0103)
     and DSI reset (0x2AF3) on the emulator and check what they write."""

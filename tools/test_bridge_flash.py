@@ -289,7 +289,15 @@ class InstallV3(unittest.TestCase):
     def test_repository_image_is_fix_v3(self):
         image, _ = tool.fix_v3_image()
         self.assertEqual(tool.sha256(image), tool.FIX_V3_SHA256)
-        self.assertEqual(image[0x102], tool.V32_BUILD)
+        self.assertEqual(image[0x102], tool.V33_BUILD)
+
+    def test_fallback_images(self):
+        for name, sha, build in (("decksight-fix-v3.2.bin", "c3dc08888d1131b2cf4563fb6ecd9aa3313b64da9f1e8d3312c41a0201f93448", 0xF9),
+                                 ("decksight-fix-v3.1.bin", "26ed338b3ea2eda93332d9f8b80e0f5ab2cde71c64d893d3782b132092918a6a", 0xF8),
+                                 ("decksight-fix-v3.bin", "198f13183f2cdb9c84331cf9dc4c5f156d96a58a5c97d1687a2809b4b74d2a8f", 0xEB)):
+            image = tool.read_file(os.path.join(tool.REPO, "firmware", name))
+            self.assertEqual((tool.sha256(image), image[0x102]), (sha, build), name)
+            self.assertEqual(tool.check_image(image), [], name)
 
     def test_build_gives_the_same_bytes(self):
         if not os.path.exists(IMAGES["stock"]):

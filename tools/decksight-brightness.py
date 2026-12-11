@@ -35,14 +35,16 @@ import time
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import decksight_version  # noqa: E402
 
 SINK_CAP, LEVEL, CONTROL, ENABLE = 0x317, 0x320, 0x32E, 0x32F
 OLED_BIT = 0x10
 DPCD_PAGE = 0x13                    # bridge page for DPCD 0x300-0x3FF
 MIN_MILLINITS, MAX_MILLINITS = 1000, 496_000
-MANUAL_BUILD, NATIVE_BUILDS = 0xE1, (0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF8, 0xF9, 0xFA)
+MANUAL_BUILD, NATIVE_BUILDS = 0xE1, (0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF8, 0xF9, 0xFA, 0xFC)
 WAKE_BUILD, PROPER_BUILD, VALVE_BUILD, ONLY_BUILD, START_BUILD, WAKE_ORDER = 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0x332
-V32_BUILDS = (0xF9, 0xFA)            # Fix v3.2 (E25); 0xFA = E26, the same with the panel's dimming off
+V32_BUILDS = (0xF9, 0xFA, 0xFC)      # Fix v3.2 (E25); 0xFA = E26, the same with the panel's dimming off; 0xFC = Fix v3.3
 HBR2_BUILD, READS_BUILD, PROBE_BUILDS = 0xEB, 0xF8, (0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6)   # E9 + eDP link advertised as 2 x 5.4 Gbps; E12-E22 = that + probe      # E6: 0x332 order (0 A, 1 B), 0x333 asleep, 0x334-0x336 counters
 # Floating DPCD zones, bridge page 0x31: (low, high) registers for zones 0-3.
 # Each value is DPCD address >> 5 (a 32-byte block). Only zones 2 and 3 are
@@ -122,8 +124,11 @@ def set_order(aux, mailbox, order, out=print):
 
 
 def status(aux, mailbox, out=print):
-    out(f"bridge firmware build byte = {mailbox.read8(0x01, 0x99):#04x}"
-        "  (0xde Fix v1, 0xe1 brightness test, 0xe2 native brightness, 0xe3 Fix v2, 0xe4 2.2-curve test, 0xe5 early sleep test, 0xe6 wake order test, 0xe7 proper wake test, 0xe8 Valve design test, 0xe9 Valve-only (reference), 0xea bridge start-up test, 0xeb E9 + 5.4 Gbps link (Fix v3), 0xec/0xed Fix v3 + panel probe E12/E13, 0xef E15 upscaler test, 0xf0 E16 DSC test (drops the link), 0xf1 E17 DSC test, 0xf2 E18 DSC test, 0xf3 E19 DSC test, 0xf4 E20 DSC test (burst), 0xf5 E21 DSC + colour-bar test, 0xf6 E22 DSC timing test, 0xf8 Fix v3.1, 0xf9 Fix v3.2: v3.1 + bridge start-up, 0xfa E26 = v3.2 with the panel's dimming off)")
+    build, name = decksight_version.read_live(mailbox)
+    out(f"bridge firmware: {decksight_version.describe(build, name)}")
+    if name:                             # the host's view of it too (DPCD 0x380, zone 6)
+        seen = decksight_version.parse_name(aux.read(decksight_version.NAME_DPCD, decksight_version.NAME_SIZE))
+        out(f"  name over AUX  0x380  {seen!r}  ({'same' if seen == name else 'DIFFERENT'})")
     out(f"switch 0x01:0xB9 = {mailbox.read8(0x01, 0xB9):#04x}  (0x00 all on, 0xd1 fix off, 0xd2 brightness off)")
     out(f"AUX device {aux.path}")
     same = True

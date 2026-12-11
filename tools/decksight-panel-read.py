@@ -31,7 +31,7 @@ import sys
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD = 0xF8
-BUILDS = (0xF8, 0xF9, 0xFA)             # Fix v3.1 (E24); Fix v3.2 (E25) and E26 have the same reader
+BUILDS = (0xF8, 0xF9, 0xFA, 0xFC)       # Fix v3.1 (E24); Fix v3.2 (E25), E26 and Fix v3.3 have the same reader
 REQUEST, STATUS = 0x33E, 0x33F          # DPCD (zone 3, AUX)
 LIST = 0x360                            # DPCD 0x360-0x36F: (command, length) x 8, length 0 ends
 PAGE = 0x13                             # the same RAM through the bridge mailbox: page 0x13

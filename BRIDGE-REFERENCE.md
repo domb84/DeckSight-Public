@@ -185,7 +185,7 @@ The OCM sees the chip's registers in its XDATA space as `page:offset`
 | `0x22:F0` | `ADDR_MAIN_LINK_STATUS_0` | bit 1 `VIDEO_MN_READY_INT` ("re-ca": recalculate, DSI reset, EC bit 2), bit 0 `VIDEO_UNMUTE_INT` (EC bit 4) | HDR, FW |
 | `0x30:28` | `ADDR_SYSTEM_CTRL_0` | HPD force (section 2) | HDR, EC |
 | `0x31:40` | `ADDR_HDCP2_CTRL` | bit 5 `HDCP2_FW_EN`, bit 6 `HDCP_VERSION` (firmware prints "H1.4"/"H2.2") | HDR, FW |
-| `0x31:80-BC` | `ADDR_FLOATING_DPCD_ZONE_n` | Maps 32-byte DPCD blocks into RAM: value = DPCD address >> 5. Stock sets zones 0-1; our builds also map `0x300`/`0x320` (brightness) and `0x340`/`0x360` (probe results) | HDR, HW |
+| `0x31:80-BC` | `ADDR_FLOATING_DPCD_ZONE_n` | Maps 32-byte DPCD blocks into RAM: value = DPCD address >> 5. Stock sets zones 0-1; our builds also map `0x300`/`0x320` (brightness), `0x340`/`0x360` (probe results) and, from Fix v3.3, `0x380` (the firmware's name, zone 6) | HDR, HW |
 | `0x33:20-40` | `ADDR_DPIP_INTR` / mask | bit 2 `LINK_TRAINING_FAIL_INTR` (firmware prints "LTF", EC bit `0x91` bit 4), bit 3 align unlock, bit 0 video format change | HDR, FW |
 | `0x60:10-1C` | `ADDR_ACT_PIX`, `ADDR_ACT_LINE` | Measured input active pixels and lines. Read once (same log): 1080 x 1920, matching the mode | HDR, HW |
 | `0x60:40` | `ADDR_VID_STABLE_DET` | bit 2 `VID_STRM_STABLE_STATUS` | HDR |
@@ -323,6 +323,7 @@ GPC6 → `16` idle. Mailbox `0x0BA4` works only in `16`/`19`.
 | `0x270` | `TEST_SINK`; bit 7 raises EC events | FW |
 | `0x300-0x33F` | Our firmware's use: brightness `0x317` (`0x13` = OLED, AUX brightness), `0x320-0x325` level/transition, `0x32E` apply, `0x32F` panel enable (driver), `0x330-0x33F` our status counters and probe | HW (needs zones 2-3) |
 | `0x340-0x37F` | Probe results (zones 4-5) | HW |
+| `0x380-0x39F` | Fix v3.3 on: the firmware's name, ASCII, NUL-padded (`DeckSight Fix v3.3`), copied at power-up (zone 6). Read by `tools/decksight_version.py` | emulated |
 | `0x52D` | ISP (flash over AUX) control | FW |
 | `0x600` | `SET_POWER`: 1 = D0, 2/5 = D3 (power-down) | FW, HW |
 | `0x2200` | Extended capability `14 19 c4 c1` (ignored by the driver) | HW |

@@ -1,6 +1,6 @@
-# DeckSight colour, brightness and 90 Hz fix: Fix v3.2
+# DeckSight colour, brightness and 90 Hz fix: Fix v3.3
 
-Fix v3.2 is new firmware for the display bridge chip in your Steam Deck, plus an
+Fix v3.3 is new firmware for the display bridge chip in your Steam Deck, plus an
 updated Game Mode script. It:
 
 - **Fixes the green/colour cast and static** by starting the OLED panel the way
@@ -26,6 +26,13 @@ updated Game Mode script. It:
   same proven way it does for refresh-rate changes. The picture takes about
   0.3 s to come back after a wake. Refresh-rate changes are the same as in
   v3.1.
+- **New in v3.3: instant brightness changes.** The panel's own dimming (a slow
+  fade between levels) is turned off, so brightness, HDR highlights and
+  Steam's adaptive brightness change at once instead of lagging behind the
+  picture.
+- **New in v3.3: the firmware has its name built in.** `sudo python3
+  tools/decksight-brightness.py status` shows `bridge firmware: DeckSight Fix
+  v3.3 (build 0xfc)` instead of only a hex code.
 
 It doesn't change the BIOS.
 
@@ -52,6 +59,15 @@ All testing was on **one Deck**. This is a community fix with no warranty.
   refresh changes at 40-90 Hz were good, and so were Game Mode to Desktop
   Mode switches. If anything looks wrong, go back to Fix v3.1
   (`firmware/decksight-fix-v3.1.bin`, same steps).
+- **Fix v3.3 (`0xFC`, the reference build):** Fix v3.2 with the panel's
+  dimming off and the name. The feature test
+  (`tools/display/decksight-refresh-suite.py --feature-test`) passed: the
+  panel reads back dimming off, brightness jumps were instant, the bridge
+  followed every brightness change from the light-sensor test, and HDR
+  highlights got brighter (KDE's EDR 2.07x). Steam's adaptive brightness
+  followed the light in Game Mode (the bridge followed 200 of 208 changes).
+  Then plenty of everyday use with no problems. If anything looks wrong, go
+  back to Fix v3.2 (`firmware/decksight-fix-v3.2.bin`, same steps).
 - **The faster link** ran for 10 minutes with video playing, with 0 errors.
 - **90 Hz in Game Mode:** a frame-timing test (`tools/display/decksight-ball.py`)
   ran at a steady 90 Hz with no missed frames.
@@ -72,7 +88,7 @@ support. It's been tested on Valve's 7.2.7 kernel.
 - In Desktop Mode, open Konsole. You need this repository and your `sudo`
   password. If the repository is somewhere else, change the path in step 1.
 
-## Install Fix v3.2
+## Install Fix v3.3
 
 **One command** (about 10 minutes):
 
@@ -87,8 +103,8 @@ It shows what it will do and asks you to type `FLASH`. Then it:
    (`decksight-panel`) and `brightness-wrangler`, if they're installed;
 2. reads the bridge firmware and saves a copy in `~/decksight-bridge/` (on the
    stock firmware this is your stock backup: copy it to another device and
-   keep it safe), then flashes `firmware/decksight-fix-v3.2.bin`. The image's
-   SHA-256 is checked first. If the bridge already has Fix v3.2, it isn't
+   keep it safe), then flashes `firmware/decksight-fix-v3.3.bin`. The image's
+   SHA-256 is checked first. If the bridge already has Fix v3.3, it isn't
    written again;
 3. installs the 40-90 Hz Game Mode script. Your current
    `~/.config/gamescope/scripts/DeckSight.lua` is kept as
@@ -120,7 +136,7 @@ These are the same steps the command does. Fix v2 and v1 use them too.
 
 > **Already using Fix v1, v2 or another custom image?** Skip step 2. In step 3,
 > set `BACKUP` to your original stock backup instead of using the `ls` line.
-> Or skip step 3 and flash `firmware/decksight-fix-v3.2.bin` in step 4.
+> Or skip step 3 and flash `firmware/decksight-fix-v3.3.bin` in step 4.
 
 **1. Go to the repository and remove the old services.**
 
@@ -152,31 +168,32 @@ sudo python3 tools/decksight-bridge-flash.py dump
 It should say `version header 01 06 04` and `valid`. If not, **stop**. Copy the
 backup from `~/decksight-bridge/` to another device and keep it safe.
 
-**3. Build Fix v3.2 from your backup.**
+**3. Build Fix v3.3 from your backup.**
 
 ```
 BACKUP=$(ls -t ~/decksight-bridge/bridge-flash-01000-09000-2*.bin | head -1)
-python3 tools/bios/ocm_patch.py "$BACKUP" ~/decksight-bridge/decksight-fix-v3.2.bin \
-    --version-build 0xF9 --panel-restart --fast-restart \
+python3 tools/bios/ocm_patch.py "$BACKUP" ~/decksight-bridge/decksight-fix-v3.3.bin \
+    --version-build 0xFC --panel-restart --fast-restart \
     --native-brightness --advertise-oled --follow-panel-enable \
-    --bridge-start --advertise-hbr2 --panel-probe --panel-reads
+    --bridge-start --advertise-hbr2 --panel-probe --panel-reads \
+    --no-panel-dimming --name "DeckSight Fix v3.3"
 ```
 
 The SHA-256 must be exactly:
 
 ```
-c3dc08888d1131b2cf4563fb6ecd9aa3313b64da9f1e8d3312c41a0201f93448
+bddff5b083c2cf97ee5ca0a99b70e0b4494900f9ca4b5668cb0f2a71e8635bb8
 ```
 
 If it's different or you see an error, **stop and don't flash**. `is not the
 stock v1.06.04 image` means you didn't use a supported stock backup.
 
-`firmware/decksight-fix-v3.2.bin` in the repository is this same file.
+`firmware/decksight-fix-v3.3.bin` in the repository is this same file.
 
 **4. Flash it** (about 8 minutes, including another backup).
 
 ```
-sudo python3 tools/decksight-bridge-flash.py write ~/decksight-bridge/decksight-fix-v3.2.bin
+sudo python3 tools/decksight-bridge-flash.py write ~/decksight-bridge/decksight-fix-v3.3.bin
 ```
 
 Type `FLASH` when asked. The screen may freeze or go dark. **Don't turn off the
@@ -213,7 +230,8 @@ sudo python3 tools/decksight-brightness.py status
 
 You should see:
 
-- `0x01:0x99 = 0xf9` (`0xf8` on Fix v3.1, `0xeb` on Fix v3), and `f2` at the end of the ready bytes
+- `bridge firmware: DeckSight Fix v3.3 (build 0xfc)` at the top of `status`
+- `0x01:0x99 = 0xfc` (`0xf9` on Fix v3.2, `0xf8` on Fix v3.1, `0xeb` on Fix v3), and `f2` at the end of the ready bytes
 - capabilities (`0x317`) is `13`
 - **`max_brightness 496000`** (it was 65535). If it's still 65535, the driver
   isn't using native brightness. See [Going back](#going-back).
@@ -231,6 +249,15 @@ Now check these:
 3. The picture comes back when you switch between Game Mode and Desktop Mode,
    and after sleep.
 
+**Optional feature test** (Desktop Mode, about 3 minutes; it takes over the
+screen and shows its buttons): `sudo python3
+tools/display/decksight-refresh-suite.py --feature-test` checks the dimming,
+the light sensor and brightness, and SDR against HDR.
+
+**Steam's adaptive brightness** works with Fix v3.3. If it's switched on but
+the brightness never follows the room, turn it off and back on in Steam's
+Settings > Display and move the brightness slider once.
+
 **Optional 90 Hz test:** in Desktop Mode, open Steam, choose Games > Add a
 Non-Steam Game to My Library > Browse, and pick
 `tools/display/decksight-ball.py` (set the file type to all files). Start it in
@@ -240,18 +267,25 @@ saved in `~/decksight-dsc/`.
 
 ## Use an older version
 
+**Fix v3.2** (`0xF9`) is v3.3 with the panel's slow dimming left on and no
+name. Flash `firmware/decksight-fix-v3.2.bin` in step 4 (SHA-256
+`c3dc08888d1131b2cf4563fb6ecd9aa3313b64da9f1e8d3312c41a0201f93448`; build it
+with step 3's command without `--no-panel-dimming --name ...` and with
+`--version-build 0xF9`).
+
 **Fix v3.1** (`0xF8`) is v3.2 without the bridge's own start-up after a
 power-up, so the colour fault can come back after sleep. Flash
 `firmware/decksight-fix-v3.1.bin` in step 4 (SHA-256
 `26ed338b3ea2eda93332d9f8b80e0f5ab2cde71c64d893d3782b132092918a6a`; build it
-with step 3's command with `--valve-only` instead of `--bridge-start` and
-with `--version-build 0xF8`).
+with step 3's command with `--valve-only` instead of `--bridge-start`,
+without `--no-panel-dimming --name ...`, and with `--version-build 0xF8`).
 
 **Fix v3** (`0xEB`) is v3.1 without the panel reader. Flash
 `firmware/decksight-fix-v3.bin` in step 4 (SHA-256
 `198f13183f2cdb9c84331cf9dc4c5f156d96a58a5c97d1687a2809b4b74d2a8f`; build it
 with step 3's command with `--valve-only` instead of `--bridge-start`,
-without `--panel-probe --panel-reads`, and with `--version-build 0xEB`).
+without `--panel-probe --panel-reads --no-panel-dimming --name ...`, and with
+`--version-build 0xEB`).
 Everything else is the same.
 
 **Fix v2** has native brightness too, but it corrects the colour fault with a
@@ -395,7 +429,10 @@ For **Fix v1**, also put DeckSight Brightness Control back before step 6 (see
   - tells the driver the link can run at 2 lanes x 5.4 Gbps. The EC writes
     2.7 Gbps at each bridge power-up, and the bridge puts 5.4 back within
     about a millisecond, before the driver reads it;
-  - reports version **1.6.EB** (stock is 1.6.04), and keeps status counters
+  - turns off the panel's own dimming (the `53` command sends `61` instead
+    of `69`), so brightness changes are instant;
+  - serves its name, `DeckSight Fix v3.3`, at DPCD `0x380`;
+  - reports version **1.6.FC** (stock is 1.6.04), and keeps status counters
     you can read with `tools/decksight-brightness.py status`.
 
 The stock firmware image isn't distributed here: you build the new image from

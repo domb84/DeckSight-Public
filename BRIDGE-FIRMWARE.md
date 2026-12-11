@@ -2,10 +2,11 @@
 
 Static reverse engineering of the stock LCD BIOS (F7A0133), DeckSight r04, the
 OLED Deck's BIOS (Galileo F7G0112) and their EC firmware, followed by the
-hardware test log. **The current release is Fix v3
-(`0xEB` = the `0xE9` design + 2 x 5.4 Gbps eDP, with the 40-90 Hz
-`Gamescope/DeckSight.lua`); Fix v2 (`0xE3`) and Fix v1 (fix4, `0xDE`) are the
-fallbacks**: see
+hardware test log. **The current release and reference build is Fix v3.3
+(`0xFC` = E28: Fix v3.2 with the panel's dimming off and its name at DPCD
+`0x380`; Fix v3.2 is `0xF9`, Fix v3 `0xEB` = the `0xE9` design + 2 x 5.4 Gbps
+eDP, with the 40-90 Hz `Gamescope/DeckSight.lua`); Fix v3.2, v3.1, v3, v2
+(`0xE3`) and v1 (fix4, `0xDE`) are the fallbacks**: see
 [BRIDGE-FIX.md](BRIDGE-FIX.md) to flash it and
 [BRIDGE-FIX-HISTORY.md](BRIDGE-FIX-HISTORY.md) for a summary. Sections say what
 was tested on hardware; the early feasibility sections are static analysis. Addresses are in the files named; helper scripts live
@@ -748,7 +749,8 @@ more switches and sleep/wakes are still to do.
 A second run (`-n 100 --settle 0.5 --cleared`) was also all good: 140 of 140
 in total, which would happen by luck at r04's rate only about 1 time in 1,100.
 Game/Desktop switches were all good as well. **E9 is the reference build** from
-here on; later builds are compared against it.
+here on; later builds are compared against it. (Superseded 2026-12-11: the
+reference build is now Fix v3.3, `0xFC`, which keeps E9's design.)
 
 If the EC start-up path ever faults on E9, see E10 below (built, then
 dropped): the bridge owns the start-up as on Galileo.
@@ -2048,7 +2050,7 @@ Game Mode / Desktop Mode switches: good. **Released as Fix v3.2**
 byte-for-byte from the stock backup with `ocm_patch.py ... --bridge-start`);
 `install-v3` installs it, v3.1 and v3 stay as fallbacks.
 
-## E26 = Fix v3.2 with the panel's dimming off (`0xFA`, 2026-12-07, emulator-tested, not flashed)
+## E26 = Fix v3.2 with the panel's dimming off (`0xFA`, 2026-12-07; shipped inside Fix v3.3)
 
 r04's start-up sends `53 69`. The datasheet gives `53` bit 3 as dimming. On
 the Deck (Fix v3.2, no firmware change): brightness jumps through sysfs
@@ -2071,6 +2073,66 @@ Image `~/decksight-bridge/ocm-v1.06.FA-v3.2-no-dimming.bin`, SHA-256
 build command plus `--no-panel-dimming --version-build 0xFA`. Tests:
 `NoDimmingStart` reruns every E9/E11/E10 test on it (the start-up's packets
 are v2's with `53 61`); `NoDimming` checks the swap and that v3.2 is unchanged.
+
+## E28 = Fix v3.3: E26 with its name built in (`0xFC`, released 2026-12-11, the reference build)
+
+**Released as Fix v3.3 and made the reference build** after the feature test
+(all pass), Steam adaptive brightness (pass) and plenty of everyday use on the
+Deck with no problems. `firmware/decksight-fix-v3.3.bin` (SHA-256
+`bddff5b0...`) rebuilt byte-for-byte from the stock image and identical to the
+flashed E28 image; `install-v3` installs it, v3.2/v3.1/v3 stay as fallbacks.
+
+Until now the tools could only show a build byte (`0xf9`) and a table to look
+it up. `ocm_patch.py --name "DeckSight Fix v3.3"` (needs
+`--native-brightness`) adds 32 bytes to the image: the name, ASCII,
+NUL-padded, in a `db` block. At power-up (the same start-up code that opens
+the brightness registers) the bridge maps floating zone 6 to DPCD
+`0x380`-`0x39F` and copies the name there. Stock maps only zones 0-1 and our
+builds 2-5, so the block was unused. The copy reads the `db` block with
+`movc a, @a+pc`, so it changes no register other than A, DPTR and R7, which
+the start-up already uses.
+
+The tools read the name through the mailbox (page `0x13` = DPCD
+`0x300`-`0x3FF`); `status` also reads it over AUX, to show the host sees it.
+For an image file, the tools look for the same block (`DeckSight ` followed by
+printable text and NUL padding to 32 bytes). Older builds have no name, so the
+tools fall back to a table of build bytes (`tools/decksight_version.py`).
+
+Nothing else changes: E28 differs from E26 only inside the start-up block
+(`0x4EEF`-`0x4FDB`), plus the build byte and CRC. Image
+`~/decksight-bridge/ocm-v1.06.FC-v3.3-named.bin`, SHA-256
+`bddff5b083c2cf97ee5ca0a99b70e0b4494900f9ca4b5668cb0f2a71e8635bb8`, E26's build
+command plus `--name "DeckSight Fix v3.3" --version-build 0xFC`. Tests:
+`FirmwareName` (the start-up serves the name in zone 6 and changes nothing
+else it writes, the name is found in the image, E26 is unchanged, bad names are
+refused) and `tools/test_features.py` (the tools' side).
+
+To check on the Deck, after flashing and a full power-off:
+
+1. `sudo python3 tools/decksight-brightness.py status`: the first line should
+   read `bridge firmware: DeckSight Fix v3.3 (build 0xfc)`, and the AUX row
+   should show the same name.
+2. `sudo python3 tools/display/decksight-refresh-suite.py --feature-test`:
+   dimming (the panel reads `54` = `61`, and brightness jumps are instant),
+   the light sensor, the SDR/HDR comparison on the console, and KDE's EDR on
+   the desktop.
+3. `sudo python3 tools/display/decksight-refresh-suite.py --adaptive-test`,
+   then in Game Mode turn Adaptive brightness **off and back on** and move the
+   slider once, and cover the sensor; back in Desktop Mode, `--adaptive-report`.
+
+Steam's adaptive brightness (2026-12-11): it works on DeckSight. Steam reads
+the sensor itself (`in_illuminance_input`) and writes the kernel's backlight
+value; the bridge follows (200/208 changes). Two runs failed first because the
+setting was on but idle until toggled. Steam's log says "Unidentified EDID"
+(display type 0: the DeckSight EDID is DSO 0x5001, Steam knows VLV/ANX Deck
+panels), but that doesn't stop it. Shown a Steam Deck OLED identity
+(`tools/decksight-steam-display-type.py`, a Steam-only bind mount, diagnostic)
+Steam also writes DPCD `0x320`/`0x32E` over AUX itself with OLED Deck levels up
+to 600 nits, which the bridge clamps to its 496-nit table: not needed, not
+recommended.
+
+Wakes, Game/Desktop switches and refresh changes were covered by everyday use
+before the release.
 
 ## E24 = Fix v3.1: Fix v3 with a built-in panel reader (`0xF8`, released 2026-12-06)
 

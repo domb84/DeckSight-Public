@@ -492,6 +492,36 @@ STREAM_STABLE = 0x66              # IRAM: 1 while a stable stream is seen
 # Stock sets zones 0-1 (0x29, 0x08) just before INIT_CALL. Galileo also sets
 # zones 2-7; these are its zones 2 and 3, which cover 0x300-0x33F.
 DPCD_ZONES = ((0x3190, 0x300 >> 5), (0x3194, 0), (0x3198, 0x320 >> 5), (0x319C, 0))
+# --name (E28 on): the firmware's name in ASCII, NUL-padded, at DPCD 0x380-0x39F (zone 6,
+# unused by stock and by our other builds), so the tools can show "DeckSight Fix v3.3"
+# instead of a build byte. Copied at power-up from a db block, which also lets the tools
+# find the name in an image file (NAME_MARK).
+NAME_ZONE = ((0x31B0, 0x380 >> 5), (0x31B4, 0))
+NAME_TEXT, NAME_SIZE = 0x1380, 32
+NAME_MARK = b"DeckSight "         # every name starts with this
+
+
+def name_bytes(name):
+    """The 32 bytes the firmware serves: the name, NUL-padded (at least one NUL)."""
+    if not name.startswith(NAME_MARK.decode()):
+        raise PatchError(f"--name must start with {NAME_MARK.decode()!r}")
+    if len(name) >= NAME_SIZE or not all(0x20 <= ord(c) < 0x7F for c in name):
+        raise PatchError(f"--name must be printable ASCII, at most {NAME_SIZE - 1} characters")
+    return name.encode().ljust(NAME_SIZE, b"\0")
+
+
+def image_name(data):
+    """The name stamped in an image (or None): the first NAME_MARK followed by
+    printable text and NUL padding to NAME_SIZE bytes."""
+    at = data.find(NAME_MARK)
+    while at >= 0:
+        block = bytes(data[at:at + NAME_SIZE])
+        text = block.split(b"\0")[0]
+        if len(block) == NAME_SIZE and b"\0" in block and block[len(text):] == bytes(NAME_SIZE - len(text)) \
+                and all(0x20 <= c < 0x7F for c in text):
+            return text.decode()
+        at = data.find(NAME_MARK, at + 1)
+    return None
 INIT_CALL, INIT_TARGET = 0x200A, 0x3C99   # video_init, before it waits for the EC (HPD still low)
 DBV_MIN, DBV_MAX = 0x280, 0x900   # decksight-brightnessctrl's range; never exceed 0x900
 MAX_NITS = 496                    # what the driver computes from the r04 EDID (max FALL 106)
@@ -749,7 +779,7 @@ def _brightness_asm(gamma=None):
 
 def patch_brightness_init(image: Image, advertise: bool, follow=False, sleep=False, wake=False,
                           wake_order="A", linux=False, valve=False, only=False, start=False, hbr2=False,
-                          probe=False, scaler=False, reads=False):
+                          probe=False, scaler=False, reads=False, name=None):
     """At video_init, before the EC is waited for and so before HPD rises:
     open DPCD 0x300-0x33F to the host (stock refuses AUX writes there), clear
     the backlight registers (RAM contents are unknown at power-up) and, if
@@ -811,7 +841,23 @@ def patch_brightness_init(image: Image, advertise: bool, follow=False, sleep=Fal
     zones = "".join(f"""
                 mov   dptr, #{address:#06x}
                 mov   a, #{value:#04x}
-                movx  @dptr, a""" for address, value in DPCD_ZONES + (SCALER_ZONES if scaler else ()))
+                movx  @dptr, a""" for address, value in DPCD_ZONES + (SCALER_ZONES if scaler else ())
+                                         + (NAME_ZONE if name else ()))
+    if name:                      # the name into zone 6 (0x380), from the db block below
+        text = ", ".join(f"{b:#04x}" for b in name_bytes(name))
+        enable += f"""
+                mov   dptr, #{NAME_TEXT:#06x}
+                mov   r7, #0
+    nm_copy:    mov   a, r7
+                add   a, #nm_text - nm_pc
+                movc  a, @a+pc
+    nm_pc:      movx  @dptr, a
+                inc   dptr
+                inc   r7
+                cjne  r7, #{NAME_SIZE}, nm_copy
+                sjmp  nm_done
+    nm_text:    db    {text}
+    nm_done:"""
     labels = image.place(f"""
     bl_init:{zones}
                 mov   dptr, #{BL_LEVEL:#06x}
@@ -822,7 +868,8 @@ def patch_brightness_init(image: Image, advertise: bool, follow=False, sleep=Fal
                 djnz  r7, bl_clear{cap}{enable}
                 ljmp  {INIT_TARGET:#06x}
     """, "native brightness: open DPCD 0x300-0x33F, clear the backlight registers"
-        + (" and report OLED + AUX backlight (DPCD 0x317)" if advertise else ""))
+        + (" and report OLED + AUX backlight (DPCD 0x317)" if advertise else "")
+        + (f" and serve the name {name!r} at DPCD 0x380" if name else ""))
     _redirect(image, INIT_CALL, INIT_TARGET, labels["bl_init"], 0x12,
               "video_init: call the backlight set-up first")
     return labels
@@ -2648,7 +2695,7 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
           follow_panel_enable=False, brightness_gamma=None, sleep_on_panel_off=False,
           wake_after_sleep=False, wake_order="A", proper_wake=False, valve_wake=False,
           valve_only=False, bridge_start=False, advertise_hbr2=False, panel_probe=False,
-          panel_scaler=False, panel_dsc=False, panel_reads=False, panel_dimming=True) -> Image:
+          panel_scaler=False, panel_dsc=False, panel_reads=False, panel_dimming=True, name=None) -> Image:
     if panel_scaler and panel_dsc:
         raise PatchError("--panel-dsc replaces --panel-scaler's test: use one")
     if panel_reads and (panel_scaler or panel_dsc):
@@ -2702,6 +2749,10 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
     if not panel_dimming and not bridge_start:
         raise PatchError("--no-panel-dimming is built on --bridge-start (otherwise the EC's start-up "
                          "still sends 53 69 at every power-up)")
+    if name is not None:
+        name_bytes(name)          # checked before anything is built
+        if not native_brightness:
+            raise PatchError("--name is served from the brightness start-up: needs --native-brightness")
     check_base(base, allow_other_base)
     image = Image(base)
     if version_build is not None:
@@ -2720,7 +2771,7 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
         patch_brightness_init(image, advertise_oled, follow_panel_enable, sleep_on_panel_off,
                               wake_after_sleep, wake_order, linux, valve_wake, valve_only,
                               bridge_start, advertise_hbr2, panel_probe, panel_scaler or panel_dsc or panel_reads,
-                              panel_reads)
+                              panel_reads, name)
     if stop_wait is not None:
         patch_stop_wait(image, stop_wait)
     if clock_noncontinuous:
@@ -2776,6 +2827,9 @@ def main(argv=None):
     parser.add_argument("--panel-reads", action="store_true",
                         help="--panel-probe reads only (E23): on request in DPCD 0x33E, the next wake reads "
                              "the panel commands listed at 0x360 (page 0); no DSC, scaler or A1 hook")
+    parser.add_argument("--name",
+                        help="with --native-brightness: the firmware's name (\"DeckSight Fix v3.3\"), served at "
+                             "DPCD 0x380-0x39F so the tools can show it; starts with \"DeckSight \", max 31 characters")
     parser.add_argument("--no-panel-dimming", action="store_true",
                         help="with --bridge-start: every start-up sends 53 61 instead of r04's 53 69, so "
                              "the panel's brightness dimming (fade) is off and changes take effect at once")
@@ -2820,7 +2874,8 @@ def main(argv=None):
                       valve_only=args.valve_only, bridge_start=args.bridge_start,
                       advertise_hbr2=args.advertise_hbr2, panel_probe=args.panel_probe,
                       panel_scaler=args.panel_scaler, panel_dsc=args.panel_dsc,
-                      panel_reads=args.panel_reads, panel_dimming=not args.no_panel_dimming)
+                      panel_reads=args.panel_reads, panel_dimming=not args.no_panel_dimming,
+                      name=args.name)
     except PatchError as error:
         sys.exit(f"error: {error}")
     data = bytes(image.data)
