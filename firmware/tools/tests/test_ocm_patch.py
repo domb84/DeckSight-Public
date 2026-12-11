@@ -3,8 +3,9 @@
 
   python3 firmware/tools/tests/test_ocm_patch.py
 
-Image tests need the stock OCM at ~/Dev/rea-work/bios/ocm_stock.bin (or set
-DECKSIGHT_OCM_STOCK) and are skipped without it. The assembler's encodings were
+Image tests need the stock bridge firmware: your stock backup in ~/decksight-bridge/
+(from 'decksight.py backup'), or a file named by DECKSIGHT_OCM_STOCK. They are
+skipped without it. The assembler's encodings were
 also cross-checked against Rizin's 8051 disassembler (84 instruction forms).
 """
 
@@ -20,9 +21,10 @@ sys.path[:0] = [TOOLS, os.path.join(TOOLS, "bios"), os.path.dirname(os.path.absp
 HERE = os.path.join(TOOLS, "bios")
 import asm8051  # noqa: E402
 import ocm_patch  # noqa: E402
+from decksight_lib import bridge  # noqa: E402
 from ec8051 import Cpu  # noqa: E402
 
-STOCK = os.environ.get("DECKSIGHT_OCM_STOCK", "/home/deck/Dev/rea-work/bios/ocm_stock.bin")
+STOCK = os.environ.get("DECKSIGHT_OCM_STOCK") or bridge.stock_backup() or ""
 
 
 class Assembler(unittest.TestCase):

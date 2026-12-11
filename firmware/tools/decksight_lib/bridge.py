@@ -96,7 +96,6 @@ VERSION_OFFSET = 0x100
 SERVICES = ("decksight-brightnessctrl.service", "decksight-panel.service")
 NATIVE_BRIGHTNESS_BUILDS = decksight_version.NATIVE_BRIGHTNESS_BUILDS
 FIX_BUILD = 0xFC                    # Fix v3.3
-STOCK_IMAGE = "/home/deck/Dev/rea-work/bios/ocm_stock.bin"   # extracted from the BIOS (developer copy)
 STOCK_SHA256 = "ee18a7cee281ffc31587f989445ad49b16579b64a6519a5c625a39b293aba9cf"   # stock OCM v1.06.04
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -746,7 +745,7 @@ def print_write_notes(image):
 
 
 def warn_no_stock_backup():
-    if not (os.path.exists(STOCK_IMAGE) or stock_backup()):
+    if not stock_backup():
         print("WARNING: --no-backup, and there is no stock bridge backup in ~/decksight-bridge.\n"
               "  'restore' needs one to go back to the stock firmware. Without one, going back means\n"
               "  'bios-restore-request' (only works while the bridge isn't starting) or another Deck's backup.\n"
@@ -781,7 +780,7 @@ def stock_backup():
 def cmd_restore(args):
     path = args.image
     if path is None:
-        path = STOCK_IMAGE if os.path.exists(STOCK_IMAGE) else stock_backup()
+        path = stock_backup()
         if path is None:
             sys.exit("No stock image found: run 'decksight.py backup' on the stock bridge first, or pass --image FILE.")
         print(f"Stock image: {path}")
@@ -807,7 +806,7 @@ def fix_v3_image(build=False):
             sys.exit(f"{FIX_V3_IMAGE} is missing: update the repository, or use --build.")
         image, source = read_file(FIX_V3_IMAGE), os.path.relpath(FIX_V3_IMAGE, REPO)
     else:
-        base = STOCK_IMAGE if os.path.exists(STOCK_IMAGE) else stock_backup()
+        base = stock_backup()
         if base is None:
             sys.exit("--build needs a stock bridge backup in ~/decksight-bridge: run 'decksight.py backup' on the stock "
                      "firmware first, or leave out --build to use the repository's copy.")

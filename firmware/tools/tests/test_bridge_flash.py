@@ -6,8 +6,9 @@
 The simulation (SimulatedBridge in the tool) models only what the BIOS driver
 ANX7580OCMflash shows about the page 0x01 flash controller, plus SPI NOR
 rules: write-enable latch, block protection, erase-before-program. It is not
-the real hardware. The CRC checks use the extracted OCM images in
-~/Dev/rea-work/bios/ when present.
+the real hardware. The CRC and image checks use your stock backup in ~/decksight-bridge/ (or the
+file named by DECKSIGHT_OCM_STOCK) and, if DECKSIGHT_OCM_GALILEO names one,
+Valve's OLED Deck bridge firmware. They are skipped without them.
 """
 
 import os
@@ -23,8 +24,8 @@ import decksight  # noqa: E402
 HERE = TOOLS
 
 IMAGES = {
-    "stock": "/home/deck/Dev/rea-work/bios/ocm_stock.bin",
-    "galileo": "/home/deck/Dev/rea-work/bios/ocm_galileo.bin",
+    "stock": os.environ.get("DECKSIGHT_OCM_STOCK") or tool.stock_backup() or "",
+    "galileo": os.environ.get("DECKSIGHT_OCM_GALILEO", ""),
 }
 PAGE = tool.PAGE
 

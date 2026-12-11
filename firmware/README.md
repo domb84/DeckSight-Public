@@ -37,10 +37,10 @@ on one Deck.
 
 Plug in the charger and allow about 15 minutes. Have SSH or a USB-C display
 ready in case the screen goes dark (see [Going back](#going-back)). In Desktop
-Mode, open Konsole:
+Mode, download this repository (`git clone`, or **Code > Download ZIP** on
+GitHub and extract it), open Konsole in its folder and run:
 
 ```sh
-cd ~/Dev/DeckSight-Public
 sudo python3 firmware/tools/decksight.py install
 ```
 

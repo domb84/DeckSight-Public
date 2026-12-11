@@ -52,7 +52,7 @@ def cmd_status(args):
 
 def cmd_backup(args):
     args = argparse.Namespace(probe=False, start=bridge.OCM_BASE, length=bridge.OCM_SIZE, verify=False,
-                              narrow=False, reference=bridge.STOCK_IMAGE, recovery=args.recovery)
+                              narrow=False, reference=bridge.stock_backup(), recovery=args.recovery)
     return bridge.cmd_dump(args)
 
 

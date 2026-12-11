@@ -10,9 +10,10 @@ TOOLS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [TOOLS, os.path.join(TOOLS, "bios"), os.path.dirname(os.path.abspath(__file__))]
 from decksight_lib import features as ft, refresh as rs, version as dv  # noqa: E402
 import ocm_patch  # noqa: E402
+from decksight_lib import bridge  # noqa: E402
 HERE = TOOLS
 
-STOCK = os.environ.get("DECKSIGHT_OCM_STOCK", "/home/deck/Dev/rea-work/bios/ocm_stock.bin")
+STOCK = os.environ.get("DECKSIGHT_OCM_STOCK") or bridge.stock_backup() or ""
 MAX = 496000
 
 
