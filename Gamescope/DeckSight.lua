@@ -14,15 +14,14 @@ local decksight_oled_colorimetry_measured = {
     w = { x = 0.3117, y = 0.3197 }
 }
 
--- Static Dynamic Refresh Range (40-90Hz). 81-90 Hz need bridge Fix v3 (0xEB, eDP 2 x 5.4 Gbps)
--- and the short blanking below. With other bridge firmware use DeckSight-80hz.lua.
+-- Static Dynamic Refresh Range (40-80Hz)
 -- Omitted RRs with less stable inits
 local deckSight_refresh_rates = {
     40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
     50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
     60, 61, 62, 63, 64, 65, 66, 67, 68, 69,
     70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
-    80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90
+    80
 }
 
 local deckSight_modegen = function(base_mode, refresh)
@@ -33,9 +32,8 @@ local deckSight_modegen = function(base_mode, refresh)
 
     -- Set porch timings based on actual EDID values (mode, FP, Sync, BP)
     -- vsync increase seems to improve init sync
-    -- Short blanking keeps 90 Hz under the bridge's ~200 MHz pixel clock limit
-    gamescope.modegen.set_h_timings(mode, 8, 16, 16)
-    gamescope.modegen.set_v_timings(mode, 3, 14, 43)
+    gamescope.modegen.set_h_timings(mode, 48, 32, 80)
+    gamescope.modegen.set_v_timings(mode, 3, 14, 61)
 
     -- Recalculate pixel clock and vrefresh based on new timing and refresh
     mode.clock = gamescope.modegen.calc_max_clock(mode, refresh)
