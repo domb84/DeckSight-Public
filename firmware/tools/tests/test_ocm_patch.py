@@ -242,10 +242,15 @@ class PanelRestart(unittest.TestCase):
         return out
 
     def test_table_is_the_proven_sequence_with_display_on_moved(self):
-        tool = ocm_patch._load_restart_tool()
         proven = [(s[1], s[2]) if s[0] == "write" else (0xAA, round(s[1] * 1000))
-                  for s in tool.steps("panel", host_reset=True)]
+                  for s in ocm_patch._restart_steps()]
         self.assertEqual(ocm_patch.proven_records(), proven)
+        # the boot service's sequence: display off, wait, sleep in, 150 ms, command mode,
+        # ..., then video mode with the DSI host held in reset around the switch
+        self.assertEqual(proven[:6], [(0x70, 0x28), (0x6C, 0x0139), (0xAA, 64),
+                                      (0x70, 0x10), (0x6C, 0x0139), (0xAA, 150)])
+        self.assertEqual(proven[6], (0x34, 1))
+        self.assertEqual(proven[-4:], [(0x04, 0), (0xAA, 5), (0x34, 0), (0x04, 1)])
         records = ocm_patch.restart_records(self.FAST)
         if self.FAST:                  # only these two waits differ
             proven = [(r, {64: 20, 150: 108}.get(v, v)) if r == 0xAA else (r, v) for r, v in proven]
