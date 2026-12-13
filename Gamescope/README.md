@@ -8,3 +8,22 @@ Create directory and move DeckSight.lua to `~/.config/gamescope/scripts/`
 Current DeckSight.lua features:
 - modesetting for incrimental framerate limits and colorimetry. 
 - Provides Gamescope HDR support.
+
+## Which script to use
+
+DeckSight's `install.sh` asks which one to install (Gamescope Script), and always
+installs it as `~/.config/gamescope/scripts/DeckSight.lua`, so only one script
+registers the display.
+
+- `DeckSight.lua` (40-80 Hz): the original script. Works with any bridge firmware,
+  including stock. The installer's default.
+- `DeckSight-85hz.lua` (40-85 Hz): needs the bridge fix, Fix v3 or later
+  ([firmware/README.md](../firmware/README.md)), for its faster eDP link
+  (2 x 5.4 Gbps). `decksight.py install` installs this one.
+- `DeckSight-90hz.lua` (40-90 Hz): needs bridge firmware E31 or later, which sets
+  the panel's oscillator trim on every wake. Without it the touchscreen is noisy
+  above about 89.6 Hz (it picks up the panel's own noise; measured about 20x
+  quieter at 90 Hz with E31, see `firmware/TOUCH-TIMING-RESULTS.md`).
+
+Gamescope reads the script when Game Mode starts, so restart Game Mode (or the
+Deck) after changing it.

@@ -1,0 +1,253 @@
+"""Fix v3.5 (0xFE) and E29 (0xFD) only: choose manufacturer register writes that the
+bridge sends to the panel in every wake (after the wake's own 9F 01 + B4,
+before video starts). For the touchscreen band at ~89.6-91 Hz
+(firmware/TOUCH-TIMING-RESULTS.md).
+
+  sudo python3 firmware/tools/decksight.py panel-write presets          # what each preset sends
+  sudo python3 firmware/tools/decksight.py panel-write select odin-90   # AYN's 90 Hz values
+  sudo python3 firmware/tools/decksight.py panel-write select off       # no extra writes (plain Fix v3.5)
+  sudo python3 firmware/tools/decksight.py panel-write list 7:B2:04,10,08,0C,04,00,C4
+  sudo python3 firmware/tools/decksight.py panel-write status
+  sudo python3 firmware/tools/decksight.py panel-write try hf3            # named experiments (`experiments`)
+
+A selection takes effect at the next panel wake (a refresh-rate change, or the
+screen off and on) and at every wake after it, until a system sleep, a
+Game/Desktop Mode switch or a shutdown powers the bridge off: then it is back
+to "off". Nothing is stored in the panel: its registers return to the OTP
+defaults at its next power-up.
+
+The presets are AYN's exact per-rate values for this panel family (Odin 2
+Portal). `list` sends your own values, but only to the registers the presets
+use, with the same parameter counts.
+"""
+import argparse
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "bios"))
+import ocm_patch  # noqa: E402
+
+BUILDS = (0xFD, 0xFE)
+SELECT, LIST, SENT = 0x3A0, 0x3A1, 0x3BE                # DPCD (zone 7, AUX)
+OFF, HOST_LIST = 0, 0xFF
+# (group, command): parameters, as AYN sends them
+REGISTERS = {(g, c): len(p) for _, writes in ocm_patch.WRITE_PRESETS for g, c, p in writes}
+# Named experiments, each a known value from a vendor source, sent as the host list.
+# name: (writes, source, lasts)
+EXPERIMENTS = {
+    "hf3": (((0, 0x48, (0x33,)),),
+            "Chipone bench, video mode: R48 33 //120Hz. HF3 = the panel's own per-mode set made for a "
+            "1956-line frame (group 7 CE ..07 A4), our bridge's frame length",
+            "until a wake without it: the wake itself sends 48 03 first"),
+    "osc-126": (((0x0F, 0xCE, (0x22,)),),
+                "Chipone bench and Linux icna35xx driver: RCE 22 //OSC2 126M,OSC1 126M",
+                "until a full shutdown"),
+    "osc-ayn": (((0x0F, 0xCE, (0x52,)),), "AYN Odin 2 Portal, every rate: 9F 0F, CE 52", "until a full shutdown"),
+    "src-keep": (((2, 0xD6, (0x10, 0x00, 0x20, 0x10, 0x00, 0x10)),),
+                 "Chipone bench, the commented alternative: RD6 10 00 20 10 00 10 //KEEP LAST DATA "
+                 "(OTP: 2A 1F, Hiz S_AMP off)", "until a full shutdown"),
+    "vgl-7v9": (((2, 0xB8, (0x00, 0x00, 0x00) + (0x92, 0x31) * 5),),
+                "AYN Odin 2 Portal pvgl-7v9 command (OTP: 72 29 x 5, AYN's 7v0)", "until a full shutdown"),
+    # CE: one digit per oscillator (datasheet: OSC1 ~128 MHz, OSC2 ~155 MHz; Chipone: CE 22 = both 126 MHz).
+    # The splits only use digits the vendors use (2 Chipone, 5 AYN) to find which oscillator matters.
+    "osc1-126": (((0x0F, 0xCE, (0x02,)),), "CE 22 split: OSC1 digit 2 (126 MHz) only, OSC2 left at 0",
+                 "until a full shutdown"),
+    "osc2-126": (((0x0F, 0xCE, (0x20,)),), "CE 22 split: OSC2 digit 2 (126 MHz) only, OSC1 left at 0",
+                 "until a full shutdown"),
+    "osc2-ayn": (((0x0F, 0xCE, (0x50,)),), "CE 52 split: OSC2 digit 5 (AYN) only, OSC1 left at 0",
+                 "until a full shutdown"),
+    "osc-cal": (((0, 0x80, (0x03,)),), "ICNA3512 datasheet, user command 80h OSCCALIB: UCSCALIB1EN + "
+                "UCSCALIB2EN (OSC128 and OSC155 calibration on), target selection 0; default 00 (off)",
+                "until a full shutdown"),
+    "gpo-tp": (((2, 0xEF, (0x00, 0x9F, 0x85, 0x86, 0x88)),),
+               "Chipone OTP script and bench: REF 00 9F 85 86 88 //GPO1=Error Flag,GPO2=TE,"
+               "GPO3=TP_VSYNC,GPO4=TP_HSYNC (this panel reads 00 00 00 00 00: all GPO outputs off)",
+               "until a full shutdown"),
+}
+
+
+class WriteError(Exception):
+    pass
+
+
+def parse_entry(text):
+    match = re.fullmatch(r"([0-9A-Fa-f]{1,2}):([0-9A-Fa-f]{2}):((?:[0-9A-Fa-f]{2},)*[0-9A-Fa-f]{2})", text)
+    if not match:
+        raise WriteError(f"{text!r}: give GROUP:COMMAND:P1,P2,... in hex (e.g. 7:B2:04,10,08,0C,04,00,C4)")
+    group, command = int(match.group(1), 16), int(match.group(2), 16)
+    parameters = tuple(int(b, 16) for b in match.group(3).split(","))
+    if (group, command) not in REGISTERS:
+        raise WriteError(f"group {group} {command:02X}h isn't one of the presets' registers: "
+                         + ", ".join(f"{g}:{c:02X}" for g, c in sorted(REGISTERS)))
+    if len(parameters) != REGISTERS[group, command]:
+        raise WriteError(f"group {group} {command:02X}h takes {REGISTERS[group, command]} parameters "
+                         f"(as AYN sends it), not {len(parameters)}")
+    return group, command, parameters
+
+
+def describe(writes):
+    return "; ".join(f"9F {g:02X}, {c:02X} " + " ".join(f"{p:02X}" for p in params) for g, c, params in writes)
+
+
+def decode_list(raw):
+    writes, at = [], 0
+    while at < len(raw) and raw[at] >= 2 and at + 1 + raw[at] <= len(raw):
+        n = raw[at]
+        writes.append((raw[at + 1], raw[at + 2], tuple(raw[at + 3:at + 1 + n])))
+        at += 1 + n
+    return writes
+
+
+def selection_name(select):
+    if select == OFF:
+        return "off"
+    if select == HOST_LIST:
+        return "your list"
+    if 1 <= select <= len(ocm_patch.WRITE_PRESETS):
+        return ocm_patch.WRITE_PRESETS[select - 1][0]
+    return f"{select:#04x} (not a preset: nothing is sent)"
+
+
+class Bridge:
+    def __init__(self):
+        from . import panel_read
+        self.reader = panel_read.Bridge.__new__(panel_read.Bridge)
+        from . import bridge as flash, brightness
+        self.reader.aux = brightness.Aux(brightness.find_aux())
+        self.reader.mailbox = flash.Mailbox()
+        try:
+            flash.preflight(self.reader.mailbox)
+            self.build = self.reader.build = self.reader.mailbox.read8(0x01, 0x99)
+        except BaseException:
+            self.close()
+            raise
+        if self.build not in BUILDS:
+            self.close()
+            raise WriteError(f"needs Fix v3.5 (build 0xfe) or the E29 test firmware (0xfd); this one is {self.build:#04x}")
+
+    def close(self):
+        self.reader.close()
+
+    def read(self, address, length):
+        return self.reader.ram(address & 0xFF, length)
+
+    def write(self, address, raw):
+        return self.reader.write_ram(address, raw)
+
+
+def cmd_status(bridge, args):
+    select = bridge.read(SELECT, 1)[0]
+    print(f"selected: {selection_name(select)}")
+    if select == HOST_LIST:
+        print("  " + describe(decode_list(bridge.read(LIST, ocm_patch.WRITES_LIST_MAX))))
+    elif 1 <= select <= len(ocm_patch.WRITE_PRESETS):
+        print("  " + describe(ocm_patch.WRITE_PRESETS[select - 1][1]))
+    print(f"wakes that sent writes since power-up: {bridge.read(SENT, 1)[0]} (8-bit)")
+
+
+def cmd_select(bridge, args):
+    names = [name for name, _ in ocm_patch.WRITE_PRESETS]
+    select = OFF if args.preset == "off" else names.index(args.preset) + 1
+    how = bridge.write(SELECT, bytes([select]))
+    print(f"selected ({how}): {selection_name(select)}")
+    after_write()
+
+
+def cmd_try(bridge, args):
+    writes = [w for name in args.names for w in EXPERIMENTS[name][0]]
+    raw = ocm_patch.encode_writes(writes, ocm_patch.WRITES_LIST_MAX)
+    bridge.write(SELECT, bytes([OFF]))
+    how = bridge.write(LIST, raw)
+    bridge.write(SELECT, bytes([HOST_LIST]))
+    print(f"selected ({how}): {' + '.join(args.names)}: {describe(writes)}")
+    for name in args.names:
+        print(f"  {name}: lasts {EXPERIMENTS[name][2]}")
+    after_write()
+
+
+def cmd_list(bridge, args):
+    writes = [parse_entry(e) for e in args.entries]
+    raw = ocm_patch.encode_writes(writes, ocm_patch.WRITES_LIST_MAX)
+    bridge.write(SELECT, bytes([OFF]))                  # never half a list at a wake
+    how = bridge.write(LIST, raw)
+    bridge.write(SELECT, bytes([HOST_LIST]))
+    print(f"list written ({how}) and selected: {describe(writes)}")
+    after_write()
+
+
+def parse_osc(text):
+    """One CE value (two hex digits: OSC2, OSC1). No vendor documents digits other than
+    0, 2 and 5; anything is volatile (a full shutdown brings back 00)."""
+    if not re.fullmatch(r"(0x)?[0-9A-Fa-f]{1,2}", text):
+        raise WriteError(f"{text!r}: give CE as hex, e.g. 03 (OSC2 digit 0, OSC1 digit 3)")
+    return int(text, 16)
+
+
+def cmd_osc(bridge, args):
+    value = parse_osc(args.value)
+    writes = [(0x0F, 0xCE, (value,))]
+    bridge.write(SELECT, bytes([OFF]))
+    how = bridge.write(LIST, ocm_patch.encode_writes(writes, ocm_patch.WRITES_LIST_MAX))
+    bridge.write(SELECT, bytes([HOST_LIST]))
+    print(f"selected ({how}): oscillators CE {value:02X} (OSC2 digit {value >> 4:X}, OSC1 digit {value & 15:X}): "
+          f"{describe(writes)}")
+    print("  lasts until a full shutdown; check it landed with: panel-read request --preset osc, a wake, results")
+    after_write()
+
+
+def after_write():
+    print("Takes effect at the next panel wake: change the refresh rate once, or turn the screen off and on.")
+    print("Check with: sudo python3 firmware/tools/decksight.py panel-write status  (the wake count goes up)")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="decksight.py panel-write", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("presets", help="list the presets (no sudo)")
+    sub.add_parser("experiments", help="list the named experiments for `try` (no sudo)")
+    tr = sub.add_parser("try", help="send named experiments (several can be combined)")
+    tr.add_argument("names", nargs="+", choices=tuple(EXPERIMENTS))
+    osc = sub.add_parser("osc", help="send one oscillator value (group F CE), e.g. 03; undocumented "
+                                     "digits: volatile, a full shutdown restores 00")
+    osc.add_argument("value", metavar="CE")
+    sub.add_parser("status", help="what is selected, and how many wakes sent it")
+    sel = sub.add_parser("select", help="choose a preset, or off")
+    sel.add_argument("preset", choices=[name for name, _ in ocm_patch.WRITE_PRESETS] + ["off"])
+    lst = sub.add_parser("list", help="send your own values to the presets' registers")
+    lst.add_argument("entries", nargs="+", metavar="GROUP:CMD:P1,P2,...")
+    args = parser.parse_args(argv)
+    if args.command == "presets":
+        for number, (name, writes) in enumerate(ocm_patch.WRITE_PRESETS, 1):
+            print(f"  {number} {name:15} {describe(writes)}")
+        return 0
+    if args.command == "experiments":
+        for name, (writes, source, lasts) in EXPERIMENTS.items():
+            print(f"  {name:9} {describe(writes)}\n            source: {source}\n            lasts: {lasts}")
+        return 0
+    try:
+        if args.command == "try":
+            ocm_patch.encode_writes([w for n in args.names for w in EXPERIMENTS[n][0]], ocm_patch.WRITES_LIST_MAX)
+        if args.command == "osc":
+            parse_osc(args.value)
+        if args.command == "list":              # check before touching anything
+            ocm_patch.encode_writes([parse_entry(e) for e in args.entries], ocm_patch.WRITES_LIST_MAX)
+    except (WriteError, ocm_patch.PatchError) as error:
+        sys.exit(f"error: {error}")
+    if os.geteuid() != 0:
+        sys.exit("run as root: sudo python3 " + " ".join(sys.argv))
+    try:
+        bridge = Bridge()
+    except (WriteError, OSError) as error:
+        sys.exit(f"error: {error}")
+    try:
+        {"status": cmd_status, "select": cmd_select, "list": cmd_list, "try": cmd_try,
+         "osc": cmd_osc}[args.command](bridge, args)
+    except (WriteError, OSError) as error:
+        sys.exit(f"error: {error}")
+    finally:
+        bridge.close()
+    return 0
