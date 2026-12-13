@@ -1,0 +1,3 @@
+[submodule "BiosMaker"]
+	path = BiosMaker
+	url = https://github.com/DeckHD/BiosMaker.git
