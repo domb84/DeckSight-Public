@@ -1283,6 +1283,9 @@ def main(argv=None):
                          "trail under your finger - for the touchscreen-vs-blanking investigation")
     ap.add_argument("--touch-set", choices=("default", "blanking90"), default="default",
                     help="with --touch-timing-test: which timings (blanking90 = five 90 Hz blanking shapes)")
+    ap.add_argument("--read-timing", action="store_true",
+                    help="with --touch-timing-test: after each timing, read (only) the bridge's own measurement "
+                         "of the incoming timing (0x20:48-83) and video M/N (0x22:90-A7)")
     ap.add_argument("--dry-run", action="store_true", help="show the plan only")
     a = ap.parse_args(argv)
     if a.adaptive_log:

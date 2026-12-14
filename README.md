@@ -1,9 +1,9 @@
 # DeckSight-Public
  DeckSight BIOS and utillities
 
-> **Colour shift / green cast, brightness and 90 Hz fix (Fix v3.5):** a community fix in
+> **Colour shift / green cast, brightness and 85 Hz fix (Fix v3.3):** a community fix in
 > the display bridge's firmware. It also adds native brightness control (replacing DeckSight
-> Brightness Control) and 81-90 Hz in Game Mode. One command installs it:
+> Brightness Control) and 81-85 Hz in Game Mode. One command installs it:
 > `sudo python3 firmware/tools/decksight.py install`. Details, tests and roll-back: [firmware/README.md](firmware/README.md).
  
 ## Preferred Method

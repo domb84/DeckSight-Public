@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """DeckSight bridge fix: install it, check it, test it, or go back to stock.
 
-  sudo python3 firmware/tools/decksight.py install           flash Fix v3.5 and the 40-90 Hz Game Mode script
+  sudo python3 firmware/tools/decksight.py install           flash Fix v3.3 and the 40-85 Hz Game Mode script
   sudo python3 firmware/tools/decksight.py status            which bridge firmware runs, and whether it works
   sudo python3 firmware/tools/decksight.py backup            save the bridge firmware to ~/decksight-bridge
   sudo python3 firmware/tools/decksight.py restore           put the stock bridge firmware back
@@ -17,9 +17,11 @@
                                                               Game Mode switch (for touchscreen debugging)
   sudo python3 firmware/tools/decksight.py test touch-timing cycle blanking timings in Desktop Mode with a
                                                               touch paint trail (for touchscreen debugging)
+  sudo python3 firmware/tools/decksight.py test picture      rate panel settings (53h) by eye on grey ramps,
+                                                              A good / X bad (for banding at low brightness)
        python3 firmware/tools/decksight.py test media        make the HDR test clips once (no sudo)
   sudo python3 firmware/tools/decksight.py panel-read ...    read the panel's registers (request / results / allowed)
-  sudo python3 firmware/tools/decksight.py panel-write ...   Fix v3.5 / E29: panel register writes in every wake (osc = trim)
+  sudo python3 firmware/tools/decksight.py panel-write ...   E29 / Fix v3.5 (withdrawn) only: panel register writes in every wake
   sudo python3 firmware/tools/decksight.py touch-chip ...    the touch chip's registers (read / noise-mode / report-rate)
 
 Run the tests in Desktop Mode. Writing commands ask you to type FLASH first.
@@ -35,7 +37,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from decksight_lib import bridge  # noqa: E402
 
-TESTS = ("features", "wake", "refresh", "adaptive", "adaptive-report", "touch-diag", "touch-timing", "media")
+TESTS = ("features", "wake", "refresh", "adaptive", "adaptive-report", "touch-diag", "touch-timing", "media",
+         "picture")
 
 
 def cmd_status(args):
@@ -70,6 +73,9 @@ def cmd_test(args):
     name, rest = args.name, args.rest
     if name == "media":
         return media.main(rest)
+    if name == "picture":
+        from decksight_lib import picture_test
+        return picture_test.main(rest)
     if name == "wake":
         count = rest.pop(0) if rest and rest[0].isdigit() else "20"
         rest = ["--wake-test", count, *rest]
@@ -94,7 +100,7 @@ def main(argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
-    install = sub.add_parser("install", help="flash Fix v3.5, remove the old services, install the Game Mode script")
+    install = sub.add_parser("install", help="flash Fix v3.3, remove the old services, install the Game Mode script")
     install.add_argument("--build", action="store_true",
                          help="build the image here from your stock backup instead of using firmware/ "
                               "(the SHA-256 must match either way)")

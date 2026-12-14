@@ -16,7 +16,7 @@ BUILD_PAGE, BUILD_REGISTER = 0x01, 0x99
 
 STOCK_BUILD = 0x04
 BUILDS = {STOCK_BUILD: "stock Valve v1.06.04", 0xDE: "Fix v1", 0xE3: "Fix v2", 0xEB: "Fix v3",
-          0xF8: "Fix v3.1", 0xF9: "Fix v3.2", 0xFC: "Fix v3.3", 0xFE: "Fix v3.5"}
+          0xF8: "Fix v3.1", 0xF9: "Fix v3.2", 0xFC: "Fix v3.3", 0xFE: "Fix v3.5 (withdrawn)"}
 # Builds whose firmware sets the brightness itself (DeckSight Brightness Control
 # must stay off): Fix v2 onwards and every test build between them.
 NATIVE_BRIGHTNESS_BUILDS = tuple(range(0xE2, 0xFF))

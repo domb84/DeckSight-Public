@@ -20,10 +20,10 @@ registers the display.
 - `DeckSight-85hz.lua` (40-85 Hz): needs the bridge fix, Fix v3 or later
   ([firmware/README.md](../firmware/README.md)), for its faster eDP link
   (2 x 5.4 Gbps). `decksight.py install` installs this one.
-- `DeckSight-90hz.lua` (40-90 Hz): needs bridge firmware E31 or later, which sets
-  the panel's oscillator trim on every wake. Without it the touchscreen is noisy
-  above about 89.6 Hz (it picks up the panel's own noise; measured about 20x
-  quieter at 90 Hz with E31, see `firmware/TOUCH-TIMING-RESULTS.md`).
+- `DeckSight-90hz.lua` (40-90 Hz): **not recommended, not offered by the installer.**
+  Touch above about 89.6 Hz is only clean with Fix v3.5's panel oscillator trim, and
+  that trim turns the screen green at low brightness, so Fix v3.5 is withdrawn
+  (`firmware/TOUCH-TIMING-RESULTS.md`). Kept for reference.
 
 Gamescope reads the script when Game Mode starts, so restart Game Mode (or the
 Deck) after changing it.

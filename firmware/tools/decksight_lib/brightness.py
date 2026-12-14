@@ -17,8 +17,8 @@ from . import version as decksight_version
 SINK_CAP, LEVEL, CONTROL, ENABLE, WAKE = 0x317, 0x320, 0x32E, 0x32F, 0x332
 OLED_BIT = 0x10
 DPCD_PAGE = 0x13                    # bridge page for DPCD 0x300-0x3FF
-FIX_BUILD = 0xFE                    # Fix v3.5
-V33_BUILDS = (0xFC, 0xFD, FIX_BUILD)      # Fix v3.3 and E29 (Fix v3.3 + panel writes): same registers
+FIX_BUILD = 0xFC                    # Fix v3.3
+V33_BUILDS = (FIX_BUILD, 0xFD, 0xFE)      # Fix v3.3, E29 and the withdrawn Fix v3.5: same registers
 RATES = {0x0A: "2.7", 0x14: "5.4"}
 
 
@@ -75,7 +75,7 @@ def status(aux, mailbox, out=print):
     build, name = decksight_version.read_live(mailbox)
     out(f"bridge firmware: {decksight_version.describe(build, name)}")
     if build not in V33_BUILDS:
-        out("  (not Fix v3.5: install it with  sudo python3 firmware/tools/decksight.py install)")
+        out("  (not Fix v3.3: install it with  sudo python3 firmware/tools/decksight.py install)")
         if build not in decksight_version.NATIVE_BRIGHTNESS_BUILDS:
             return True
     same = True

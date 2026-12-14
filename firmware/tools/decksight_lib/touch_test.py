@@ -355,6 +355,12 @@ def run(rs, a):
                   "  SKIP timing: B button      STOP: Esc / Q / power / Ctrl+Alt+F1\r\n\r\n")
 
     fd = screen = saved = console = touch = conn_id = crtc_id = None
+    results = []
+    mailbox = None
+    if getattr(a, "read_timing", False):
+        from . import bridge as flash
+        mailbox = flash.Mailbox()
+        flash.preflight(mailbox)
     inputs = mc.open_inputs()
     try:
         console = Legend(vt)
@@ -369,6 +375,7 @@ def run(rs, a):
         print("touch input from: " + TOUCH_DEVICE_NAME)
         connc = ctypes.c_uint32(conn_id)
         for i, (name, hz, h, v) in enumerate(CANDIDATES, 1):
+            results.append(f"[{i}/{len(CANDIDATES)}] {name} ({hz} Hz)")
             canvas = screen.bufs[0]["canvas"]
             mem, pitch, w, cv_h = screen.bufs[0]["mem"], canvas.pitch, canvas.w, canvas.h
             clear_black(canvas)
@@ -462,12 +469,20 @@ def run(rs, a):
                     time.sleep(0.02)
             except Skip:
                 print("   skipped")
+            if mailbox is not None:
+                try:
+                    for line in read_timing(mailbox):
+                        print("   timing " + line)
+                        results.append("   timing " + line)
+                except (OSError, TimeoutError) as error:
+                    print(f"   timing read failed: {error}")
             rate = report_rate(touch.reports)
             print("   " + rate)
             console.write("   " + rate + "\n")
             noise = touch_noise(touch.frames)
             print("   " + noise)
             console.write("   " + noise + "\n")
+            results += ["   " + rate, "   " + noise]
     except rs.Quit:
         print("stopped with a key")
     except mc.VTChanged:
@@ -490,4 +505,34 @@ def run(rs, a):
                 os.close(keyfd)
             except OSError:
                 pass
+        if mailbox is not None:
+            mailbox.close()
+        save_results(rs, results)
     return 0
+
+
+# --read-timing: the bridge's measured input timing (BRIDGE-REFERENCE.md: HSTART..VTOTAL_DBG; which
+# bytes are which is what this is for) and the received video M/N. Read-only, through the EC mailbox.
+TIMING_READS = ((0x20, range(0x48, 0x84, 4)), (0x22, range(0x90, 0xA8, 4)))
+
+
+def read_timing(mailbox):
+    out = []
+    for slave, registers in TIMING_READS:
+        out.append(f"{slave:#04x}: " + " ".join(f"{r:02x}={mailbox.read32(slave, r).hex()}" for r in registers))
+    return out
+
+
+def save_results(rs, results):
+    """The terminal lines, also saved: the console may not come back to show them."""
+    if not results:
+        return
+    try:
+        folder, _, summary_path = rs.output_paths("-touch-timing")
+        with open(summary_path, "w") as f:
+            f.write(f"DeckSight touch-timing test, {time.strftime('%Y-%m-%dT%H:%M:%S')}\n"
+                    f"command: {' '.join(sys.argv)}\n" + "\n".join(results) + "\n")
+        rs.chown(folder, summary_path)
+        print(f"saved to {summary_path}")
+    except OSError as error:
+        print(f"couldn't save the results: {error}")

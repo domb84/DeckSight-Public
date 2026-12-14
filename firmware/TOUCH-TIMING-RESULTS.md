@@ -1,13 +1,19 @@
 # Touch-vs-blanking-timing results
 
-**Solved 2026-12-13: Fix v3.5 runs 90 Hz with clean touch.** The 90 Hz touch noise comes from the
-panel itself, and its oscillator trim moves it: group F `CE` (undocumented; the panel reads `00`
-because the stock start-up never sets it; every vendor script sends `22`). Measured with the
-`noise:` line of `test touch-timing` (spikes per 1000 reports at 90 Hz): `00` 44.9, `22` 15-30,
-`05`-`07` 0.8-2.8, `08` 104 (89 Hz: 0.4-0.8). Fix v3.5 (E31, build 0xFE) sends `9F 0F, CE 06` in every
-panel start, and `Gamescope/DeckSight-90hz.lua` adds 86-90 Hz. Verified on the Deck after a full
-shutdown, then in daily use. The story is below in order: the 85 Hz cap and why, E29's panel
-writes, rounds 2-4, the oscillator sweep, blanking with the trim, E31.
+**Final, 2026-12-14: locked to 85 Hz again (Fix v3.3 + `DeckSight-85hz.lua`). Fix v3.5 is withdrawn.**
+Fix v3.5's oscillator trim (`CE 06`) did make 90 Hz touch clean, but it also turns the screen green
+below about 16% brightness, in Game Mode and Desktop Mode alike (greys go green/blue, blacks lift,
+banding). Flashing Fix v3.3 back cleared it; every other cause was ruled out (see "Fix v3.5's
+low-brightness regression" at the end). Every trim that helps touch (OSC1 digit 2 or more) causes
+it, and the ones that keep the colour right (`00`, `01`) don't help touch, so no single value does
+both. A per-rate trim (06 only at 90 Hz) was rejected: the green would show at 90 Hz.
+
+**Earlier (2026-12-13, superseded): Fix v3.5 ran 90 Hz with clean touch.** The 90 Hz touch noise
+comes from the panel itself, and its oscillator trim moves it: group F `CE` (undocumented; the panel
+reads `00` because the stock start-up never sets it; every vendor script sends `22`). Measured with
+the `noise:` line of `test touch-timing` (spikes per 1000 reports at 90 Hz): `00` 44.9, `22` 15-30,
+`05`-`07` 0.8-2.8, `08` 104 (89 Hz: 0.4-0.8). The story is below in order: the 85 Hz cap and why,
+E29's panel writes, rounds 2-4, the oscillator sweep, blanking with the trim, E31, the regression.
 
 **Earlier conclusion (superseded): locked to 85 Hz.** `Gamescope/DeckSight-85hz.lua` capped Game
 Mode at 85 Hz because touch broke in a band from ~89.6 Hz through at least 91 Hz and nothing on
@@ -474,3 +480,33 @@ temperature (an oscillator trim tuned cold may sit differently warm): daily use 
 "DeckSight Fix v3.5" (build 0xFE, SHA-256 `7db815fb...1a48`, `firmware/decksight-fix-v3.5.bin`; it
 differs from E31 only in the 18 bytes of the name and CRC). `decksight.py install` flashes it and
 installs `DeckSight-90hz.lua`; `install.sh` asks for 40-80, 40-85 or 40-90 Hz.
+
+## Fix v3.5's low-brightness regression (2026-12-14)
+
+Reported in daily use: below about 16% brightness the picture turns green instead of getting darker
+(greys tinted, blacks lifted, banding on dark gradients), in Desktop and Game Mode. Full-screen video
+hid it best. Checked with the new `test picture` (grey and colour ramps at a fixed brightness, each
+setting sent live through `panel-write`'s host list, shuffled and unnamed, A good / X bad):
+
+| Checked | Result |
+|---|---|
+| KDE colour profile source (was EDID after the HDR tests) | set back to sRGB: fixed a desktop-only tint, not this |
+| GPU / bridge link | 8 bpc RGB, HBR2 x 2, as before |
+| Driver brightness (sysfs -> DPCD 0x320) | linear as expected (5% = 25.75 nits ... 50% = 248.5) |
+| `53h` WRCTRL: 61 (ours), 65 (DC), 21 / 20 / 24 (HBM area / off), 69 (r04, dimming), E0 (AYN and csvke drivers) | all green |
+| Full shutdown (any volatile panel writes from the experiments) | still green |
+| Bridge tables Fix v3.3 vs v3.5 (both rebuilt byte-for-byte) | differ only by `9F 0F, CE 06, 9F 01` and the (empty) host-list record |
+| **Flashing Fix v3.3** | **fixed** |
+| `CE` live, 10% brightness | `00` good 3/3; `01` good 1, unsure 1; `02` `03` `05` `06` `07` `22` `24` `26` bad every time |
+| `vgl-7v9` with `CE 06` (VGL -7.9 V: leakage theory) | still green |
+| `vgl-7v9` with `CE 00`, 90 Hz touch | 139 spikes per 1000 (worse than `00` alone, 44.9) |
+| `CE 01`, 90 Hz touch | poor (by feel; the numbers weren't saved: `touch-timing` now saves them) |
+
+Why the trim does both (best guess from the datasheet, not measured): the internal oscillator clocks
+the DDIC's step-up circuits (VGL1, VINIT, VOUT2/VOUT4) as well as its timing. Retrimming it shifts
+their switching, which moves the electrical noise away from the touch chip's band at 90 Hz, and moves
+the voltages that matter most at the lowest grey levels, where each pixel's current is tiny.
+
+Left untested (long shots, no lead): `src-keep`, `osc-cal`. Outcome: Fix v3.3 is the reference build
+again, `decksight.py install` flashes it with `DeckSight-85hz.lua`, and `install.sh` offers 40-80 or
+40-85 Hz only.

@@ -367,19 +367,16 @@ main() {
             "Gamescope Script")
                 if [[ "$action" == "Install" ]]; then
                     refresh_choice=$(zenity --title "DeckSight" --list --radiolist \
-                        --width=620 --height=340 \
+                        --width=620 --height=300 \
                         --text="Which Game Mode refresh range?\n\n\
     • Stock DeckSight (40-80 Hz) – works with any bridge firmware.\n\
     • 40-85 Hz – needs DeckSight bridge Fix v3 or later.\n\
-    • 40-90 Hz – needs DeckSight bridge E31 or later (touch at 90 Hz is\n\
-      noisy without it). If unsure, choose Stock." \
+      If unsure, choose Stock." \
                         --column "Select" --column "Refresh range" \
                         TRUE "Stock DeckSight (40-80 Hz)" \
-                        FALSE "40-85 Hz" \
-                        FALSE "40-90 Hz") || exit 0
+                        FALSE "40-85 Hz") || exit 0
                     case "$refresh_choice" in
                         "40-85 Hz") gamescope_script="DeckSight-85hz.lua" ;;
-                        "40-90 Hz") gamescope_script="DeckSight-90hz.lua" ;;
                         *) gamescope_script="DeckSight.lua" ;;
                     esac
                     mkdir_all "$HOME/.config/gamescope/scripts/"

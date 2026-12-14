@@ -9,6 +9,7 @@ before video starts). For the touchscreen band at ~89.6-91 Hz
   sudo python3 firmware/tools/decksight.py panel-write list 7:B2:04,10,08,0C,04,00,C4
   sudo python3 firmware/tools/decksight.py panel-write status
   sudo python3 firmware/tools/decksight.py panel-write try hf3            # named experiments (`experiments`)
+  sudo python3 firmware/tools/decksight.py test picture                  # rate the 53h settings by eye (A/X)
 
 A selection takes effect at the next panel wake (a refresh-rate change, or the
 screen off and on) and at every wake after it, until a system sleep, a
@@ -57,6 +58,9 @@ EXPERIMENTS = {
                  "until a full shutdown"),
     "osc2-126": (((0x0F, 0xCE, (0x20,)),), "CE 22 split: OSC2 digit 2 (126 MHz) only, OSC1 left at 0",
                  "until a full shutdown"),
+    "osc-default": (((0x0F, 0xCE, (0x00,)),), "the panel's own CE 00 (what Fix v3.3 leaves): undoes Fix v3.5's "
+                    "CE 06 for this boot, so other experiments can be tried with low-brightness colour right",
+                    "until a full shutdown"),
     "osc2-ayn": (((0x0F, 0xCE, (0x50,)),), "CE 52 split: OSC2 digit 5 (AYN) only, OSC1 left at 0",
                  "until a full shutdown"),
     "osc-cal": (((0, 0x80, (0x03,)),), "ICNA3512 datasheet, user command 80h OSCCALIB: UCSCALIB1EN + "
@@ -67,6 +71,22 @@ EXPERIMENTS = {
                "GPO3=TP_VSYNC,GPO4=TP_HSYNC (this panel reads 00 00 00 00 00: all GPO outputs off)",
                "until a full shutdown"),
 }
+# 53h WRCTRL (datasheet p.173): bits 7-6 HBMMODE (gamma threshold: 0 normal, 1 HBM3, 2 HBM2, 3 HBM1 area),
+# 5 BCTL (brightness control on), 3 BCDIMEN (dimming), 2 BCDCEN (DC mode, "when HWENs is 1"), 0 HBMEN.
+# Every wake sends 53 61 (HBM3 area, BCTL, HBM on; r04's 69 without dimming) BEFORE the host list,
+# so these replace it at each wake while selected. For greys turning blue and banding at low brightness.
+WRCTRL_LASTS = "while selected: every wake sends 53 61, then this"
+WRCTRL_EXPERIMENTS = {
+    "wr-dc": (0x65, "53 65: as now plus BCDCEN (DC dimming mode on)"),
+    "wr-normal-area": (0x21, "53 21: as now, but HBMMODE 0 (gamma threshold in the normal area, not HBM3)"),
+    "wr-hbm-off": (0x20, "53 20: brightness control only, HBM off (may lower full brightness)"),
+    "wr-hbm-off-dc": (0x24, "53 24: brightness control, HBM off, DC dimming mode on"),
+    "wr-vendor": (0xE0, "53 E0: what AYN's and the csvke Linux drivers send (\"same as given by vendor\"): "
+                        "HBMMODE 3 (HBM1 area), brightness control, HBM off, no dimming"),
+    "wr-r04": (0x69, "53 69: r04's own value, dimming on (what every build before Fix v3.3 / E26 sent)"),
+}
+for _name, (_value, _source) in WRCTRL_EXPERIMENTS.items():
+    EXPERIMENTS[_name] = (((0, 0x53, (_value,)),), "ICNA3512 datasheet 53h WRCTRL. " + _source, WRCTRL_LASTS)
 
 
 class WriteError(Exception):
@@ -138,6 +158,22 @@ class Bridge:
         return self.reader.write_ram(address, raw)
 
 
+def send_list(bridge, writes):
+    """Select writes (a list of (group, command, parameters)) for every wake; [] selects off."""
+    if not writes:
+        return bridge.write(SELECT, bytes([OFF]))
+    raw = ocm_patch.encode_writes(writes, ocm_patch.WRITES_LIST_MAX)
+    bridge.write(SELECT, bytes([OFF]))                  # never half a list at a wake
+    how = bridge.write(LIST, raw)
+    bridge.write(SELECT, bytes([HOST_LIST]))
+    return how
+
+
+def sent_count(bridge):
+    """Wakes that sent the selected writes since power-up (8-bit, wraps)."""
+    return bridge.read(SENT, 1)[0]
+
+
 def cmd_status(bridge, args):
     select = bridge.read(SELECT, 1)[0]
     print(f"selected: {selection_name(select)}")
@@ -158,10 +194,7 @@ def cmd_select(bridge, args):
 
 def cmd_try(bridge, args):
     writes = [w for name in args.names for w in EXPERIMENTS[name][0]]
-    raw = ocm_patch.encode_writes(writes, ocm_patch.WRITES_LIST_MAX)
-    bridge.write(SELECT, bytes([OFF]))
-    how = bridge.write(LIST, raw)
-    bridge.write(SELECT, bytes([HOST_LIST]))
+    how = send_list(bridge, writes)
     print(f"selected ({how}): {' + '.join(args.names)}: {describe(writes)}")
     for name in args.names:
         print(f"  {name}: lasts {EXPERIMENTS[name][2]}")
@@ -170,10 +203,7 @@ def cmd_try(bridge, args):
 
 def cmd_list(bridge, args):
     writes = [parse_entry(e) for e in args.entries]
-    raw = ocm_patch.encode_writes(writes, ocm_patch.WRITES_LIST_MAX)
-    bridge.write(SELECT, bytes([OFF]))                  # never half a list at a wake
-    how = bridge.write(LIST, raw)
-    bridge.write(SELECT, bytes([HOST_LIST]))
+    how = send_list(bridge, writes)
     print(f"list written ({how}) and selected: {describe(writes)}")
     after_write()
 
@@ -189,9 +219,7 @@ def parse_osc(text):
 def cmd_osc(bridge, args):
     value = parse_osc(args.value)
     writes = [(0x0F, 0xCE, (value,))]
-    bridge.write(SELECT, bytes([OFF]))
-    how = bridge.write(LIST, ocm_patch.encode_writes(writes, ocm_patch.WRITES_LIST_MAX))
-    bridge.write(SELECT, bytes([HOST_LIST]))
+    how = send_list(bridge, writes)
     print(f"selected ({how}): oscillators CE {value:02X} (OSC2 digit {value >> 4:X}, OSC1 digit {value & 15:X}): "
           f"{describe(writes)}")
     print("  lasts until a full shutdown; check it landed with: panel-read request --preset osc, a wake, results")

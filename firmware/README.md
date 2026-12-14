@@ -1,6 +1,6 @@
-# DeckSight bridge fix (Fix v3.5)
+# DeckSight bridge fix (Fix v3.3)
 
-Fix v3.5 is new firmware for the display bridge chip in your Steam Deck (the
+Fix v3.3 is new firmware for the display bridge chip in your Steam Deck (the
 chip between the Deck's processor and the DeckSight OLED), plus an updated Game
 Mode script. It:
 
@@ -12,13 +12,10 @@ Mode script. It:
   Control isn't needed (and must not run). Brightness changes are instant: the
   panel's own slow fade is turned off. HDR highlights in KDE and Steam's
   adaptive brightness work;
-- **adds 81-90 Hz to Game Mode.** The link from the processor to the bridge
+- **adds 81-85 Hz to Game Mode.** The link from the processor to the bridge
   runs twice as fast (2 lanes x 5.4 Gbps), so 80 Hz gets full 8-bit colour and
   there's room above it;
-- **keeps touch clean at 90 Hz.** The panel's oscillator trim (left unset by
-  the stock start-up) is set at every panel start, which takes the panel's own
-  noise out of the touchscreen's way around 90 Hz;
-- **reports its name.** `status` shows `DeckSight Fix v3.5`.
+- **reports its name.** `status` shows `DeckSight Fix v3.3`.
 
 It doesn't change the BIOS.
 
@@ -29,12 +26,14 @@ on one Deck.
 
 ## Known limitations
 
-- 90 Hz is the limit. Around 89.6-91 Hz the touchscreen picks up the panel's
-  own noise; Fix v3.5's oscillator trim (group F `CE 06`, found by measurement:
-  it's undocumented, every vendor script sends `22`) cuts that noise about 20x,
-  to close to 89 Hz's level. 90 Hz needs exactly the timing in
-  `DeckSight-90hz.lua`: more lines per frame bring the noise back and fewer go
-  black. Full investigation and results: `firmware/TOUCH-TIMING-RESULTS.md`.
+- 85 Hz is the limit, not the bridge's pixel clock (that goes well past 200
+  million pixels a second cleanly). Above about 89.6 Hz, and at least through
+  91 Hz, the touchscreen reports phantom/repeated touches: it picks up the
+  panel's own noise. The only thing found to quiet it is the panel's
+  oscillator trim, and every trim value that helps touch also turns the
+  screen green below about 16% brightness. Fix v3.5 shipped that trim and is
+  withdrawn for this reason. Full investigation, test log and results table:
+  `firmware/TOUCH-TIMING-RESULTS.md`.
 - Brightness levels are estimates: the panel's light output hasn't been
   measured.
 - A SteamOS update could change how the driver handles brightness. If the
@@ -57,9 +56,9 @@ It shows what it will do and asks you to type `FLASH`. Then it:
    (`decksight-panel`) and `brightness-wrangler`, if they're installed;
 2. saves a copy of the bridge firmware in `~/decksight-bridge/`. The first time,
    this is your **stock backup**: copy it to another device and keep it;
-3. flashes `firmware/decksight-fix-v3.5.bin` (about 8 minutes; its SHA-256 is
+3. flashes `firmware/decksight-fix-v3.3.bin` (about 8 minutes; its SHA-256 is
    checked first);
-4. installs the 40-90 Hz Game Mode script (`Gamescope/DeckSight-90hz.lua`). Your old
+4. installs the 40-85 Hz Game Mode script (`Gamescope/DeckSight-85hz.lua`). Your old
    `~/.config/gamescope/scripts/DeckSight.lua` is kept as
    `DeckSight.lua.before-fix-v3`.
 
@@ -76,8 +75,8 @@ saved copy in step 2.
 **If you run DeckSight's `install.sh` again** (for example, for a BIOS update),
 **untick "DeckSight Brightness Control"**: it would fight the bridge over the
 brightness. `install.sh` asks which Game Mode script to install: choose
-40-90 Hz (or copy it yourself:
-`cp Gamescope/DeckSight-90hz.lua ~/.config/gamescope/scripts/DeckSight.lua`).
+40-85 Hz (or copy it yourself:
+`cp Gamescope/DeckSight-85hz.lua ~/.config/gamescope/scripts/DeckSight.lua`).
 
 ## Check that it worked
 
@@ -87,7 +86,7 @@ sudo python3 firmware/tools/decksight.py status
 
 You should see:
 
-- `bridge firmware: DeckSight Fix v3.5 (build 0xfe)`, and the name row says `same`
+- `bridge firmware: DeckSight Fix v3.3 (build 0xfc)`, and the name row says `same`
 - `capabilities ... (OLED: the driver uses AUX brightness)`
 - `link caps ... advertised 2 lanes x 5.4 Gbps; in use 2 x 5.4`
 - `wake counters ... bridge start-ups 1, release 0x15 (FIFOs empty ...)`
@@ -95,7 +94,7 @@ You should see:
 - `AUX and the bridge agree.` at the end
 
 Then check by eye: the brightness slider works in both modes, the Game Mode
-refresh slider (Quick Access menu, Performance) goes to 90 with a clean
+refresh slider (Quick Access menu, Performance) goes to 85 with a clean
 picture after each change, and the picture comes back after Game/Desktop
 switches and after sleep.
 
@@ -117,10 +116,14 @@ buttons to press, and gives the desktop back at the end. Results are saved in
 | `sudo python3 firmware/tools/decksight.py test refresh` | 30 refresh-rate switches across 40-90 Hz (`--quick`: 10) | 6 min |
 | `sudo python3 firmware/tools/decksight.py test adaptive` | logs Steam's adaptive brightness while you use Game Mode; then `test adaptive-report` | 5 min |
 
-`sudo python3 firmware/tools/decksight.py panel-read` reads the panel's documented status
-and ID registers through the bridge (`allowed` lists them).
 `sudo python3 firmware/tools/decksight.py test touch-timing` measures touch noise
 (spikes per 1000 reports) at 80, 89 and 90 Hz while you slide a finger slowly.
+`sudo python3 firmware/tools/decksight.py test picture` shows grey and colour
+ramps at a fixed low brightness and lets you rate panel settings blind with the
+controller (A good, X bad); it needs the E29 or Fix v3.5 test firmware.
+
+`sudo python3 firmware/tools/decksight.py panel-read` reads the panel's documented status
+and ID registers through the bridge (`allowed` lists them).
 
 ## Going back
 
@@ -160,9 +163,9 @@ and ID registers through the bridge (`allowed` lists them).
   from its own flash. Only that firmware is rewritten (bridge flash
   `0x1000-0x8FFF`), through the EC's bridge mailbox; every chunk is read back.
   The BIOS, the EC firmware and the panel aren't touched.
-- The image, `firmware/decksight-fix-v3.5.bin`, is the stock Analogix firmware
+- The image, `firmware/decksight-fix-v3.3.bin`, is the stock Analogix firmware
   (v1.06.04, the copy your BIOS carries) plus about 3 KB of new code and data, a
-  few redirects into it, a new version byte (`0xFE`) and CRC. The stock firmware
+  few redirects into it, a new version byte (`0xFC`) and CRC. The stock firmware
   isn't distributed here; see [Build it yourself](#build-it-yourself).
 - What the new code does: puts the panel to sleep before the bridge's video
   output resets and wakes it once the new video is stable (display off, sleep
@@ -171,9 +174,7 @@ and ID registers through the bridge (`allowed` lists them).
   the EC's stock start-up; turns the driver's brightness level (DPCD
   `0x320`) into the panel's brightness command; tells the driver the link can
   run at 5.4 Gbps; serves its name at DPCD `0x380`; reads documented panel
-  registers on request; sets the panel's oscillator trim (`9F 0F, CE 06`) in
-  every panel start; and sends panel register writes the tools ask for
-  (`panel-write`, DPCD `0x3A0`; nothing unless asked, volatile).
+  registers on request.
 
 ### How it's flashed: the EC mailbox
 
@@ -235,8 +236,8 @@ research tools are kept in the `research-archive` git tag.
 
 The image in this folder:
 
-- name `DeckSight Fix v3.5`, version header `01 06 fe`, CRC `0x88161b4b`
-- SHA-256 `7db815fbe25f3d4fe1465c48cc382a59673456d8cc8f0722815e2bb9abe71a48`
+- name `DeckSight Fix v3.3`, version header `01 06 fc`, CRC `0x16e9d080`
+- SHA-256 `bddff5b083c2cf97ee5ca0a99b70e0b4494900f9ca4b5668cb0f2a71e8635bb8`
   (`install` checks it before writing anything)
 
 `firmware/tools/bios/ocm_patch.py` makes the same bytes from your own stock
@@ -244,18 +245,20 @@ backup (`decksight.py backup` while the stock firmware is on the bridge); every
 changed byte is listed by `--audit`:
 
 ```sh
-python3 firmware/tools/bios/ocm_patch.py STOCK_BACKUP.bin decksight-fix-v3.5-rebuilt.bin \
-    --version-build 0xFE --panel-restart --fast-restart \
+python3 firmware/tools/bios/ocm_patch.py STOCK_BACKUP.bin decksight-fix-v3.3-rebuilt.bin \
+    --version-build 0xFC --panel-restart --fast-restart \
     --native-brightness --advertise-oled --follow-panel-enable \
     --bridge-start --advertise-hbr2 --panel-probe --panel-reads \
-    --no-panel-dimming --panel-writes --panel-osc 06 --name "DeckSight Fix v3.5"
-sha256sum decksight-fix-v3.5-rebuilt.bin firmware/decksight-fix-v3.5.bin
+    --no-panel-dimming --name "DeckSight Fix v3.3"
+sha256sum decksight-fix-v3.3-rebuilt.bin firmware/decksight-fix-v3.3.bin
 ```
 
 `decksight.py install --build` does the same build and check for you. Older
-releases: Fix v3.3 (`firmware/decksight-fix-v3.3.bin`, the same build without
-`--panel-writes --panel-osc 06`, with `--version-build 0xFC --name "DeckSight Fix v3.3"`); Fix v1 to v3.2 are in
-the `research-archive` git tag.
+releases (Fix v1 to v3.2) are in the `research-archive` git tag.
+Fix v3.5 (`firmware/decksight-fix-v3.5.bin`, build `0xFE`: this build plus
+`--panel-writes --panel-osc 06`) is withdrawn: clean 90 Hz touch, but green
+below about 16% brightness. If you installed it, run `decksight.py install`
+again to go back to Fix v3.3.
 
 ## For developers
 
