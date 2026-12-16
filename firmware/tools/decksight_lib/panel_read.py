@@ -31,9 +31,12 @@ import sys
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD = 0xF8
-BUILDS = (0xF8, 0xF9, 0xFA, 0xFC, 0xFD, 0xFE) # Fix v3.1 (E24); Fix v3.2 (E25), E26, Fix v3.3 and E29 have the same reader
-GROUP_BUILDS = (0xFD, 0xFE)                 # E29: the reads' group (9F n) is DPCD 0x37D
+BUILDS = (0xF8, 0xF9, 0xFA, 0xFC, 0xFD, 0xFE, 0xC0, 0xC1, 0xC2, 0xC3) # Fix v3.1 (E24); Fix v3.2 (E25), E26, Fix v3.3 and E29 have the same reader
+GROUP_BUILDS = (0xFD, 0xFE, 0xC2, 0xC3)                # E29: the reads' group (9F n) is DPCD 0x37D
 GROUP = 0x37D
+DIAG_BUILDS = (0xC3,)                   # E34: --skip (DPCD 0x37E): every read but the first asks for skip +
+SKIP = 0x37E                            # length bytes and keeps the last length (past 32 bytes, e.g. A2's 128)
+MAX_SKIP_TOTAL = 255                    # skip + length: one byte (the maximum return size the reader asks for)
 REQUEST, STATUS = 0x33E, 0x33F          # DPCD (zone 3, AUX)
 LIST = 0x360                            # DPCD 0x360-0x36F: (command, length) x 8, length 0 ends
 PAGE = 0x13                             # the same RAM through the bridge mailbox: page 0x13
@@ -46,9 +49,24 @@ READ_BIT = 0x01
 ALLOWED = {
     0x05: (1, "DSI error count"), 0x0A: (1, "power mode"), 0x0B: (1, "address mode"),
     0x0E: (1, "signal mode"), 0x0F: (1, "self-diagnostic"), 0x43: (1, "upscaler (42h read back)"),
-    0x49: (1, "DSI mode (48h read back)"), 0x52: (2, "brightness"), 0x54: (1, "control display"),
+    0x49: (1, "DSI mode (48h read back)"), 0x54: (1, "control display"),
+    # brightness (datasheet p.169-191, 219-220): DBV is 13-bit (0-1FFFh), two areas + ELVSS offset
+    0x52: (5, "brightness: DBV1 hi, lo, DBV2 hi, lo, ELVSS offset (51h read back)"),
+    0x56: (2, "ACL: ACL_CMD[9:8] + mode (00 off, 1-3 rate), ACL_CMD[7:0] (55h read back)"),
+    0x5E: (2, "MCL, max current limit [9:8], [7:0] (5Dh read back)"),
+    0x58: (1, "image enhancement (57h read back: CE, paper, HDR, sunlight, sharpness, contrast)"),
+    0x5A: (1, "colour mode (59h read back)"),
+    0x84: (1, "BR status, low byte"), 0x85: (1, "BR status, high byte"),
+    0x0D: (1, "image mode"),
+    # identity (p.250-256)
+    0xA1: (24, "DDB: supplier ID and module model/revision (OTP)"),
+    0xAA: (1, "first checksum of the user command registers"),
+    0xAF: (1, "continue checksum of the user command registers"),
+    0xB1: (19, "UDI: user defined information (module maker's block)"),
     0x8F: (1, "error flags"), 0xA0: (27, "chip ID (35 12 = ICNA3512, revision, lot)"),
-    0xA2: (8, "PPS held by the panel"), 0xDA: (1, "ID1"), 0xDB: (1, "ID2"), 0xDC: (1, "ID3"),
+    0xA2: (8, "PPS held by the panel (128 bytes: E34 --skip for the rest)"),
+    0xA9: (8, "PPS, continued from where A2 stopped (p.253)"),
+    0x72: (1, "temperature the host gave (71h read back; default 00)"), 0xDA: (1, "ID1"), 0xDB: (1, "ID2"), 0xDC: (1, "ID3"),
     **{c: (3, f"colour coordinates {c:02X}h") for c in range(0x73, 0x7D)},
 }
 # --group n: manufacturer registers, (group, command): (length, name). Only those AYN's
@@ -65,6 +83,9 @@ MANUFACTURER = {
     (2, 0xDD): (6, "SRC chop"), (2, 0xDE): (6, "GMA chop"),
     (2, 0xB7): (16, "step-up control 1"), (2, 0xB8): (13, "step-up control 2 (VGL)"),
     (15, 0xCE): (1, "oscillators (Chipone CE 22 = 126 MHz both; AYN CE 52)"),
+    # DSC (Chipone bench script): C6 decoders/slices (11 8A = 2 x 540, 11 88 = 1 x 1080), C7-C9 = PPS bytes 0-87
+    (1, 0xC6): (2, "DSC decoders and slice width"), (1, 0xC7): (31, "PPS copy, bytes 0-31 (31 fit after 0A)"),
+    (1, 0xC8): (31, "PPS copy, bytes 32-63 (31 fit after 0A)"), (1, 0xC9): (24, "PPS copy, bytes 64-87"),
 }
 # The first read of a run only returns 4 good bytes, then repeats them (B2, B3, CB on the Deck,
 # 2026-12-13; the same registers read fine in second place or later). So every group preset
@@ -76,12 +97,22 @@ GROUP_PRESETS = {name: (group, (FIRST, *reads)) for name, (group, reads) in {
     "wd": (7, ((0xD5, 15), (0xD9, 15))),
     "sync": (2, ((0xEF, 5), (0xD6, 6), (0xDD, 6), (0xDE, 6))),
     "power": (2, ((0xB7, 16), (0xB8, 13))),
-    "osc": (15, ((0xCE, 1),))}.items()}
+    "osc": (15, ((0xCE, 1),)),
+    "dsc": (1, ((0xC6, 2), (0xC9, 24)))}.items()}
 PRESETS = {
     "status": ((0xDA, 1), (0xDB, 1), (0xDC, 1), (0x0A, 1), (0x0E, 1), (0x0F, 1), (0x05, 1), (0x54, 1)),
     "ids": ((0xDA, 1), (0xDB, 1), (0xDC, 1), (0xA0, 27)),
     "colour-1": tuple((c, 3) for c in range(0x73, 0x78)),
     "colour-2": tuple((c, 3) for c in range(0x78, 0x7D)),
+    # the brightness cap (2026-12-16): power mode first (absorbs a bad first read), then 51/53/55/5D/57 read
+    # back and the BR status
+    "brightness": ((0x0A, 1), (0x52, 5), (0x54, 1), (0x56, 2), (0x5E, 2), (0x58, 1), (0x84, 1), (0x85, 1)),
+    # module identity: the DDB, then the UDI block and checksums (32 bytes a run, so two presets)
+    "ddb": ((0x0A, 1), (0xA1, 24)),
+    "udi": ((0x0A, 1), (0xB1, 19), (0xAA, 1), (0xAF, 1)),
+    # 0E before 05: reading 05 clears 05 and 0E bit 0 (p.62)
+    "errors": ((0x0A, 1), (0x0E, 1), (0x0F, 1), (0x05, 1), (0x8F, 1), (0x72, 1), (0x54, 1)),
+    "scaler": ((0x0A, 1), (0x43, 1), (0x49, 1), (0x0E, 1), (0x05, 1)),
 }
 
 
@@ -116,6 +147,20 @@ def parse_list(items, group=0):
         reads.append((cmd, length))
     check_list(reads)
     return tuple(reads)
+
+
+def skip_list(commands, group, skip):
+    """--skip: one command, read second after the power-mode read that absorbs a bad first read."""
+    if not 1 <= skip <= MAX_SKIP_TOTAL - 1:
+        raise ReadError(f"--skip must be 1-{MAX_SKIP_TOTAL - 1}")
+    if not commands or len(commands) != 1:
+        raise ReadError("--skip takes exactly one command (e.g. A2:31 --skip 32); 0A is read first for you")
+    (cmd, length), = parse_list(commands, group)
+    if length > MAX_BYTES - FIRST[1]:
+        raise ReadError(f"with --skip the command gets {MAX_BYTES - FIRST[1]} bytes at most (0A takes one)")
+    if skip + length > MAX_SKIP_TOTAL:
+        raise ReadError(f"skip + length must be at most {MAX_SKIP_TOTAL}")
+    return (FIRST, (cmd, length))
 
 
 def check_list(reads):
@@ -155,7 +200,29 @@ def note(cmd, data):
     if cmd == 0x05:
         return f"{data[0] & 0x7F} errors" + (" (overflowed)" if data[0] & 0x80 else "")
     if cmd == 0x52:
-        return f"{int.from_bytes(data, 'big'):#x}"
+        # 51h is sent high byte first on the Deck (that order changes the brightness as expected);
+        # the datasheet table lists DBV[7:0] first, so both readings are shown for the first area
+        if len(data) < 2:
+            return f"{int.from_bytes(data, 'big'):#x}"
+        hi_first = ((data[0] & 0x1F) << 8) | data[1]
+        lo_first = ((data[1] & 0x1F) << 8) | data[0]
+        out = f"DBV1 {hi_first:#06x} (high byte first; {lo_first:#06x} if low byte first)"
+        if len(data) >= 4:
+            out += f", DBV2 {((data[2] & 0x1F) << 8) | data[3]:#06x}"
+        if len(data) >= 5:
+            v = data[4]
+            out += f", ELVSS offset {'on' if v & 0x80 else 'off'} {'-' if v & 0x40 else '+'}{v & 0x3F}"
+        return out
+    if cmd in (0x54,):
+        v = data[0]
+        area = ("normal", "HBM3", "HBM2", "HBM1")[v >> 6]
+        return (f"max gamma threshold {area} area, brightness control {'on' if v & 0x20 else 'off'}, "
+                f"dimming {'on' if v & 8 else 'off'}, DC {'on' if v & 4 else 'off'}, HBM {'on' if v & 1 else 'off'}")
+    if cmd == 0x56 and len(data) >= 2:
+        mode = ("off", "rate 1", "rate 2", "rate 3")[data[0] & 3]
+        return f"ACL {mode}, ACL_CMD {((data[0] >> 6) << 8) | data[1]}"
+    if cmd == 0x5E and len(data) >= 2:
+        return f"MCL {((data[0] & 3) << 8) | data[1]}"
     if cmd == 0xA0 and len(data) >= 2:
         return "ICNA3512" if data[:2] == b"\x35\x12" else f"NOT 35 12: {data[:2].hex(' ')}"
     if cmd == 0x49:
@@ -213,6 +280,15 @@ def cmd_request(bridge, args, out):
         raise ReadError(f"--group needs E29 (build {GROUP_BUILDS[0]:#04x}); this one is {bridge.build:#04x}")
     reads = (GROUP_PRESETS[args.preset][1] if args.preset in GROUP_PRESETS else PRESETS[args.preset] if args.preset
              else parse_list(args.commands, group) if args.commands else None)
+    skip = getattr(args, "skip", 0) or 0
+    if bridge.build in DIAG_BUILDS:
+        if skip:
+            reads = skip_list(args.commands, group, skip)
+        bridge.write_ram(SKIP, bytes([skip]))   # always: an old skip must not stay
+        if skip:
+            out(f"skip: {skip} (the second read keeps bytes {skip}-{skip + reads[1][1] - 1})")
+    elif skip:
+        raise ReadError(f"--skip needs E34 (build {DIAG_BUILDS[0]:#04x}); this one is {bridge.build:#04x}")
     if reads is not None:
         how = bridge.write_list(encode(reads))
         out(f"list written ({how}): " + " ".join(f"{c:02X}:{n}" for c, n in reads))
@@ -240,6 +316,7 @@ def cmd_results(bridge, args, out):
     data = bridge.ram(DATA, DATA_END - DATA)
     counts = bridge.ram(COUNTS, MAX_COMMANDS)
     silent = status >> 4
+    skip = bridge.ram(SKIP & 0xFF, 1)[0] if bridge.build in DIAG_BUILDS else 0
     out(f"{done} of {len(reads)} commands read" + (f"; {silent} showed no reply (link reset after)" if silent else ""))
     at = 0
     for i, (cmd, length) in enumerate(reads[:done]):
@@ -249,6 +326,8 @@ def cmd_results(bridge, args, out):
         name = allowed(group).get(cmd, (0, "?"))[1]
         text = note(cmd, reply) if any(reply) else ""
         flag = "" if counts[i] else "  (status bit never showed a reply)"
+        if skip and i:
+            name, text = f"{name[:30]} (bytes {skip}-{skip + length - 1})", ""
         out(f"  {cmd:02X}h {name:42} {reply.hex(' ')}" + (f"  -> {text}" if text else "") + flag)
     out(f"read FIFO before the reads: {bridge.ram(BASELINE, 4).hex(' ')}")
     return 0
@@ -284,6 +363,8 @@ def main(argv=None):
     req.add_argument("--preset", choices=tuple(PRESETS) + tuple(GROUP_PRESETS),
                      help="a ready-made list (E29 group presets: " + ", ".join(GROUP_PRESETS) + ")")
     req.add_argument("--group", type=int, default=0, help="E29: manufacturer group to read (1, 2, 7 or 15; default 0)")
+    req.add_argument("--skip", type=int, default=0, help="E34: one command, its first SKIP bytes thrown away "
+                                                         "(e.g. A2:31 --skip 31 for PPS bytes 31-61)")
     res = sub.add_parser("results", help="show the last reads")
     sub.add_parser("allowed", help="list the commands that can be read")
     for p in (req, res):
@@ -301,7 +382,9 @@ def main(argv=None):
     if not re.fullmatch(r"[A-Za-z0-9_-]{0,32}", args.label):
         parser.error("--label: letters, digits, - and _ only")
     try:
-        if args.command == "request" and args.commands:
+        if args.command == "request" and args.skip:
+            skip_list(args.commands, args.group, args.skip)   # check before touching anything
+        elif args.command == "request" and args.commands:
             parse_list(args.commands, args.group)   # check before touching anything
     except ReadError as error:
         sys.exit(f"error: {error}")

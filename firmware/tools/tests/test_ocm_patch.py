@@ -897,6 +897,18 @@ class BrightnessCurve(unittest.TestCase):
             self.assertEqual(min(table) == 0x280, gamma is None or self.unlimited(0, gamma) <= 0x280)
             self.assertEqual(table[496_000 >> 9], 0x900)
 
+    def test_test_levels_only_above_the_driver_range(self):
+        for gamma in (None, 2.2):
+            plain = ocm_patch.brightness_table(gamma)
+            test = ocm_patch.brightness_table(gamma, test_levels=True)
+            last_driver = ocm_patch.MAX_NITS * 1000 >> 9
+            self.assertEqual(test[:last_driver + 1], plain[:last_driver + 1])   # everyday brightness unchanged
+            for entry, level, _ in ocm_patch.TEST_LEVELS:
+                self.assertEqual(test[ocm_patch.test_level_millinits(entry) >> 9], level)
+                self.assertGreater(ocm_patch.test_level_millinits(entry), ocm_patch.MAX_NITS * 1000)
+            self.assertTrue(all(v <= ocm_patch.DBV_PANEL_MAX or v == ocm_patch.R03_LEVEL for v in test))
+            self.assertEqual(test[-1], 0x900)                                   # clamped values land on 0x0900
+
     @staticmethod
     def unlimited(slider, gamma):
         """The level the curve would use without the 0x280 floor."""
@@ -944,6 +956,21 @@ class GammaBrightnessImage(unittest.TestCase):
         for gamma in (0.5, 3.5):
             with self.assertRaises(ocm_patch.PatchError):
                 ocm_patch.build(self.stock, brightness_gamma=gamma, **self.OPTIONS)
+
+    def test_test_levels_need_native_brightness(self):
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, panel_restart=True, brightness_test_levels=True)
+
+    def test_test_levels_change_only_the_top_of_the_table(self):
+        plain = ocm_patch.build(self.stock, **self.OPTIONS).data
+        test = ocm_patch.build(self.stock, brightness_test_levels=True, **self.OPTIONS).data
+        first = min(e for e, _, _ in ocm_patch.TEST_LEVELS)
+        table = bytes(plain).find(bytes(v for x in ocm_patch.brightness_table()[:64] for v in (x >> 8, x & 0xFF)))
+        self.assertGreater(table, 0)
+        changed = [i for i in range(len(plain)) if plain[i] != test[i]]
+        self.assertTrue(changed)
+        self.assertTrue(all(table + 2 * first <= i < table + 2 * ocm_patch.BL_TABLE_ENTRIES
+                            or i >= ocm_patch.CRC_OFFSET for i in changed))
 
 
 @unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
@@ -3196,6 +3223,103 @@ class PanelWrites(FixV32Reads):
             ocm_patch.build(self.stock, panel_writes=True, panel_restart=True)
         with self.assertRaises(ocm_patch.PatchError):
             ocm_patch.encode_writes(((7, 0xD3, tuple(range(27))),), 29)     # 31 bytes
+
+
+class PanelDiag(PanelWrites):
+    """E34 (--panel-diag): every E29 test (slot 0 and no skip, as at power-up),
+    plus the write slots in DPCD 0x3BF (1: FD 5A 5A + the writes just before sleep
+    out; 2: the same just after display on; anything else: nothing) and the
+    reader skip in DPCD 0x37E (asks for skip + length, keeps the last length)."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        image = ocm_patch.Image(cls.stock)
+        cls.labels = ocm_patch.patch_panel_restart(image, True, True, True, None, True, True, True, True, True,
+                                                   True, True, True, reads=True, writes=True, diag=True)
+        cls.data = image.finish()
+
+    UNLOCK_PACKETS = [ocm_patch.UNLOCK, (0x6C, 0x0339)]
+
+    def wake_when(self, when, select, listing=b""):
+        cpu, st = self.machine(instructions_per_tick=400)
+        x = _PanelXdata(0x10000, lambda: st["ticks"], self.REPLIES)
+        x[:] = cpu.xdata
+        cpu.xdata = x
+        x[ocm_patch.ASLEEP], x[0xC034] = 1, 1
+        x[ocm_patch.WRITES_SELECT] = select
+        x[ocm_patch.WRITES_LIST:ocm_patch.WRITES_LIST + 29] = bytes(listing).ljust(29, b"\xee")
+        x[ocm_patch.WRITES_SENT] = 7
+        x[ocm_patch.WRITES_WHEN] = when
+        x.log.clear()
+        cpu.call(self.labels["restart"], 80_000_000)
+        return cpu, st
+
+    WRITES = ((0, 0x48, (0x13,)), (0x0F, 0xCE, (0x06,)))
+
+    def test_slot_0_is_e29s_place(self):
+        cpu, _ = self.wake_when(0, 0xFF, ocm_patch.encode_writes(self.WRITES, 29))
+        self.assertEqual(self.dsi_writes(cpu), self.expected(self.WRITES))
+        self.assertEqual(cpu.xdata[ocm_patch.WRITES_SENT], 8)
+
+    def test_slot_1_unlocks_and_writes_just_before_sleep_out(self):
+        cpu, st = self.wake_when(1, 0xFF, ocm_patch.encode_writes(self.WRITES, 29))
+        e11 = self.e11_wake()
+        at = e11.index((0x6C, 0x1105))
+        self.assertEqual(self.dsi_writes(cpu), e11[:at] + self.UNLOCK_PACKETS + self.packets(self.WRITES) + e11[at:])
+        self.assertEqual(cpu.xdata[ocm_patch.WRITES_SENT], 8)
+        self.assertEqual(cpu.xdata[0xC034], 0)
+        self.assertLessEqual(st["max_sp"], 0xEF + 8)
+
+    def test_slot_2_unlocks_and_writes_just_after_display_on(self):
+        for number, (name, writes) in ((0xFF, ("list", self.WRITES)), (1, ocm_patch.WRITE_PRESETS[0])):
+            with self.subTest(select=name):
+                listing = ocm_patch.encode_writes(writes, 29) if number == 0xFF else b""
+                cpu, _ = self.wake_when(2, number, listing)
+                e11 = self.e11_wake()
+                at = e11.index((0x6C, 0x2905)) + 1
+                self.assertEqual(self.dsi_writes(cpu), e11[:at] + self.UNLOCK_PACKETS + self.packets(writes) + e11[at:])
+                self.assertEqual(cpu.xdata[ocm_patch.WRITES_SENT], 8)
+
+    def test_a_slot_with_nothing_selected_or_an_unknown_slot_sends_nothing(self):
+        for when, select in ((1, 0), (2, 0), (3, 0xFF), (0xFF, 1)):
+            with self.subTest(when=when, select=select):
+                cpu, _ = self.wake_when(when, select, ocm_patch.encode_writes(self.WRITES, 29))
+                self.assertEqual(self.dsi_writes(cpu), self.e11_wake())
+                self.assertEqual(cpu.xdata[ocm_patch.WRITES_SENT], 7)
+
+    def test_reader_skip(self):
+        replies = dict(self.REPLIES)
+        replies[0xA2] = bytes(range(0x10, 0x90))                # a 128-byte PPS
+        for skip, length in ((0, 8), (31, 31), (96, 31), (120, 8)):
+            with self.subTest(skip=skip):
+                cpu, _ = self.asleep(reads=((0x0A, 1), (0xA2, length)), replies=replies)
+                cpu.xdata[ocm_patch.READS_SKIP] = skip
+                self.probe_pass(cpu)
+                x = cpu.xdata
+                h = [v for r, v in self.dsi_writes(cpu) if r == 0x6C]
+                self.assertIn(1 << 8 | 0x37, h)                 # the first read: no skip
+                self.assertIn((skip + length) << 8 | 0x37, h)   # then skip + length
+                self.assertEqual(x[ocm_patch.READS_DATA], replies[0x0A][0])
+                self.assertEqual(bytes(x[ocm_patch.READS_DATA + 1:ocm_patch.READS_DATA + 1 + length]),
+                                 replies[0xA2][skip:skip + length])
+                self.assertEqual(bytes(x[ocm_patch.READS_DATA + 1 + length:ocm_patch.READS_DATA_END]),
+                                 bytes(31 - length))
+                self.assertEqual(x[ocm_patch.READS_DONE], 2)
+                self.assertEqual(x.fifo, [])                    # every word popped
+                self.assertEqual(x[ocm_patch.STATE], 0xA1)
+
+    def test_start_up_clears_the_skip(self):
+        options = dict(self.OPTIONS, panel_dimming=False, name="DeckSight E34 diagnostics")
+        data = bytes(ocm_patch.build(self.stock, panel_writes=True, panel_diag=True, **options).data)
+        cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = bytearray(b"\xa5" * 0x10000)
+        cpu.call(data[ocm_patch.INIT_CALL + 1] << 8 | data[ocm_patch.INIT_CALL + 2], 10_000)
+        self.assertEqual(cpu.xdata[ocm_patch.READS_SKIP], 0)
+        self.assertEqual(cpu.xdata[ocm_patch.WRITES_WHEN], 0)
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, panel_diag=True, **options)
 
 
 class PanelOsc(PanelWrites):

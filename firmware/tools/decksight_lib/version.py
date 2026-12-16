@@ -16,10 +16,16 @@ BUILD_PAGE, BUILD_REGISTER = 0x01, 0x99
 
 STOCK_BUILD = 0x04
 BUILDS = {STOCK_BUILD: "stock Valve v1.06.04", 0xDE: "Fix v1", 0xE3: "Fix v2", 0xEB: "Fix v3",
-          0xF8: "Fix v3.1", 0xF9: "Fix v3.2", 0xFC: "Fix v3.3", 0xFE: "Fix v3.5 (withdrawn)"}
+          0xF8: "Fix v3.1", 0xF9: "Fix v3.2", 0xFC: "Fix v3.3", 0xFE: "Fix v3.5 (withdrawn)",
+          0xC0: "E32 draft (never flashed)", 0xC1: "E32 brightness test",
+          0xC2: "E33 brightness + 53 test",
+          0xC3: "E34 brightness + diagnostics"}
 # Builds whose firmware sets the brightness itself (DeckSight Brightness Control
 # must stay off): Fix v2 onwards and every test build between them.
-NATIVE_BRIGHTNESS_BUILDS = tuple(range(0xE2, 0xFF))
+NATIVE_BRIGHTNESS_BUILDS = tuple(range(0xE2, 0xFF)) + (0xC0, 0xC1, 0xC2, 0xC3)
+# Build bytes 0xD5-0xFE are used up: test builds from E32 on count from 0xC0.
+BRIGHTNESS_TEST_BUILDS = (0xC1, 0xC2, 0xC3)   # E32: Fix v3.3 + --brightness-test-levels; E33: + --panel-writes; E34: + --panel-diag
+DIAG_BUILDS = (0xC3,)                       # E34: write slot (DPCD 0x3BF) and reader skip (0x37E)
 
 
 def parse_name(block):

@@ -31,8 +31,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "bios"))
 import ocm_patch  # noqa: E402
 
-BUILDS = (0xFD, 0xFE)
+BUILDS = (0xFD, 0xFE, 0xC2, 0xC3)
 SELECT, LIST, SENT = 0x3A0, 0x3A1, 0x3BE                # DPCD (zone 7, AUX)
+DIAG_BUILDS = (0xC3,)                                   # E34: when the writes go (DPCD 0x3BF)
+WHEN = 0x3BF
+WHEN_NAMES = {"init": (0, "after the wake's init (9F 01 + B4), before video starts (E29's place)"),
+              "before-sleep-out": (1, "asleep, just before sleep out (11h), after FD 5A 5A"),
+              "after-display-on": (2, "just after display on (29h), video running, after FD 5A 5A")}
 OFF, HOST_LIST = 0, 0xFF
 # (group, command): parameters, as AYN sends them
 REGISTERS = {(g, c): len(p) for _, writes in ocm_patch.WRITE_PRESETS for g, c, p in writes}
@@ -42,6 +47,12 @@ EXPERIMENTS = {
     "hf3": (((0, 0x48, (0x33,)),),
             "Chipone bench, video mode: R48 33 //120Hz. HF3 = the panel's own per-mode set made for a "
             "1956-line frame (group 7 CE ..07 A4), our bridge's frame length",
+            "until a wake without it: the wake itself sends 48 03 first"),
+    # 48h bits 5-4 HFR_MODE (datasheet p.166: "Power, GOA and Source timing can be set in 60Hz and 90Hz
+    # mode separately"); bits 1-0 kept at 11 (video, GRAM bypass). Never measured with CE 00.
+    "hf1": (((0, 0x48, (0x13,)),), "ICNA3512 datasheet 48h WRDSIM: HF1 timing set, video bypass",
+            "until a wake without it: the wake itself sends 48 03 first"),
+    "hf2": (((0, 0x48, (0x23,)),), "ICNA3512 datasheet 48h WRDSIM: HF2 timing set, video bypass",
             "until a wake without it: the wake itself sends 48 03 first"),
     "osc-126": (((0x0F, 0xCE, (0x22,)),),
                 "Chipone bench and Linux icna35xx driver: RCE 22 //OSC2 126M,OSC1 126M",
@@ -146,7 +157,8 @@ class Bridge:
             raise
         if self.build not in BUILDS:
             self.close()
-            raise WriteError(f"needs Fix v3.5 (build 0xfe) or the E29 test firmware (0xfd); this one is {self.build:#04x}")
+            raise WriteError(f"needs Fix v3.5 (build 0xfe), E29 (0xfd), E33 (0xc2) or E34 (0xc3); "
+                             f"this one is {self.build:#04x}")
 
     def close(self):
         self.reader.close()
@@ -169,6 +181,19 @@ def send_list(bridge, writes):
     return how
 
 
+def when_name(value):
+    return next((name for name, (v, _) in WHEN_NAMES.items() if v == value), f"{value:#04x} (no such slot: nothing is sent)")
+
+
+def set_when(bridge, name):
+    """E34: choose the wake slot for the writes; other builds only have "init"."""
+    if bridge.build not in DIAG_BUILDS:
+        if name != "init":
+            raise WriteError(f"choosing when needs E34 (build {DIAG_BUILDS[0]:#04x}); this one is {bridge.build:#04x}")
+        return None
+    return bridge.write(WHEN, bytes([WHEN_NAMES[name][0]]))
+
+
 def sent_count(bridge):
     """Wakes that sent the selected writes since power-up (8-bit, wraps)."""
     return bridge.read(SENT, 1)[0]
@@ -182,6 +207,16 @@ def cmd_status(bridge, args):
     elif 1 <= select <= len(ocm_patch.WRITE_PRESETS):
         print("  " + describe(ocm_patch.WRITE_PRESETS[select - 1][1]))
     print(f"wakes that sent writes since power-up: {bridge.read(SENT, 1)[0]} (8-bit)")
+    if bridge.build in DIAG_BUILDS:
+        name = when_name(bridge.read(WHEN, 1)[0])
+        print(f"sent: {name}" + (f" ({WHEN_NAMES[name][1]})" if name in WHEN_NAMES else ""))
+
+
+def cmd_when(bridge, args):
+    how = set_when(bridge, args.slot)
+    print(f"writes go ({how}): {args.slot}: {WHEN_NAMES[args.slot][1]}")
+    print("This stays until the bridge powers off (system sleep, Game/Desktop switch, shutdown); back to init then.")
+    after_write()
 
 
 def cmd_select(bridge, args):
@@ -243,6 +278,8 @@ def main(argv=None):
                                      "digits: volatile, a full shutdown restores 00")
     osc.add_argument("value", metavar="CE")
     sub.add_parser("status", help="what is selected, and how many wakes sent it")
+    wh = sub.add_parser("when", help="E34: where in the wake the writes go (default init)")
+    wh.add_argument("slot", choices=tuple(WHEN_NAMES))
     sel = sub.add_parser("select", help="choose a preset, or off")
     sel.add_argument("preset", choices=[name for name, _ in ocm_patch.WRITE_PRESETS] + ["off"])
     lst = sub.add_parser("list", help="send your own values to the presets' registers")
@@ -273,7 +310,7 @@ def main(argv=None):
         sys.exit(f"error: {error}")
     try:
         {"status": cmd_status, "select": cmd_select, "list": cmd_list, "try": cmd_try,
-         "osc": cmd_osc}[args.command](bridge, args)
+         "osc": cmd_osc, "when": cmd_when}[args.command](bridge, args)
     except (WriteError, OSError) as error:
         sys.exit(f"error: {error}")
     finally:

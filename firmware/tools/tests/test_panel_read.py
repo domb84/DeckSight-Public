@@ -62,7 +62,7 @@ class PanelRead(unittest.TestCase):
                 self.assertTrue(all(c in pr.ALLOWED for c, _ in reads))
 
     def test_parse_list(self):
-        self.assertEqual(pr.parse_list(["0A", "a0:27", "52"]), ((0x0A, 1), (0xA0, 27), (0x52, 2)))
+        self.assertEqual(pr.parse_list(["0A", "a0:26", "52"]), ((0x0A, 1), (0xA0, 26), (0x52, 5)))
         for bad in (["B0"], ["0A:0"], ["0A:33"], ["A0", "A0"], ["xx"], [], ["0A"] * 9):
             with self.subTest(bad), self.assertRaises(pr.ReadError):
                 pr.parse_list(bad)
@@ -105,7 +105,7 @@ class GroupReads(unittest.TestCase):
 
     def test_layout_matches_the_firmware(self):
         self.assertEqual(pr.PAGE << 8 | (pr.GROUP & 0xFF), ocm_patch.READS_PAGE)
-        self.assertEqual(pr.GROUP_BUILDS, (0xFD, 0xFE))
+        self.assertEqual(pr.GROUP_BUILDS, (0xFD, 0xFE, 0xC2, 0xC3))   # E29, Fix v3.5, E33, E34
 
     def test_group_lists_only_ayns_registers(self):
         written = {(g, c): len(p) for _, w in ocm_patch.WRITE_PRESETS for g, c, p in w}

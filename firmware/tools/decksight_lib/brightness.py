@@ -18,7 +18,7 @@ SINK_CAP, LEVEL, CONTROL, ENABLE, WAKE = 0x317, 0x320, 0x32E, 0x32F, 0x332
 OLED_BIT = 0x10
 DPCD_PAGE = 0x13                    # bridge page for DPCD 0x300-0x3FF
 FIX_BUILD = 0xFC                    # Fix v3.3
-V33_BUILDS = (FIX_BUILD, 0xFD, 0xFE)      # Fix v3.3, E29 and the withdrawn Fix v3.5: same registers
+V33_BUILDS = (FIX_BUILD, 0xFD, 0xFE, 0xC0, 0xC1, 0xC2, 0xC3)      # Fix v3.3, E29 and the withdrawn Fix v3.5: same registers
 RATES = {0x0A: "2.7", 0x14: "5.4"}
 
 

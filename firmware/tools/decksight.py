@@ -19,6 +19,10 @@
                                                               touch paint trail (for touchscreen debugging)
   sudo python3 firmware/tools/decksight.py test picture      rate panel settings (53h) by eye on grey ramps,
                                                               A good / X bad (for banding at low brightness)
+  sudo python3 firmware/tools/decksight.py test brightness-power  E32 only: battery power on full white at
+                                                              higher panel levels (charger unplugged)
+  sudo python3 firmware/tools/decksight.py test brightness-steps  E32 only: step through the brightness by eye
+                                                              on a test pattern, bottom to panel maximum
        python3 firmware/tools/decksight.py test media        make the HDR test clips once (no sudo)
   sudo python3 firmware/tools/decksight.py panel-read ...    read the panel's registers (request / results / allowed)
   sudo python3 firmware/tools/decksight.py panel-write ...   E29 / Fix v3.5 (withdrawn) only: panel register writes in every wake
@@ -38,7 +42,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from decksight_lib import bridge  # noqa: E402
 
 TESTS = ("features", "wake", "refresh", "adaptive", "adaptive-report", "touch-diag", "touch-timing", "media",
-         "picture")
+         "picture", "brightness-power", "brightness-steps")
 
 
 def cmd_status(args):
@@ -73,6 +77,12 @@ def cmd_test(args):
     name, rest = args.name, args.rest
     if name == "media":
         return media.main(rest)
+    if name == "brightness-steps":
+        from decksight_lib import brightness_steps
+        return brightness_steps.main(rest)
+    if name == "brightness-power":
+        from decksight_lib import brightness_power
+        return brightness_power.main(rest)
     if name == "picture":
         from decksight_lib import picture_test
         return picture_test.main(rest)
