@@ -983,6 +983,22 @@ def remove_hdr(home):
     return "removed " + ", ".join(removed) + "; turned HDR off for the current session too"
 
 
+def install_tests(uid):
+    """Add the Game Mode test menu to Steam as the desktop user (it refuses root and
+    needs the user's session to reach Steam). Returns a summary; never fails the install."""
+    user = os.environ.get("SUDO_USER")
+    env = [f"XDG_RUNTIME_DIR=/run/user/{uid}", f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus"]
+    env += [f"{k}={os.environ[k]}" for k in ("DISPLAY", "WAYLAND_DISPLAY") if os.environ.get(k)]
+    cmd = ["sudo", "-u", user, "-H", "env", *env, sys.executable, os.path.join(TOOLS, "decksight.py"),
+           "menu", "--add-to-steam"]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    last = (result.stdout + result.stderr).strip().splitlines()
+    if result.returncode:
+        return ("couldn't add it (" + (last[-1] if last else f"exit {result.returncode}") + "); run without sudo: "
+                "python3 firmware/tools/decksight.py menu --add-to-steam")
+    return last[-1] if last else "added"
+
+
 def cmd_install_v3(args):
     image, source = fix_v3_image(args.build)
     if not os.path.exists(FIX_V3_LUA):
@@ -1007,15 +1023,16 @@ def cmd_install_v3(args):
                  + (" If the bridge firmware is broken, add --recovery." if state in RECOVERY_STATES else ""))
     found = old_services(home)
     want_lua = ask_yes_no("\nInstall the 40-85 Hz Game Mode script (Gamescope/DeckSight-85hz.lua)?", True)
-    want_hdr = ask_yes_no("Enable KDE's HDR mode (wide colour gamut + the measured ICC profile)? This is "
-                          "experimental and trades off against KDE's EDR highlights - you can turn it off "
-                          "again later.", False)
+    want_tests = ask_yes_no("Add the DeckSight Tests menu to Steam (controller screen tests for Game Mode)?", True)
     if not args.no_backup:
         have = stock_backup()
         args.no_backup = not ask_yes_no(
             "Save the current bridge firmware to ~/decksight-bridge before flashing? "
             + (f"(You already have a stock backup: {have})" if have
                else "(Recommended: there's no stock backup yet, and restore needs one.)"), True)
+    want_hdr = ask_yes_no("Enable KDE's HDR mode (wide colour gamut + the measured ICC profile)? This is "
+                          "experimental and trades off against KDE's EDR highlights - you can turn it off "
+                          "again later.", False)
     print("\nFix v3.6 install. This will:")
     print("  1. remove " + (", ".join(what for _, what in found) if found
                             else "the old brightness/panel services (none found: nothing to remove)"))
@@ -1024,8 +1041,10 @@ def cmd_install_v3(args):
              else " the current firmware is NOT saved (backup skipped)"))
     if want_lua:
         print("  3. install the 40-85 Hz Game Mode script (Gamescope/DeckSight-85hz.lua)")
+    if want_tests:
+        print("  4. add the DeckSight Tests menu to Steam (Game Mode screen tests)")
     if want_hdr:
-        print("  4. enable KDE's HDR mode (wide colour gamut + the measured ICC profile) next time you log in")
+        print("  5. enable KDE's HDR mode (wide colour gamut + the measured ICC profile) next time you log in")
     if args.no_backup:
         warn_no_stock_backup()
     confirm("\nThe internal display may freeze or go dark while the bridge is written.\n"
@@ -1042,8 +1061,10 @@ def cmd_install_v3(args):
         return rc
     if want_lua:
         print("\n3. Game Mode script\n  " + install_lua(uid, gid, home))
+    if want_tests:
+        print("\n4. DeckSight Tests\n  " + install_tests(uid))
     if want_hdr:
-        print("\n4. KDE HDR\n  " + install_hdr(uid, gid, home))
+        print("\n5. KDE HDR\n  " + install_hdr(uid, gid, home))
     print("\nDone. Now shut down fully (a restart isn't enough):  sudo systemctl poweroff")
     print("Wait 10 seconds, then turn the Deck on. Brightness and the 40-85 Hz range work from then on"
           + (", and KDE HDR turns itself on the first time you reach Desktop Mode." if want_hdr else "."))

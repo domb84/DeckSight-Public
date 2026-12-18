@@ -16,7 +16,7 @@ script. It:
 - **removes the faint bars on white screens at low brightness.** The 40-85 Hz
   Game Mode script now uses the panel's own frame length.
 - **adds Game Mode test tools.** "DeckSight Tests" in Steam is a controller menu
-  of screen tests, added by the installer's "DeckSight Tests" option ([TESTS.md](TESTS.md)).
+  of screen tests, added by either installer ([TESTS.md](TESTS.md)).
 
 The BIOS isn't changed.
 
@@ -53,7 +53,9 @@ It asks a few questions, shows what it will do and asks you to type `FLASH`. The
    this). The first one is your **stock backup**: copy it somewhere safe;
 3. flashes `firmware/decksight-fix-v3.6.bin` (about 8 minutes);
 4. installs the 40-85 Hz Game Mode script, keeping your old one as
-   `DeckSight.lua.before-fix-v3`.
+   `DeckSight.lua.before-fix-v3`;
+5. adds the DeckSight Tests menu to Steam (you can skip this);
+6. turns on KDE's HDR mode, if you choose it (experimental, off by default).
 
 **Don't turn the Deck off or let it sleep until you see `Done`.** If the write
 fails, **don't reboot**: run the same command again. Then shut down fully
