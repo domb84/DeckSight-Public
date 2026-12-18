@@ -1,219 +1,164 @@
 # DeckSight tests
 
-Every test and diagnostic tool in `firmware/tools/decksight.py`, with what it
-does and how to run it.
+Two ways to run them:
 
-**Where to run them:** all of them start in **Desktop Mode** from a terminal
-(Konsole). Most take over the screen on a spare console and give the desktop
-back at the end. Two of them (`adaptive`, `touch-diag`) start a logger and then
-ask you to use **Game Mode**.
+- **Game Mode menu** ("DeckSight Tests" in Steam): the tests that need no root.
+- **Konsole in Desktop Mode** (`firmware/tools/decksight.py`): everything else.
 
-**External monitor:** none of the tests need one. Everything is drawn on the
-Deck's own screen. You only need an external display (or SSH) to recover from a
-failed firmware write: `decksight.py restore --recovery`.
+Fix v3.6 runs every test. Results go to `~/decksight-suite/`. B (or Esc / Q)
+stops any test and puts the screen and brightness back.
 
-**Firmware:** Fix v3.6 runs every test and tool here; nothing needs a special
-test build. Its diagnostic features (panel reads and writes, raw brightness
-levels, the DSC and scaler tests) sit idle until a tool turns them on, and a
-sleep turns them off again. Older firmware runs fewer of them; each entry says
-which. `status` tells you which firmware is running.
+## Game Mode menu
 
-Results are saved in `~/decksight-suite/`. Press B (or Esc / Q / power) to stop
-any test early; the screen and brightness are put back.
+Add it to Steam once (no sudo, Steam running), then start "DeckSight Tests" in
+Game Mode:
 
-## Game Mode menu (no root)
+```sh
+python3 firmware/tools/decksight.py menu --add-to-steam
+python3 firmware/tools/decksight.py menu --remove        # remove the copied tools again
+```
 
-**menu**: a controller menu, added to Steam as "DeckSight Tests", for the tests
-that need no root: sleep and wake (you use the power button), refresh rates (you
-change the rate in Steam's Performance menu; it reads the panel's real rate from
-the display mode), adaptive brightness, low-brightness bars, HDR vs SDR (a moving
-HDR10 test video, the format films and most games use, and its SDR twin; A
-switches; from 203 nits up SDR is flat white while HDR keeps getting brighter,
-up to about 800 nits where Game Mode's HDR tops out; turn on HDR in Steam's
-Display settings first), brightness by hand (D-pad up/down), battery
-power per level and a touch log. Turn off Adaptive Brightness for the brightness
-tests: it fights them, and the test warns when it does. It never touches the bridge.
+Brightness shows two ways: the backlight level and Steam's slider ("45% in
+Steam"). Steam squares its slider, so 50% in Steam is 25% backlight.
 
-Brightness is shown two ways: the backlight level, and the same level as Steam's
-Brightness slider shows it ("63% in Steam"). Steam squares its slider, so 50% on
-the slider is 25% backlight. Two tests check Steam's settings before they start,
-and start by themselves once they are right (X starts anyway):
+| Test | What it does |
+| --- | --- |
+| Sleep and wake ×20 | You sleep and wake with the power button and mark each wake good, colour cast or static. |
+| Refresh rates 40–85 Hz | You change the rate in Steam's Performance menu; it reads the panel's real rate and you rate the picture. |
+| Adaptive brightness | Follows the light sensor and brightness while you cover the sensor. Needs Adaptive Brightness on and Brightness at 100% in Steam. |
+| Low-brightness bars | White and grey at low brightness. Look for faint horizontal bars. |
+| HDR vs SDR | A moving HDR10 video and its SDR twin; A switches. HDR highlights should get brighter. Needs HDR on, Adaptive Brightness off and Brightness at 57% in Steam or less. |
+| Brightness by hand | White screen; D-pad up/down steps the brightness. Check each step changes. |
+| Battery power per level | Battery draw on white at five levels. Unplug the charger. |
+| Touch log | Draws your touches and counts jumps and flickers while you slide a finger. |
+| Last results | The menu's saved results, newest first. |
 
-- **HDR vs SDR** waits for Brightness 57% in Steam or less (HDR triples the
-  backlight; from higher up it hits the top) and Adaptive Brightness off. The
-  video shows Steam's brightness, the backlight and the HDR boost as it plays.
-  If the menu ends up in front of the video, it reopens the video; Y does it by
-  hand. Each run logs its events to `~/decksight-suite/hdr-video-events-*.log`.
-- **Adaptive brightness** waits for Adaptive Brightness on. Set Brightness to
-  100% in Steam: adaptive brightness leaves low settings alone.
+## Konsole tests
 
-The Adaptive Brightness switch is read from Steam's saved settings
-(`~/.local/share/Steam/config/config.vdf`). The tests that need the bridge are listed
-in it with their `sudo` command for Desktop Mode. Results are saved as
-`~/decksight-suite/<time>-menu-<test>.txt`. The installer's "DeckSight Tests"
-option adds it; or by hand (no sudo, Steam running):
+### Install check
 
-    python3 firmware/tools/decksight.py menu --add-to-steam
-    python3 firmware/tools/decksight.py menu            # run it in Desktop Mode (keyboard works too)
+**status**: shows the running firmware and checks brightness, the eDP link and the wake settings. Read-only.
 
-`--add-to-steam` copies the tools to `~/.local/share/decksight/tools`, so the
-shortcut keeps working if you delete the download. `menu --remove` takes that
-away again (remove the shortcut itself in Steam).
+```sh
+sudo python3 firmware/tools/decksight.py status
+```
 
-## What's on the screen
+### Release tests
 
-| Picture | Used by | What to look for |
-| --- | --- | --- |
-| Colour bars (red, green, blue, white, grey) | refresh, wake | A yellow/cyan/magenta cast = cross-feed. Snow = static |
-| Bouncing ball + row of frame boxes | refresh | The ball should glide; a gap or jump in the boxes = a dropped frame |
-| Grey and colour ramps | picture | Greys turning blue, steps in the ramps |
-| Plain white (`--white`) | picture, brightness-steps, brightness-search | Faint bars across the screen at low brightness; light meter readings |
-| White box on black (`--window N`) | brightness-steps, brightness-search | Same, on N% of the screen (the panel limits full-screen white more) |
-| Paint trail + tap buttons + scroll strip | touch-timing | Jitter, jumps or touches you didn't make |
+**dimming**: checks the panel's own dimming is off: the brightness jumps between
+low and full, and each jump should be instant, not a fade.
 
-## Checking the install
+```sh
+sudo python3 firmware/tools/decksight.py test dimming
+```
 
-**status**: read-only. Shows the firmware name and build, and checks that the
-brightness, the eDP link and the wake settings agree.
+**hdr-video**: the menu's HDR vs SDR test, in a KDE window. Needs Allow EDR on in Display Configuration.
 
-    sudo python3 firmware/tools/decksight.py status
+```sh
+python3 firmware/tools/decksight.py test hdr-video
+```
 
-## Release tests
+**wake**: the Deck sleeps and wakes itself N times; you mark each wake.
 
-**features**: dimming off, the light sensor, SDR vs HDR, and KDE's EDR. Asks you
-yes/no questions on screen (A yes, X no). Run `test media` once first for the
-HDR clips.
+```sh
+sudo python3 firmware/tools/decksight.py test wake 20
+```
 
-    python3 firmware/tools/decksight.py test media
-    sudo python3 firmware/tools/decksight.py test features
-    sudo python3 firmware/tools/decksight.py test features dimming hdr
+**refresh**: switches through the 40–85 Hz Game Mode rates and checks the link and frame timing.
 
-**wake**: the Deck sleeps and wakes itself N times (default 20) and shows colour
-bars after each wake. You mark each one as OK, cross-feed or static.
+```sh
+sudo python3 firmware/tools/decksight.py test refresh
+sudo python3 firmware/tools/decksight.py test refresh --quick --rates 60 85
+```
 
-    sudo python3 firmware/tools/decksight.py test wake 20
+**adaptive**: logs in the background while you use adaptive brightness in Game Mode; the report reads the log.
 
-**refresh**: switches between Game Mode's refresh rates (40-85 Hz), using the
-installed Gamescope script's timings. It checks the link and frame timing by
-itself. Press a key when you see a problem (Y cast, X static, left stutter).
+```sh
+sudo python3 firmware/tools/decksight.py test adaptive --minutes 10
+sudo python3 firmware/tools/decksight.py test adaptive-report
+```
 
-    sudo python3 firmware/tools/decksight.py test refresh
-    sudo python3 firmware/tools/decksight.py test refresh --quick --rates 60 85
+### Picture tests
 
-**adaptive**: starts a background log, then you switch to **Game Mode** and use
-Steam's adaptive brightness (toggle it, move the slider, cover the sensor).
-Back in Desktop Mode, `adaptive-report` reads the log.
+**picture**: you rate panel settings or frame timings by eye (A good / X bad), on ramps or plain white.
 
-    sudo python3 firmware/tools/decksight.py test adaptive --minutes 10
-    sudo python3 firmware/tools/decksight.py test adaptive-report
+```sh
+sudo python3 firmware/tools/decksight.py test picture --settings baseline wr-dc --brightness 10
+sudo python3 firmware/tools/decksight.py test picture --white --brightness 20 --settings baseline --vtiming 3,14,19
+```
 
-## Picture tests
+### Brightness tests
 
-**picture (low-brightness bars)**: fills the screen with white at a low
-brightness so you can see the faint horizontal bars. These come from a frame of
-the wrong length (1998 lines); a 1956-line frame removes them. `--vtiming` sets
-the frame length, so you can compare the two: 3,14,61 shows the bars and
-3,14,19 should not. Rate each one with A good / X bad.
-Needs Fix v3.6, or a test build with panel writes (E29, E33, E34).
+**brightness-steps**: steps from the slider's bottom to the panel's maximum, for your eye or a light meter.
 
-    sudo python3 firmware/tools/decksight.py test picture --white --brightness 20 --settings baseline --vtiming 3,14,61
-    sudo python3 firmware/tools/decksight.py test picture --white --brightness 20 --settings baseline --vtiming 3,14,19 --hz 85
+```sh
+sudo python3 firmware/tools/decksight.py test brightness-steps --white
+sudo python3 firmware/tools/decksight.py test brightness-steps --window 10
+```
 
-**picture (panel settings)**: the same test on grey and colour ramps. It
-compares panel register settings blind, in a shuffled order, for greys turning
-blue or banding. `ce-XX` tries an oscillator trim value. Same firmware
-requirement.
+**brightness-power**: battery power on full white at each level. Unplug the charger.
 
-    sudo python3 firmware/tools/decksight.py test picture
-    sudo python3 firmware/tools/decksight.py test picture --settings baseline wr-dc --brightness 10
-    sudo python3 firmware/tools/decksight.py test picture --settings baseline ce-06 --brightness 10
+```sh
+sudo python3 firmware/tools/decksight.py test brightness-power --seconds 15
+```
 
-## Brightness tests
+**brightness-search**: finds where the panel stops getting brighter (or dimmer,
+with `--floor`). If the screen pulses, press X; if it stays steady, press A.
 
-**brightness-steps**: steps through the brightness from the slider's bottom to
-the panel's maximum, so you can judge it by eye or with a light meter. X compares
-with the old top (0x0900). Needs Fix v3.6 (or E32-E34).
+```sh
+sudo python3 firmware/tools/decksight.py test brightness-search
+sudo python3 firmware/tools/decksight.py test brightness-search --floor
+```
 
-    sudo python3 firmware/tools/decksight.py test brightness-steps --white
-    sudo python3 firmware/tools/decksight.py test brightness-steps --window 10
+**brightness-floor**: tests every raw panel level, one at a time, from 0x0040
+down to 0x0000. You say whether each one is dimmer than the last, or has bars, flicker or a colour cast.
 
-**brightness-power**: measures the whole Deck's battery power on full white at
-each brightness level. Unplug the charger first. Needs Fix v3.6 (or E32-E34).
+```sh
+sudo python3 firmware/tools/decksight.py test brightness-floor
+sudo python3 firmware/tools/decksight.py test brightness-floor --from 0x0100 --to 0x0040
+```
 
-    sudo python3 firmware/tools/decksight.py test brightness-power --seconds 15
+### Touch tests
 
-**brightness-search**: finds the exact level where the panel stops getting
-brighter, by halving the range each time. No meter needed: the white screen
-switches by itself, about once a second, between the level being tried and full
-brightness. If it pulses, press X (too low); if it stays steady, press A (already
-at the top). Y pauses the pulsing. The first try should pulse clearly; the
-second should be steady. Needs Fix v3.6 (or E35).
+**touch-timing**: cycles screen timings while you drag a finger, and counts touch spikes for each.
 
-    sudo python3 firmware/tools/decksight.py test brightness-search
-    sudo python3 firmware/tools/decksight.py test brightness-search --blink 0.5       # faster pulsing
-    sudo python3 firmware/tools/decksight.py test brightness-search --floor           # the bottom: where it stops getting dimmer
+```sh
+sudo python3 firmware/tools/decksight.py test touch-timing
+sudo python3 firmware/tools/decksight.py test touch-timing --touch-set linerate
+```
 
-**brightness-floor**: steps *down* from the slider's bottom (0x0280, never
-tested lower) one level at a time. You rate each one: A fine, or the D-pad for
-bars, flicker, colour cast or too dark. Y switches between a test pattern,
-plain white and mid grey; X compares with 0x0280. It reports the lowest level
-that was fine all the way down, as a candidate new bottom. Try it in a dim room
-too. Needs Fix v3.6 (or E35).
+**touch-diag**: logs the eDP link and panel registers while you switch to Game Mode and back.
 
-    sudo python3 firmware/tools/decksight.py test brightness-floor
-    sudo python3 firmware/tools/decksight.py test brightness-floor --levels 0x280 0x200 0x180 0x100 0x80 0x40
+```sh
+sudo python3 firmware/tools/decksight.py test touch-diag
+```
 
-## Touch tests
+**touch-chip**: reads the touch chip's registers, or changes its noise mode or scan rate until the next sleep.
 
-**touch-timing**: cycles the screen through different timings, 20 seconds each,
-while you drag a finger slowly over the paint trail. It counts touch spikes per
-1000 reports for each timing. `--touch-set` picks the timings: `linerate` and
-`harmonic` are the checks that found the line-rate cause.
+```sh
+sudo python3 firmware/tools/decksight.py touch-chip read
+sudo python3 firmware/tools/decksight.py touch-chip noise-mode on
+```
 
-    sudo python3 firmware/tools/decksight.py test touch-timing
-    sudo python3 firmware/tools/decksight.py test touch-timing --touch-set linerate
+### Panel tools
 
-**touch-diag**: starts a background log of the eDP link and the panel
-registers, then you switch to **Game Mode** and back. No terminal is needed in
-Game Mode.
+**panel-read**: the bridge reads the panel's registers at the next screen off/on, then `results` shows them.
 
-    sudo python3 firmware/tools/decksight.py test touch-diag
+```sh
+sudo python3 firmware/tools/decksight.py panel-read request --preset ids
+sudo python3 firmware/tools/decksight.py panel-read results
+```
 
-**touch-chip**: reads the touchscreen chip's registers. It can also turn its
-noise mode on or off or change its scan rate. These changes are temporary: a
-sleep or shutdown resets them.
+**panel-write**: extra panel register writes the bridge sends at every wake, until the next sleep.
 
-    sudo python3 firmware/tools/decksight.py touch-chip read
-    sudo python3 firmware/tools/decksight.py touch-chip noise-mode on
+```sh
+sudo python3 firmware/tools/decksight.py panel-write presets
+sudo python3 firmware/tools/decksight.py panel-write try osc-126
+```
 
-## Panel tools
+**panel-test**: the built-in DSC and 720p scaler tests. If the screen stays wrong, sleep and wake the Deck.
 
-**panel-read**: asks the bridge to read the panel's documented registers at the
-next screen off/on or refresh change, then shows the results. Fix v3.1 and later;
-`--skip` (reading past 32 bytes) needs Fix v3.6 or E34. Don't request reads
-before every wake: one request at a time.
-
-    sudo python3 firmware/tools/decksight.py panel-read request --preset ids
-    sudo python3 firmware/tools/decksight.py panel-read results
-
-**panel-write**: picks extra panel register writes that the bridge sends at
-every wake, until the next sleep. This includes the oscillator trim (the
-`osc-*` experiments). Nothing is stored in the panel. Needs Fix v3.6 (or E29,
-E33, E34).
-
-    sudo python3 firmware/tools/decksight.py panel-write presets
-    sudo python3 firmware/tools/decksight.py panel-write try osc-126
-    sudo python3 firmware/tools/decksight.py panel-write select off
-
-**panel-test**: the DSC test and the panel's upscaler (720p) test, built into
-Fix v3.6 but idle. Pick a mode, send a request, then change the refresh rate
-or turn the screen off and on to apply it. `status` shows the results. Both
-tests turned the screen black or barred before: if it stays wrong, sleep and
-wake the Deck. The DSC mode also has the bridge's own colour bars (`--bars`), a
-test picture that doesn't depend on the computer's video.
-
-    sudo python3 firmware/tools/decksight.py panel-test mode dsc
-    sudo python3 firmware/tools/decksight.py panel-test dsc --on --timing 2 --read
-    sudo python3 firmware/tools/decksight.py panel-test status
-    sudo python3 firmware/tools/decksight.py panel-test dsc                 # off again
-    sudo python3 firmware/tools/decksight.py panel-test mode reads          # back to normal
+```sh
+sudo python3 firmware/tools/decksight.py panel-test mode dsc
+sudo python3 firmware/tools/decksight.py panel-test status
+```

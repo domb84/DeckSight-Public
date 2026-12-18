@@ -633,8 +633,9 @@ def image_name(data):
 INIT_CALL, INIT_TARGET = 0x200A, 0x3C99   # video_init, before it waits for the EC (HPD still low)
 DBV_MIN, DBV_MAX = 0x280, 0x900   # decksight-brightnessctrl's range: the default top level
 # --brightness-max (Fix v3.6): a higher top level. E32-E34 measured the panel flat from 0x0A00 up
-# (the module's calibrated HBM3 band; 360 nits full white, up to 480 in a small window), so 0x0A00
-# is the most that does anything; the default stays 0x900 so older builds rebuild byte for byte.
+# (the module's calibrated HBM3 band), so 0x0A00 is the most that does anything. About 360 nits full
+# white, up to 480 in a small window, measured with the Nits Meter app on an iPhone 17 Pro: not truly
+# calibrated values. The default stays 0x900 so older builds rebuild byte for byte.
 DBV_PANEL_CAP = 0x0A00
 # --brightness-min (Fix v3.6): a lower bottom level. E35's pulse test (2026-12-17) found the panel no
 # dimmer below 0x0005 (levels 1-5 look the same, 6 is brighter) and no bars, flicker or colour cast down

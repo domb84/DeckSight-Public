@@ -1262,9 +1262,8 @@ def main(argv=None):
                          "controller or keyboard. No rate switches")
     ap.add_argument("--wake-settle", type=float, default=3.0,
                     help="with --wake-test: seconds after each wake before the checks (default 3)")
-    ap.add_argument("--feature-test", nargs="*", metavar="TEST", choices=features.TESTS,
-                    help="a SEPARATE test of a release's features: " + ", ".join(features.TESTS)
-                         + " (default all)")
+    ap.add_argument("--dimming-test", action="store_true",
+                    help="a SEPARATE test: is the panel's dimming off? (brightness jumps should be instant)")
     ap.add_argument("--adaptive-test", action="store_true",
                     help="a SEPARATE test: start a background log, then test Steam's adaptive brightness "
                          "in Game Mode; read it back with --adaptive-report")
@@ -1303,8 +1302,8 @@ def main(argv=None):
     if a.touch_timing_test:
         from . import touch_test
         return touch_test.run(sys.modules[__name__], a)
-    if a.feature_test is not None:
-        return features.feature_test(sys.modules[__name__], a)
+    if a.dimming_test:
+        return features.dimming_test(sys.modules[__name__], a)
     if a.wake_test is not None:
         if a.wake_test < 1 or a.sleep_seconds < 3 or a.wake_settle < 0:
             ap.error("--wake-test needs N >= 1, --sleep-seconds >= 3")

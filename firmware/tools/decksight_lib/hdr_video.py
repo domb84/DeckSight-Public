@@ -6,11 +6,14 @@ in sRGB with white at 203 nits (the usual HDR reference white), so everything ab
 is flat white in SDR and should keep getting brighter in HDR.
 
 ffplay's Vulkan renderer (libplacebo) asks for an HDR10 swapchain, which Gamescope's WSI
-layer offers in Game Mode once HDR is on. No root.
+layer offers in Game Mode once HDR is on. In Desktop Mode it plays as a Wayland window and
+tells KWin the video is PQ, so KDE's EDR (or KDE HDR, if it is on) brightens the highlights.
+No root.
 
+  python3 firmware/tools/decksight.py test hdr-video      Desktop Mode (KDE); the Game Mode menu has it too
   python3 -m decksight_lib.hdr_video [--make-only] [--json FILE]
 
-Buttons: A switches HDR / SDR, B finishes.
+Buttons: A switches HDR / SDR, B finishes (keyboard: Enter, Esc).
 """
 
 import argparse
@@ -260,11 +263,40 @@ class Configured:
         return s
 
 
+def game_mode():
+    return bool(os.environ.get("GAMESCOPE_WAYLAND_DISPLAY"))
+
+
+class KdeBrightness:
+    """KDE's own brightness slider, read with kscreen-doctor every few seconds (Desktop Mode)."""
+    EVERY = 3.0
+
+    def __init__(self):
+        self.value, self.next = None, 0.0
+
+    def get(self, now):
+        if now >= self.next:
+            self.next = now + self.EVERY
+            try:
+                from decksight_lib import kde
+                self.value = kde.slider(kde.Kde().describe())
+            except Exception:
+                self.value = None
+        return self.value
+
+    @staticmethod
+    def text(slider, reading):
+        from decksight_lib.menu import pct
+        return (f"KDE brightness {slider}% · " if slider is not None else "") + f"{pct(round(reading, 2))} backlight"
+
+
 def play(path, log, font=None, mode="hdr"):
     env = dict(os.environ)
-    if env.get("GAMESCOPE_WAYLAND_DISPLAY"):            # Game Mode: Gamescope's HDR layer needs X11 + the WSI layer
+    if game_mode():                                      # Gamescope's HDR layer needs X11 + the WSI layer
         env.setdefault("SDL_VIDEO_DRIVER", "x11")
         env.setdefault("ENABLE_GAMESCOPE_WSI", "1")
+    else:                                                # KDE: Wayland, so ffplay can tell KWin the video is PQ
+        env["SDL_VIDEODRIVER"] = "wayland"
     vf = []
     if font and os.path.exists(STATUS):
         vf = ["-vf", f"drawtext=fontfile={font}:textfile={STATUS}:reload=1:expansion=none:fontsize=26:"
@@ -295,11 +327,14 @@ def run(report, start_level=None):
     event(f"buttons from: {', '.join(buttons.fds.values()) or 'none'}")
     mode, proc, next_read = "hdr", None, 0.0
     configured = Configured(start_level)
+    kde_brightness = None if game_mode() else KdeBrightness()
+    report["session"] = "Game Mode" if game_mode() else "Desktop Mode"
     first = backlight()
     if first:
         reading = first[0] / first[1]
         configured.level = start_level if start_level is not None else reading
-        write_status(Configured.text("sdr", configured.level, reading, 1.0, False))
+        write_status(Configured.text("sdr", configured.level, reading, 1.0, False) if kde_brightness is None
+                     else KdeBrightness.text(kde_brightness.get(time.monotonic()), reading))
     font = font_file()
     event(f"status line font: {font or 'none (no status line)'}")
     try:
@@ -335,11 +370,23 @@ def run(report, start_level=None):
                             seen.append(level[0])
                         report["backlight_max"] = level[1]
                         reading = level[0] / level[1]
-                        conf, boost, capped = configured.update(mode, reading)
-                        write_status(Configured.text(mode, conf, reading, boost, capped))
-                        steam = report.setdefault("steam_" + mode, [])
-                        if not steam or steam[-1] != round(conf, 3):
-                            steam.append(round(conf, 3))
+                        if kde_brightness is not None:
+                            slider = kde_brightness.get(now)
+                            write_status(KdeBrightness.text(slider, reading))
+                            if slider is not None:
+                                kde_seen = report.setdefault("kde_brightness_" + mode, [])
+                                if not kde_seen or kde_seen[-1] != slider:
+                                    kde_seen.append(slider)
+                        else:
+                            conf, boost, capped = configured.update(mode, reading)
+                            write_status(Configured.text(mode, conf, reading, boost, capped))
+                            steam = report.setdefault("steam_" + mode, [])
+                            if not steam or steam[-1] != round(conf, 3):
+                                steam.append(round(conf, 3))
+                if proc is not None and proc.poll() == 0:          # closed with Esc / q in its window
+                    event("ffplay closed by you (Esc / q)")
+                    proc = None
+                    return report
                 if proc is not None and proc.poll() is not None:
                     event(f"ffplay exited by itself, code {proc.returncode}")
                     report["error"] = f"ffplay stopped (code {proc.returncode}); see {log_path}"
@@ -414,6 +461,61 @@ def main(argv=None):
         with open(a.json, "w") as f:
             json.dump(report, f, indent=1)
     print(json.dumps(report, indent=1))
+    return 1 if "error" in report else 0
+
+
+def desktop_main(argv=None):
+    """`decksight.py test hdr-video`: the same test in Desktop Mode, from Konsole."""
+    parser = argparse.ArgumentParser(prog="decksight.py test hdr-video", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.parse_args(argv)
+    if os.getuid() == 0:
+        sys.exit("run it without sudo: it plays in your KDE session as you")
+    if game_mode():
+        sys.exit("in Game Mode, use DeckSight Tests (HDR vs SDR) instead")
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from decksight_lib import kde
+    try:
+        state = kde.hdr_state(kde.Kde())
+    except Exception as e:                     # not fatal: the video still plays
+        state = f"unknown ({e})"
+    print(f"KDE HDR: {state}" + {"incapable": " (EDR brightens PQ highlights; Allow EDR must be on)",
+                                  "disabled": " (turn on HDR in Display Configuration for real HDR)",
+                                  "enabled": ""}.get(state, ""))
+    print("Making the clips if needed, then playing full screen. A (or Enter) switches HDR / SDR, "
+          "B (or Esc) finishes.")
+    report = {"kde_hdr": state}
+    try:
+        run(report)
+    except Exception as e:
+        report["error"] = f"{type(e).__name__}: {e}"
+    answer = ""
+    if report.get("shown"):
+        try:
+            answer = input("\nIn the HDR video, did the 300 to 1000 nit patches get brighter than in SDR? "
+                           "[y/n] ").strip().lower()[:1]
+        except EOFError:
+            pass
+    lines = [time.strftime("%Y-%m-%d %H:%M:%S"), "DeckSight HDR video (Desktop Mode)", f"KDE HDR: {state}",
+             "your answer: " + {"y": "brighter in HDR", "n": "no brighter"}.get(answer, "none"),
+             "shown: " + " → ".join(report.get("shown", [])), f"switches: {report.get('switches', 0)}"]
+    top = report.get("backlight_max")
+    for mode in ("sdr", "hdr"):
+        if report.get("kde_brightness_" + mode):
+            lines.append(f"KDE brightness during {mode.upper()}: "
+                         + ", ".join(f"{v}%" for v in report["kde_brightness_" + mode][:6]))
+        if top and report.get("backlight_" + mode):
+            lines.append(f"backlight during {mode.upper()}: "
+                         + ", ".join(f"{100 * v / top:.0f}%" for v in report["backlight_" + mode][:6]))
+    if report.get("error"):
+        lines.append("error: " + report["error"])
+    lines += ["player: " + l for l in report.get("player_log", [])[:10]]
+    folder = os.path.expanduser("~/decksight-suite")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, time.strftime("%Y%m%d-%H%M%S-hdr-video.txt"))
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    print("\n" + "\n".join(lines[3:9]) + f"\n\nsaved to {path}")
     return 1 if "error" in report else 0
 
 

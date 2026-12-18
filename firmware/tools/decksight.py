@@ -8,8 +8,7 @@
   sudo python3 firmware/tools/decksight.py write FILE        flash a bridge firmware image you built
   sudo python3 firmware/tools/decksight.py hdr-uninstall     turn off KDE HDR (undoes install's HDR option)
 
-  sudo python3 firmware/tools/decksight.py test features     dimming, light sensor, SDR vs HDR, KDE's EDR
-  sudo python3 firmware/tools/decksight.py test features kde  SDR vs HDR again, in a KWin window, not the console
+  sudo python3 firmware/tools/decksight.py test dimming      is the panel's dimming off? (instant brightness jumps)
   sudo python3 firmware/tools/decksight.py test wake [N]     N sleeps and wakes (default 20)
   sudo python3 firmware/tools/decksight.py test refresh      refresh-rate switches across 40-85 Hz
   sudo python3 firmware/tools/decksight.py test adaptive     Steam's adaptive brightness (then: test adaptive-report)
@@ -24,8 +23,8 @@
   sudo python3 firmware/tools/decksight.py test brightness-steps  Fix v3.6 or E32: step through the brightness by eye
                                                               on a test pattern, bottom to panel maximum
   sudo python3 firmware/tools/decksight.py test brightness-search  Fix v3.6: find the exact top level with a light meter
-  sudo python3 firmware/tools/decksight.py test brightness-floor   Fix v3.6: step below today's bottom (0x0280) by eye
-       python3 firmware/tools/decksight.py test media        make the HDR test clips once (no sudo)
+  sudo python3 firmware/tools/decksight.py test brightness-floor   every panel level at the bottom, by eye (Fix v3.6/E35)
+       python3 firmware/tools/decksight.py test hdr-video    moving HDR10 video vs its SDR twin in KDE (no sudo)
        python3 firmware/tools/decksight.py menu              controller menu of the no-root tests (Game Mode)
        python3 firmware/tools/decksight.py menu --add-to-steam  add that menu to Steam, with an icon (no sudo)
   sudo python3 firmware/tools/decksight.py panel-read ...    read the panel's registers (request / results / allowed)
@@ -46,8 +45,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from decksight_lib import bridge  # noqa: E402
 
-TESTS = ("features", "wake", "refresh", "adaptive", "adaptive-report", "touch-diag", "touch-timing", "media",
-         "picture", "brightness-power", "brightness-steps", "brightness-search", "brightness-floor")
+TESTS = ("dimming", "wake", "refresh", "adaptive", "adaptive-report", "touch-diag", "touch-timing",
+         "picture", "brightness-power", "brightness-steps", "brightness-search", "brightness-floor", "hdr-video")
 
 
 def cmd_status(args):
@@ -78,10 +77,11 @@ def cmd_backup(args):
 
 def cmd_test(args):
     """Turn `test NAME [ARGS]` into the test suite's own options."""
-    from decksight_lib import media, refresh
+    from decksight_lib import refresh
     name, rest = args.name, args.rest
-    if name == "media":
-        return media.main(rest)
+    if name == "hdr-video":
+        from decksight_lib import hdr_video
+        return hdr_video.desktop_main(rest)
     if name == "brightness-steps":
         from decksight_lib import brightness_steps
         return brightness_steps.main(rest)
@@ -100,9 +100,8 @@ def cmd_test(args):
     if name == "wake":
         count = rest.pop(0) if rest and rest[0].isdigit() else "20"
         rest = ["--wake-test", count, *rest]
-    elif name == "features":
-        names = [r for r in rest if not r.startswith("-")]
-        rest = ["--feature-test", *names, *[r for r in rest if r.startswith("-")]]
+    elif name == "dimming":
+        rest = ["--dimming-test", *rest]
     elif name == "adaptive":
         rest = ["--adaptive-test", *rest]
     elif name == "adaptive-report":
@@ -188,21 +187,10 @@ def main(argv=None):
     menu.add_argument("rest", nargs=argparse.REMAINDER)
     menu.set_defaults(func=lambda a: __import__("decksight_lib.menu").menu.main(a.rest))
 
-    edr = sub.add_parser("edr-check", add_help=False)        # run by `test features` as the desktop user
-    edr.add_argument("rest", nargs=argparse.REMAINDER)
-    edr.set_defaults(func=lambda a: __import__("decksight_lib.edr").edr.main(a.rest))
-
-    kdehdr = sub.add_parser("kde-hdr-check", add_help=False)  # run by `test features` as the desktop user
-    kdehdr.add_argument("rest", nargs=argparse.REMAINDER)
-    kdehdr.set_defaults(func=lambda a: __import__("decksight_lib.kde_hdr").kde_hdr.main(a.rest))
-
-    # hide both from --help: they're internal, run by `test features`, not meant to be invoked directly
-    sub._choices_actions = [c for c in sub._choices_actions if c.dest not in ("edr-check", "kde-hdr-check")]
-
     # pass-through commands get their options untouched (argparse's REMAINDER drops a leading --option)
     argv = sys.argv[1:] if argv is None else list(argv)
     passthrough = {"panel-read": "panel_read", "panel-write": "panel_write", "panel-test": "panel_test",
-                   "touch-chip": "touch_chip", "menu": "menu", "edr-check": "edr", "kde-hdr-check": "kde_hdr"}
+                   "touch-chip": "touch_chip", "menu": "menu"}
     if argv and argv[0] in passthrough:
         module = passthrough[argv[0]]
         return getattr(__import__("decksight_lib." + module), module).main(argv[1:])

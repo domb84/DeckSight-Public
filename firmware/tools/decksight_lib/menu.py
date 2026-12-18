@@ -9,8 +9,8 @@ Runs as a non-Steam game in Game Mode (or as a window in Desktop Mode):
 
 Nothing here needs root: the screen brightness (writable by the deck user), the
 battery, the light sensor, the controller and the touchscreen. The bridge is
-never read or written; the tests that need it are listed with their sudo
-command for Desktop Mode. Results go to ~/decksight-suite/<time>-menu-<test>.txt.
+never read or written; the tests that need it run from Konsole in Desktop Mode
+(see firmware/TESTS.md). Results go to ~/decksight-suite/<time>-menu-<test>.txt.
 
 Controller: D-pad moves, A runs / answers yes, B goes back, X and Y as each
 test says. In Desktop Mode the keyboard works too (arrows, Enter, Esc, X, Y).
@@ -429,15 +429,9 @@ class Screen:
 
 
 class Item:
-    def __init__(self, key, name, time_, desc, make=None, command=None):
+    def __init__(self, key, name, time_, desc, make=None):
         self.key, self.name, self.time, self.desc = key, name, time_, desc
-        self.make, self.command = make, command
-
-
-def sudo(args):
-    home = os.path.expanduser("~")
-    tool = "~" + TOOL[len(home):] if TOOL.startswith(home + "/") else TOOL
-    return f"sudo python3 {tool} {args}"
+        self.make = make
 
 
 def menu_columns():
@@ -476,30 +470,14 @@ def menu_columns():
                  make=lambda app: TouchTest(app)),
         ]),
     ]
-    desktop = [
-        ("DESKTOP MODE · SUDO", [
-            Item("status", "Status", "5 s", "Which bridge firmware runs, and whether brightness, link and wake agree.",
-                 command=sudo("status")),
-            Item("features", "Features", "3 min", "Dimming off, the light sensor, SDR vs HDR, KDE's EDR.",
-                 command=sudo("test features")),
-            Item("panel", "Panel settings", "10 s", "The panel registers the bridge read at the last wake.",
-                 command=sudo("panel-read results")),
-            Item("top", "Find the top", "3 min", "Pulse search for the brightest level the panel shows.",
-                 command=sudo("test brightness-search")),
-            Item("bottom", "Find the bottom", "3 min", "Pulse search for the dimmest level that is still dimmer.",
-                 command=sudo("test brightness-search --floor")),
-            Item("touchtime", "Touch vs timings", "10 min", "Touch noise across panel timings.",
-                 command=sudo("test touch-timing")),
-            Item("advanced", "Advanced tools", "", "Panel reads and writes, DSC and scaler tests, the touch chip. See firmware/TESTS.md.",
-                 command=sudo("panel-write presets")),
-        ]),
+    more = [
         ("MORE", [
             Item("last", "Last results", "", "The results this menu saved, newest first.",
                  make=lambda app: ResultsList(app)),
             Item("exit", "Exit", "", "Close DeckSight Tests.", make=lambda app: app.quit() or None),
         ]),
     ]
-    return [game, desktop]
+    return [game, more]
 
 
 class MenuScreen(Screen):
@@ -521,9 +499,7 @@ class MenuScreen(Screen):
             other = [i for i, (c, _) in enumerate(self.flat) if c == target]
             self.index = other[min(mine, len(other) - 1)]
         elif b == "A":
-            if item.command:
-                self.app.push(CommandScreen(self.app, item))
-            elif item.make:
+            if item.make:
                 screen = item.make(self.app)
                 if screen is not None:
                     self.app.push(screen)
@@ -556,9 +532,8 @@ class MenuScreen(Screen):
                         p.cr.set_line_width(2)
                         p.cr.rectangle(x + 1, y + 1, col_w - 2, 36)
                         p.cr.stroke()
-                    dim = bool(it.command)
-                    p.circle(x + 17, y + 19, 3, ACCENT if on else (DIM if dim else "#3A4454"))
-                    p.text(x + 30, y + 8, it.name, 16, SUB if dim else TEXT)
+                    p.circle(x + 17, y + 19, 3, ACCENT if on else "#3A4454")
+                    p.text(x + 30, y + 8, it.name, 16, TEXT)
                     if it.time:
                         p.text(x + col_w - 14, y + 10, it.time, 13, "#CFE3FA" if on else DIM, mono=True,
                                align="right")
@@ -568,32 +543,7 @@ class MenuScreen(Screen):
         p.rect(40, 540, DESIGN_W - 80, 98, PANEL, radius=10)
         p.text(58, 552, item.name, 15, TEXT, bold=True)
         p.text(58, 576, item.desc, 14, SUB, width=DESIGN_W - 116)
-        if item.command:
-            p.text(58, 610, "In Desktop Mode (Konsole):  " + item.command, 13, WARN, mono=True)
-        p.footer([("A", "Run" if not item.command else "Show command"), ("B", "Exit"), ("dpad", "Move")])
-
-
-class CommandScreen(Screen):
-    def __init__(self, app, item):
-        super().__init__(app)
-        self.item = item
-
-    def on_button(self, b):
-        if b in ("A", "B"):
-            self.app.pop()
-
-    def draw(self, p):
-        p.fill_screen(BG)
-        p.design()
-        p.crumbs(["DESKTOP MODE · SUDO", self.item.name])
-        p.text(40, 110, self.item.name, 34, TEXT, bold=True)
-        p.text(40, 166, self.item.desc, 17, SUB, width=900)
-        p.text(40, 240, "This one reads or writes the bridge, which needs root. Switch to Desktop Mode, "
-                        "open Konsole in the DeckSight folder and run:", 16, TEXT, width=1000)
-        p.rect(40, 300, DESIGN_W - 80, 60, PANEL, radius=10)
-        p.text(60, 318, self.item.command, 17, "#CFE3FA", mono=True)
-        p.text(40, 390, "More in firmware/TESTS.md.", 15, MUTED)
-        p.footer([("B", "Back")])
+        p.footer([("A", "Run"), ("B", "Exit"), ("dpad", "Move")])
 
 
 class ResultsList(Screen):
@@ -2006,9 +1956,6 @@ def snapshot(folder, w=1920, h=1080):
     now = [100.0]
     app = App(FakeHardware(), clock=lambda: now[0], offset=lambda: 0.0, session="snapshot")
     shots = [("menu", app.top)]
-    desktop_menu = MenuScreen(app)
-    desktop_menu.index = 8
-    shots.append(("menu-desktop-item", desktop_menu))
     for cls in TEST_CLASSES:
         test = cls(app)
         shots.append((f"{test.key}-intro", IntroScreen(app, test)))
@@ -2050,8 +1997,6 @@ def snapshot(folder, w=1920, h=1080):
     result = ResultScreen(app, wake, "19 wakes, all good... 1 bad wake of 20",
                           [f"wake {n:2}  asleep     4 s  good" for n in range(1, 17)], RESULTS + "/x-menu-wake.txt")
     shots.append(("result", result))
-    command_item = [it for _, items in menu_columns()[1] for it in items][0]
-    shots.append(("command", CommandScreen(app, command_item)))
     paths = []
     for name, screen in shots:
         surface = cairo.ImageSurface(cairo.FORMAT_RGB24, w, h)

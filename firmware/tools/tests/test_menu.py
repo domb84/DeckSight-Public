@@ -57,15 +57,11 @@ class MenuNavigation(MenuTestCase):
         m.on_button("left")
         self.assertEqual(m.flat[m.index][0], 0)
 
-    def test_root_items_only_show_a_command(self):
-        m = self.app.top
-        m.index = next(i for i, (_, it) in enumerate(m.flat) if it.key == "status")
-        m.on_button("A")
-        self.assertIsInstance(self.app.top, menu.CommandScreen)
-        self.assertIn("sudo python3", self.app.top.item.command)
-        self.assertTrue(self.app.top.item.command.endswith("decksight.py status"))
-        self.app.button("B")
-        self.assertIsInstance(self.app.top, menu.MenuScreen)
+    def test_lists_only_game_mode_tests(self):
+        keys = [it.key for _, it in self.app.top.flat]
+        self.assertEqual(keys, ["wake", "refresh", "adaptive", "bars", "hdr", "steps", "power", "touch",
+                                "last", "exit"])
+        self.assertTrue(all(it.make for _, it in self.app.top.flat))
 
     def test_every_no_root_item_opens_a_test(self):
         for _, it in [p for p in self.app.top.flat if p[1].make and p[1].key not in ("exit", "last")]:

@@ -64,3 +64,11 @@ def saved(kde):
     if len(found) != 1:
         raise HdrError(f"expected one saved entry for {OUTPUT} ({uuid}), found {len(found)}")
     return {key: found[0].get(key, default) for key, default in DEFAULTS.items()}
+
+
+def slider(text):
+    """KDE's brightness slider for the panel, in percent, from `kscreen-doctor -o` text."""
+    match = re.search(r"Brightness control: supported, set to (\d+)%", panel_section(text))
+    if not match:
+        raise HdrError("KDE doesn't report a brightness slider for this panel")
+    return int(match.group(1))

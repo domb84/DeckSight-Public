@@ -18,32 +18,9 @@ MAX = 496000
 
 
 def all_scenes():
-    scenes = [ft.hdr_scene(hdr, 2.5, "3  HDR" if hdr else "3  SDR") for hdr in (False, True)]
-    scenes.append(ft.scene_text("1  DIMMING", ["THE BRIGHTNESS JUMPS BETWEEN LOW AND FULL EVERY 2 SECONDS."],
-                                "A = INSTANT    X = IT FADES    B = STOP", big="NOW FULL"))
+    scenes = [ft.scene_text("DIMMING", ["THE BRIGHTNESS JUMPS BETWEEN LOW AND FULL EVERY 2 SECONDS."],
+                                "A = INSTANT    X = IT FADES    B = STOP", big="NOW FULL")]
     return scenes
-
-
-class Sensor(unittest.TestCase):
-    def test_room_light_is_80_percent_darkness_10_more_light_up_to_full(self):
-        self.assertEqual(ft.sensor_target(20.0, 20.0, MAX), round(0.8 * MAX))
-        self.assertEqual(ft.sensor_target(0.0, 20.0, MAX), round(0.1 * MAX))
-        self.assertEqual(ft.sensor_target(500.0, 20.0, MAX), MAX)
-        levels = [ft.sensor_target(lux, 20.0, MAX) for lux in (0, 1, 2, 5, 10, 20, 40, 80)]
-        self.assertEqual(levels, sorted(levels))
-
-    def test_dark_room_still_has_a_scale(self):
-        self.assertEqual(ft.sensor_target(0.5, 0.0, MAX), round(0.8 * MAX))
-
-    def test_verdict(self):
-        ok, text = ft.sensor_verdict(20.0, [20, 15, 3, 1, 18], [(-1, -1), (1, 1)], "yes")
-        self.assertTrue(ok, text)
-        self.assertIn("2/2", text)
-        self.assertFalse(ft.sensor_verdict(20.0, [20, 15, 12, 18], [(-1, -1)], "yes")[0])   # never covered
-        self.assertFalse(ft.sensor_verdict(20.0, [20, 1], [(-1, 0)], "yes")[0])              # bridge missed one
-        self.assertFalse(ft.sensor_verdict(20.0, [20, 1], [(-1, -1)], "no")[0])
-        self.assertFalse(ft.sensor_verdict(20.0, [20, 1], [], "yes")[0])                     # nothing written
-        self.assertFalse(ft.sensor_verdict(20.0, [], [], "yes")[0])
 
 
 class Dimming(unittest.TestCase):
@@ -65,34 +42,6 @@ class Dimming(unittest.TestCase):
         self.assertIn("not read (busy)", text)
 
 
-class Hdr(unittest.TestCase):
-    def test_codes(self):
-        white = ft.hdr_code(1.0, 2.5)
-        self.assertEqual(white, round(255 * 0.4 ** (1 / ft.PANEL_GAMMA)))
-        self.assertEqual(ft.hdr_code(2.5, 2.5), 255)
-        self.assertEqual(ft.hdr_code(9.0, 2.5), 255)
-        self.assertEqual(ft.hdr_code(0.0, 2.5), 0)
-        codes = [ft.hdr_code(x, 2.5) for x in (0.1, 0.5, 1.0, 1.5, 2.0, 2.5)]
-        self.assertEqual(codes, sorted(set(codes)))
-
-    def test_sdr_white_is_the_same_light_in_both(self):
-        """Panel light = backlight x (code/255)^gamma: SDR white at 40% = HDR's white at 100%."""
-        headroom = 2.5
-        hdr_white = ft.hdr_code(1.0, headroom)
-        light = (hdr_white / 255) ** ft.PANEL_GAMMA
-        self.assertAlmostEqual(light, 1 / headroom, delta=0.01)
-
-    def test_scene_patches(self):
-        def patches(scene):
-            return [item[5][0] for item in scene["items"] if item[0] == "rect"]
-        sdr, hdr = (patches(ft.hdr_scene(h, 2.5, "T")) for h in (False, True))
-        self.assertEqual(sdr, [128, 255, 255, 255, 255])
-        self.assertLess(hdr[1], hdr[2])
-        self.assertLess(hdr[2], hdr[3])
-        self.assertEqual(hdr[4], 255)
-        self.assertLess(hdr[0], 128)                       # grey is darker too
-
-
 class Screens(unittest.TestCase):
     def test_text_drawable_and_fits(self):
         for scene in all_scenes():
@@ -109,27 +58,13 @@ class Screens(unittest.TestCase):
         w, h = 1080, 1920
         buf = bytearray(4 * w * h)
         canvas = rs.Canvas(buf, w, h, 4 * w)
-        ft.paint(canvas, ft.hdr_scene(True, 2.5, "3  HDR"))
-        values = set(buf[0::4])
-        self.assertIn(255, values)                                 # MAX patch
-        self.assertIn(ft.hdr_code(1.0, 2.5), values)                # SDR white, darker
+        ft.paint(canvas, ft.scene_text("DIMMING", ["X"], "B = STOP", background=(200, 200, 200)))
+        self.assertIn(200, set(buf[0::4]))                         # the background
 
     def test_answers_keys(self):
         self.assertEqual(ft.ANSWER_KEYS[304], "yes")               # A
         self.assertEqual(ft.ANSWER_KEYS[307], "no")                # X
         self.assertEqual(ft.ANSWER_KEYS[305], "quit")              # B
-
-
-class Edr(unittest.TestCase):
-    def test_verdict(self):
-        ok, text = ft.edr_verdict("before 1, highest 3\nEDR STARTED, then stopped after the video.\n\n"
-                                  "ffplay's renderer messages:\n[ffplay_buffer @ 0x7f] csp:bt2020nc", 0)
-        self.assertTrue(ok)
-        self.assertEqual(text, "EDR STARTED, then stopped after the video.")
-        self.assertFalse(ft.edr_verdict("EDR DID NOT START: the brightness value didn't rise.", 0)[0])
-        ok, text = ft.edr_verdict("error: EDR is turned off in KDE", 1)
-        self.assertIsNone(ok)
-        self.assertIn("EDR is turned off", text)
 
 
 def adaptive(steps, game=True, bridge=True):

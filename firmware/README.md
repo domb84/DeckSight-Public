@@ -45,9 +45,8 @@ on one Deck.
   why Fix v3.5 is withdrawn (see [Withdrawn: Fix v3.5](#withdrawn-fix-v35)).
   Test log: `firmware/TOUCH-TIMING-RESULTS.md`.
 - **Maximum brightness is the panel's own limit.** `0x09E8` is the top of its
-  calibrated high-brightness band: with a phone meter, about 360 nits on a
-  full white screen and up to about 480 nits in a small white window. Higher
-  levels change nothing. The levels in between are estimates.
+  calibrated high-brightness band; higher levels change nothing. The real
+  brightness in nits hasn't been measured with a proper meter.
 - **No DSC.** The bridge's compression engine faults whatever we tried, so 120 Hz
   isn't possible: [DSC-INVESTIGATION.md](DSC-INVESTIGATION.md).
 - A SteamOS update could change how the driver handles brightness. If the
@@ -124,8 +123,8 @@ buttons to press, and gives the desktop back at the end. Results are saved in
 
 | Command | What it checks | Time |
 | --- | --- | --- |
-| `python3 firmware/tools/decksight.py test media` | (once, no sudo) makes the HDR clips the features test needs | 1 min |
-| `sudo python3 firmware/tools/decksight.py test features` | dimming off, the light sensor, SDR vs HDR, KDE's EDR | 3 min |
+| `sudo python3 firmware/tools/decksight.py test dimming` | the panel's dimming is off (instant brightness jumps) | 1 min |
+| `python3 firmware/tools/decksight.py test hdr-video` | (no sudo) HDR video vs its SDR twin in KDE | 1 min |
 | `sudo python3 firmware/tools/decksight.py test wake 20` | 20 sleeps and wakes, colour bars after each | 10 min |
 | `sudo python3 firmware/tools/decksight.py test refresh` | 30 refresh-rate switches across 40-85 Hz (`--quick`: 10) | 6 min |
 | `sudo python3 firmware/tools/decksight.py test adaptive` | logs Steam's adaptive brightness while you use Game Mode; then `test adaptive-report` | 5 min |
