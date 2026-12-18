@@ -182,6 +182,19 @@ not send it, since the Deck may have no reset line to the panel.
 | The module datasheet asks for HSA + HBP = 24 or a multiple of 4, and VSA + VBP = 16 or a multiple of 4 | MOD |
 | Uncompressed RGB888 needs about 3.55 / 4.7 / 5.3 Gbps in total at 60 / 80 / 90 Hz | arithmetic |
 | Frame rates: the preliminary datasheet says up to 144 Hz; the bench code and the Odin 2 Portal run 165 Hz (command mode with DSC) | DS, REF |
+| **The host's frame must be 1956 lines** (vertical total: 1920 + front porch + sync + back porch). With 1998 lines (3 / 14 / 61) about 10 faint horizontal bars show on white below about 40% brightness (around level `0x0518`, where the dimming switches between PWM and DC). With 3 / 14 / 19 or 8 / 2 / 26, both 1956 lines, there are no bars at 5% brightness, at 60, 80 and 85 Hz (`test picture --white --vtiming`, 2026-12-16) | HW |
+| Why 1956: presumably the panel's low-brightness PWM is timed to its native 1956-line frame (row above, and section 1). Its stored mode settings don't settle it: the panel-read dumps show normal mode set up for 4696 lines and HF3 for 1956 (TOUCH-TIMING-RESULTS.md) | INF |
+| The bridge sends its own timing table, yet the host's line count still matters: presumably the bridge follows the host's frame start, so a longer host frame reaches the panel as a longer frame | INF |
+
+Frame lengths in use (2026-12-18):
+
+| Source | Vertical front / sync / back porch | Lines | Bars |
+|---|---|---|---|
+| r04 BIOS EDID, 60 Hz (Desktop Mode / KDE) | 8 / 2 / 26 | 1956 | no |
+| `Gamescope/DeckSight-85hz.lua`, all rates 40-85 Hz | 3 / 14 / 19 | 1956 | no |
+| Console test tools (`drm.py`) | 3 / 14 / 19 | 1956 | no |
+| `Gamescope/DeckSight.lua` (40-80 Hz, the installer default, stock firmware) | 3 / 14 / 61 | 1998 | yes. 3 / 14 / 19 would keep 80 Hz at about 194 MHz, but is untested on stock firmware |
+| `edid/*.bin` spoof files (BIOS before r04 only) | 3 / 10 / 42 (60 Hz), 3 / 10 / 61 (80 Hz) | 1975, 1994 | not tested |
 
 ## 5. Commands
 
@@ -309,6 +322,9 @@ gamma and OTP-backed settings for this one panel.
   only inside a wake sequence, on `9F 00`.
 - Don't send deep standby (`4F`), OTP writes (`95`) or blind manufacturer
   writes.
+- Any new mode (EDID, Gamescope script or test tool) must be 1956 lines in
+  total, or the low-brightness bars come back (section 4). Change the back porch
+  to adjust, and keep the pixel clock under about 200 MHz.
 
 ## 9. Not known yet
 

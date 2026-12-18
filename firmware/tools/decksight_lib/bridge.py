@@ -765,10 +765,10 @@ def print_write_notes(image):
 
 def warn_no_stock_backup():
     if not stock_backup():
-        print("WARNING: --no-backup, and there is no stock bridge backup in ~/decksight-bridge.\n"
+        print("WARNING: no backup this time, and there is no stock bridge backup in ~/decksight-bridge.\n"
               "  'restore' needs one to go back to the stock firmware. Without one, going back means\n"
               "  'bios-restore-request' (only works while the bridge isn't starting) or another Deck's backup.\n"
-              "  To make one, run this without --no-backup while the stock firmware is still on the bridge.")
+              "  To make one, run this again and save the backup while the stock firmware is still on the bridge.")
 
 
 def cmd_write(args):
@@ -1010,12 +1010,18 @@ def cmd_install_v3(args):
     want_hdr = ask_yes_no("Enable KDE's HDR mode (wide colour gamut + the measured ICC profile)? This is "
                           "experimental and trades off against KDE's EDR highlights - you can turn it off "
                           "again later.", False)
+    if not args.no_backup:
+        have = stock_backup()
+        args.no_backup = not ask_yes_no(
+            "Save the current bridge firmware to ~/decksight-bridge before flashing? "
+            + (f"(You already have a stock backup: {have})" if have
+               else "(Recommended: there's no stock backup yet, and restore needs one.)"), True)
     print("\nFix v3.6 install. This will:")
     print("  1. remove " + (", ".join(what for _, what in found) if found
                             else "the old brightness/panel services (none found: nothing to remove)"))
     print(f"  2. flash Fix v3.6 ({source}), about 8 minutes;"
           + (" the current firmware is saved to ~/decksight-bridge first" if not args.no_backup
-             else " the current firmware is NOT saved (--no-backup)"))
+             else " the current firmware is NOT saved (backup skipped)"))
     if want_lua:
         print("  3. install the 40-85 Hz Game Mode script (Gamescope/DeckSight-85hz.lua)")
     if want_hdr:
