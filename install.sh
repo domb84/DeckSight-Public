@@ -338,22 +338,26 @@ main() {
             --width=500 --height=480 \
             --text="Choose which components to $action:\n\n\
     • Gamescope Script – framerate handling and modesetting in gamescope.\n\
-    • DeckSight Brightness Control – Hardware panel brightness control service.\n\n\
+    • DeckSight Brightness Control – Hardware panel brightness control service.\n\
+    • DeckSight Tests – a controller menu of screen tests, added to Steam (no root).\n\n\
     This BIOS includes the extended EDID. The old EDID spoof files will be removed automatically." \
             --column "Apply" --column "Component" \
             TRUE "Gamescope Script" \
-            TRUE "DeckSight Brightness Control") || exit 0
+            TRUE "DeckSight Brightness Control" \
+            TRUE "DeckSight Tests") || exit 0
     else
         extras=$(zenity --title "DeckSight" --list --checklist \
             --width=500 --height=480 \
             --text="Choose which components to $action:\n\n\
     • Gamescope Script – framerate handling and modesetting in gamescope.\n\
     • DeckSight Brightness Control – Hardware panel brightness control service.\n\
-    • DeckSight EDID – Extended EDID for HDR support." \
+    • DeckSight EDID – Extended EDID for HDR support.\n\
+    • DeckSight Tests – a controller menu of screen tests, added to Steam (no root)." \
             --column "Apply" --column "Component" \
             TRUE "Gamescope Script" \
             TRUE "DeckSight Brightness Control" \
-            TRUE "DeckSight EDID") || exit 0
+            TRUE "DeckSight EDID" \
+            TRUE "DeckSight Tests") || exit 0
     fi
 
     cd "$SCRIPT_DIR" 2>/dev/null || {
@@ -396,6 +400,17 @@ main() {
                     install_brightness_control || panic "Failed to install DeckSight Brightness Control"
                 else
                     remove_brightness_control || panic "Failed to remove DeckSight Brightness Control"
+                fi
+                ;;
+            "DeckSight Tests")
+                run_as_install_user() {
+                    if [[ "$(id -u)" -eq "$INSTALL_UID" ]]; then "$@"; else sudo -u "$INSTALL_USER" -H "$@"; fi
+                }
+                if [[ "$action" == "Install" ]]; then
+                    run_as_install_user python3 "$SCRIPT_DIR/firmware/tools/decksight.py" menu --add-to-steam \
+                        || echo "[WARN] DeckSight Tests: couldn't add it to Steam; run: python3 firmware/tools/decksight.py menu --add-to-steam"
+                else
+                    run_as_install_user python3 "$SCRIPT_DIR/firmware/tools/decksight.py" menu --remove || true
                 fi
                 ;;
             "DeckSight EDID")

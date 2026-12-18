@@ -26,6 +26,8 @@
   sudo python3 firmware/tools/decksight.py test brightness-search  Fix v3.6: find the exact top level with a light meter
   sudo python3 firmware/tools/decksight.py test brightness-floor   Fix v3.6: step below today's bottom (0x0280) by eye
        python3 firmware/tools/decksight.py test media        make the HDR test clips once (no sudo)
+       python3 firmware/tools/decksight.py menu              controller menu of the no-root tests (Game Mode)
+       python3 firmware/tools/decksight.py menu --add-to-steam  add that menu to Steam, with an icon (no sudo)
   sudo python3 firmware/tools/decksight.py panel-read ...    read the panel's registers (request / results / allowed)
   sudo python3 firmware/tools/decksight.py panel-write ...   Fix v3.6: panel register writes in every wake (incl. oscillator trim)
   sudo python3 firmware/tools/decksight.py touch-chip ...    the touch chip's registers (read / noise-mode / report-rate)
@@ -181,6 +183,11 @@ def main(argv=None):
     chip.add_argument("rest", nargs=argparse.REMAINDER)
     chip.set_defaults(func=lambda a: __import__("decksight_lib.touch_chip").touch_chip.main(a.rest))
 
+    menu = sub.add_parser("menu", help="controller menu of the no-root tests, for Game Mode "
+                                       "(--add-to-steam adds it to Steam; no sudo)", add_help=False)
+    menu.add_argument("rest", nargs=argparse.REMAINDER)
+    menu.set_defaults(func=lambda a: __import__("decksight_lib.menu").menu.main(a.rest))
+
     edr = sub.add_parser("edr-check", add_help=False)        # run by `test features` as the desktop user
     edr.add_argument("rest", nargs=argparse.REMAINDER)
     edr.set_defaults(func=lambda a: __import__("decksight_lib.edr").edr.main(a.rest))
@@ -195,7 +202,7 @@ def main(argv=None):
     # pass-through commands get their options untouched (argparse's REMAINDER drops a leading --option)
     argv = sys.argv[1:] if argv is None else list(argv)
     passthrough = {"panel-read": "panel_read", "panel-write": "panel_write", "panel-test": "panel_test",
-                   "touch-chip": "touch_chip", "edr-check": "edr", "kde-hdr-check": "kde_hdr"}
+                   "touch-chip": "touch_chip", "menu": "menu", "edr-check": "edr", "kde-hdr-check": "kde_hdr"}
     if argv and argv[0] in passthrough:
         module = passthrough[argv[0]]
         return getattr(__import__("decksight_lib." + module), module).main(argv[1:])

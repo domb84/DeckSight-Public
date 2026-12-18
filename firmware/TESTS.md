@@ -21,6 +21,45 @@ which. `status` tells you which firmware is running.
 Results are saved in `~/decksight-suite/`. Press B (or Esc / Q / power) to stop
 any test early; the screen and brightness are put back.
 
+## Game Mode menu (no root)
+
+**menu**: a controller menu, added to Steam as "DeckSight Tests", for the tests
+that need no root: sleep and wake (you use the power button), refresh rates (you
+change the rate in Steam's Performance menu; it reads the panel's real rate from
+the display mode), adaptive brightness, low-brightness bars, HDR vs SDR (a moving
+HDR10 test video, the format films and most games use, and its SDR twin; A
+switches; from 203 nits up SDR is flat white while HDR keeps getting brighter,
+up to about 800 nits where Game Mode's HDR tops out; turn on HDR in Steam's
+Display settings first), brightness by hand (D-pad up/down), battery
+power per level and a touch log. Turn off Adaptive Brightness for the brightness
+tests: it fights them, and the test warns when it does. It never touches the bridge.
+
+Brightness is shown two ways: the backlight level, and the same level as Steam's
+Brightness slider shows it ("63% in Steam"). Steam squares its slider, so 50% on
+the slider is 25% backlight. Two tests check Steam's settings before they start,
+and start by themselves once they are right (X starts anyway):
+
+- **HDR vs SDR** waits for Brightness 57% in Steam or less (HDR triples the
+  backlight; from higher up it hits the top) and Adaptive Brightness off. The
+  video shows Steam's brightness, the backlight and the HDR boost as it plays.
+  If the menu ends up in front of the video, it reopens the video; Y does it by
+  hand. Each run logs its events to `~/decksight-suite/hdr-video-events-*.log`.
+- **Adaptive brightness** waits for Adaptive Brightness on. Set Brightness to
+  100% in Steam: adaptive brightness leaves low settings alone.
+
+The Adaptive Brightness switch is read from Steam's saved settings
+(`~/.local/share/Steam/config/config.vdf`). The tests that need the bridge are listed
+in it with their `sudo` command for Desktop Mode. Results are saved as
+`~/decksight-suite/<time>-menu-<test>.txt`. The installer's "DeckSight Tests"
+option adds it; or by hand (no sudo, Steam running):
+
+    python3 firmware/tools/decksight.py menu --add-to-steam
+    python3 firmware/tools/decksight.py menu            # run it in Desktop Mode (keyboard works too)
+
+`--add-to-steam` copies the tools to `~/.local/share/decksight/tools`, so the
+shortcut keeps working if you delete the download. `menu --remove` takes that
+away again (remove the shortcut itself in Steam).
+
 ## What's on the screen
 
 | Picture | Used by | What to look for |
