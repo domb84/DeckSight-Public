@@ -1,6 +1,6 @@
 """`test brightness-steps`: step through the brightness by eye on a test pattern.
 
-Needs E32 (build 0xC1). Shows colour bars, a grey wedge and colour ramps, and
+Needs Fix v3.6, E35 (raw panel levels) or E32-E34. Shows colour bars, a grey wedge and colour ramps, and
 steps the panel brightness from the slider's bottom to the panel's maximum,
 with no black screens in between:
 
@@ -109,9 +109,9 @@ def make_steps(maximum):
         name = {ocm_patch.DBV_VENDOR_MAX: "  (vendor normal maximum)", 0x0FFF: "  (r01/r02)",
                 ocm_patch.DBV_PANEL_MAX: "  (panel maximum)"}.get(level, "")
         steps.append({"label": f"{level:#06x}{name}", "kind": "test",
-                      "value": ocm_patch.test_level_millinits(test_entry(level)), "level": level})
+                      "value": bp.level_value(test_entry(level), level), "level": level})
     steps.append({"label": "r03 bytes 99 19 (= 0x1919)", "kind": "test",
-                  "value": ocm_patch.test_level_millinits(test_entry(ocm_patch.R03_LEVEL)),
+                  "value": bp.level_value(test_entry(ocm_patch.R03_LEVEL), ocm_patch.R03_LEVEL),
                   "level": ocm_patch.R03_LEVEL})
     return steps
 
@@ -214,7 +214,7 @@ class Stepper:
             self.levels.send(step["value"])
 
     def apply_today_max(self):
-        self.levels.send(ocm_patch.test_level_millinits(test_entry(TODAY_MAX)))
+        self.levels.send(bp.level_value(test_entry(TODAY_MAX), TODAY_MAX))
 
 
 class Wrctrl:

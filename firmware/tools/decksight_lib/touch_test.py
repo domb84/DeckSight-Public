@@ -116,7 +116,26 @@ BLANKING90 = [                    # no 80 Hz control: it read 0 spikes in every 
 ]
 # Dropped after the first run (2026-12-13): D (8/16/16, 3/14/43, 1980 lines) 71.5 and E (8/16/24,
 # 3/14/29, 1966 lines) 77.3 spikes per 1000, ~25x worse than A-C with the trim.
-SETS = {"default": CANDIDATES, "blanking90": BLANKING90}
+# --touch-set linerate (2026-12-17): is it the LINE rate, not the refresh rate? The touch chip's
+# drive clock is 50-400 kHz, typ. 150 (FT3519T datasheet). The bad band, 89.6-91 Hz x 1955 lines,
+# is a line rate of 175-178 kHz; clean 89.3 Hz is 174.6. Every earlier probe away from 90 Hz kept
+# ~1955 lines (<= 166 kHz), so a 176 kHz line rate at another refresh rate was never tried. If
+# this theory is right, the two 176 kHz rows go bad and the two 85 Hz controls stay clean.
+LINERATE = [
+    ("85Hz control: Game Mode's shape (166 kHz lines)", 85, (48, 32, 15), (3, 14, 19)),
+    ("85Hz control: short h, 1956 lines (166 kHz)", 85, (8, 16, 16), (3, 14, 19)),
+    ("85Hz, 2070 lines = 90Hz's 176 kHz line rate", 85, (8, 16, 16), (3, 14, 133)),
+    ("80Hz, 2199 lines = 90Hz's 176 kHz line rate", 80, (8, 16, 16), (3, 14, 262)),
+]
+# --touch-set harmonic (2026-12-17): linerate confirmed 176 kHz lines break touch at any refresh
+# rate. Game Mode goes down to 40 Hz, and 45 Hz x 1956 lines = 88 kHz, exactly half: the panel's
+# line switching has a 2x harmonic at 176 kHz. Game Mode's vertical (3/14/19) at 40-50 Hz.
+HARMONIC = [
+    ("40Hz control (78 kHz lines)", 40, (48, 32, 80), (3, 14, 19)),
+    ("45Hz = 88 kHz lines, half of 176", 45, (48, 32, 80), (3, 14, 19)),
+    ("50Hz control (98 kHz lines)", 50, (48, 32, 80), (3, 14, 19)),
+]
+SETS = {"default": CANDIDATES, "blanking90": BLANKING90, "linerate": LINERATE, "harmonic": HARMONIC}
 
 def report_rate(times):
     """The touch chip's report rate while a finger was down: the median gap

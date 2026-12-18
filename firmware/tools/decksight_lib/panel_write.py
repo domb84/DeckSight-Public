@@ -1,7 +1,7 @@
-"""Fix v3.5 (0xFE) and E29 (0xFD) only: choose manufacturer register writes that the
-bridge sends to the panel in every wake (after the wake's own 9F 01 + B4,
-before video starts). For the touchscreen band at ~89.6-91 Hz
-(firmware/TOUCH-TIMING-RESULTS.md).
+"""Fix v3.6 and the test builds with panel writes (E29, E33, E34, E35): choose manufacturer
+register writes that the bridge sends to the panel in every wake (after the wake's own
+9F 01 + B4, before video starts). Started for the touchscreen band at ~89.6-91 Hz
+(firmware/TOUCH-TIMING-RESULTS.md); also the oscillator trim (osc-* presets) and 53h tests.
 
   sudo python3 firmware/tools/decksight.py panel-write presets          # what each preset sends
   sudo python3 firmware/tools/decksight.py panel-write select odin-90   # AYN's 90 Hz values
@@ -31,9 +31,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "bios"))
 import ocm_patch  # noqa: E402
 
-BUILDS = (0xFD, 0xFE, 0xC2, 0xC3)
+BUILDS = (0xFD, 0xFE, 0xC2, 0xC3, 0xC4, 0xC5)
 SELECT, LIST, SENT = 0x3A0, 0x3A1, 0x3BE                # DPCD (zone 7, AUX)
-DIAG_BUILDS = (0xC3,)                                   # E34: when the writes go (DPCD 0x3BF)
+DIAG_BUILDS = (0xC3, 0xC4, 0xC5)                                   # E34: when the writes go (DPCD 0x3BF)
 WHEN = 0x3BF
 WHEN_NAMES = {"init": (0, "after the wake's init (9F 01 + B4), before video starts (E29's place)"),
               "before-sleep-out": (1, "asleep, just before sleep out (11h), after FD 5A 5A"),
@@ -41,6 +41,9 @@ WHEN_NAMES = {"init": (0, "after the wake's init (9F 01 + B4), before video star
 OFF, HOST_LIST = 0, 0xFF
 # (group, command): parameters, as AYN sends them
 REGISTERS = {(g, c): len(p) for _, writes in ocm_patch.WRITE_PRESETS for g, c, p in writes}
+PWM_NORMAL = (0x04, 0x18, 0x08, 0x0C, 0x04, 0x00, 0xC4)   # group 7 B2 as read on this panel (2026-12-16)
+PWM_HF = (0x04, 0x0A, 0x08, 0x0A, 0x04, 0x00, 0xC4)       # group 7 B4 and B5 as read on this panel
+PWM_HF1 = (0x04, 0x18, 0x08, 0x0C, 0x04, 0x00, 0x52)      # group 7 B3 as read on this panel
 # Named experiments, each a known value from a vendor source, sent as the host list.
 # name: (writes, source, lasts)
 EXPERIMENTS = {
@@ -61,6 +64,29 @@ EXPERIMENTS = {
     "src-keep": (((2, 0xD6, (0x10, 0x00, 0x20, 0x10, 0x00, 0x10)),),
                  "Chipone bench, the commented alternative: RD6 10 00 20 10 00 10 //KEEP LAST DATA "
                  "(OTP: 2A 1F, Hiz S_AMP off)", "until a full shutdown"),
+    "src-default": (((2, 0xD6, (0x10, 0x00, 0x2A, 0x1F, 0x00, 0x10)),),
+                    "this panel's own D6 (read 2026-12-13, = Chipone OTP): undoes src-keep without a shutdown",
+                    "until a full shutdown (it is the power-up value anyway)"),
+    # Low-brightness bands (2026-12-16): one band per PWM pulse. Read on this panel (group 7):
+    # B2 normal 04 18 08 0C 04 00 C4 and B3 HF1 04 18 .. (24 pulses: HF1 showed 24 bands), B4 HF2 and
+    # B5 HF3 04 0A 08 0A 04 00 C4 (10 pulses: 10 bands in normal use too, so the panel runs that set).
+    # pwm24-*: the panel's own normal-mode B2 bytes in HF2 / HF3; pwm-hf-default puts its own back.
+    "pwm24-hf2": (((7, 0xB4, PWM_NORMAL),), "this panel's B2 (normal, 24 pulses) in B4 (HF2, 10 pulses)",
+                  "until a full shutdown, or pwm-hf-default"),
+    "pwm24-hf3": (((7, 0xB5, PWM_NORMAL),), "this panel's B2 (normal, 24 pulses) in B5 (HF3, 10 pulses)",
+                  "until a full shutdown, or pwm-hf-default"),
+    "pwm24-hf": (((7, 0xB4, PWM_NORMAL), (7, 0xB5, PWM_NORMAL)), "this panel's B2 in both B4 and B5",
+                 "until a full shutdown, or pwm-hf-default"),
+    "hf3-pwm24": (((0, 0x48, (0x33,)), (7, 0xB5, PWM_NORMAL)),
+                  "HF3 mode (48 33) with this panel's B2 in B5: does HF3's band count follow B5?",
+                  "48 33: until a wake without it; B5: until a full shutdown, or pwm-hf-default"),
+    "hf1-pwm10": (((0, 0x48, (0x13,)), (7, 0xB3, PWM_HF)),
+                  "HF1 mode (48 13) with this panel's B4/B5 in B3: does HF1's band count follow B3?",
+                  "48 13: until a wake without it; B3: until a full shutdown, or pwm-hf1-default"),
+    "pwm-hf1-default": (((7, 0xB3, PWM_HF1),), "this panel's own B3 (read 2026-12-16)",
+                        "until a full shutdown (it is the power-up value anyway)"),
+    "pwm-hf-default": (((7, 0xB4, PWM_HF), (7, 0xB5, PWM_HF)), "this panel's own B4 and B5 (read 2026-12-16)",
+                       "until a full shutdown (it is the power-up value anyway)"),
     "vgl-7v9": (((2, 0xB8, (0x00, 0x00, 0x00) + (0x92, 0x31) * 5),),
                 "AYN Odin 2 Portal pvgl-7v9 command (OTP: 72 29 x 5, AYN's 7v0)", "until a full shutdown"),
     # CE: one digit per oscillator (datasheet: OSC1 ~128 MHz, OSC2 ~155 MHz; Chipone: CE 22 = both 126 MHz).
@@ -157,7 +183,7 @@ class Bridge:
             raise
         if self.build not in BUILDS:
             self.close()
-            raise WriteError(f"needs Fix v3.5 (build 0xfe), E29 (0xfd), E33 (0xc2) or E34 (0xc3); "
+            raise WriteError(f"needs Fix v3.6 (build 0xc4), E35 (0xc5), E34 (0xc3), E33 (0xc2), E29 (0xfd) or Fix v3.5 (0xfe); "
                              f"this one is {self.build:#04x}")
 
     def close(self):
@@ -174,7 +200,7 @@ def send_list(bridge, writes):
     """Select writes (a list of (group, command, parameters)) for every wake; [] selects off."""
     if not writes:
         return bridge.write(SELECT, bytes([OFF]))
-    raw = ocm_patch.encode_writes(writes, ocm_patch.WRITES_LIST_MAX)
+    raw = ocm_patch.encode_writes(writes, ocm_patch.TESTS_LIST_MAX)
     bridge.write(SELECT, bytes([OFF]))                  # never half a list at a wake
     how = bridge.write(LIST, raw)
     bridge.write(SELECT, bytes([HOST_LIST]))
@@ -189,7 +215,7 @@ def set_when(bridge, name):
     """E34: choose the wake slot for the writes; other builds only have "init"."""
     if bridge.build not in DIAG_BUILDS:
         if name != "init":
-            raise WriteError(f"choosing when needs E34 (build {DIAG_BUILDS[0]:#04x}); this one is {bridge.build:#04x}")
+            raise WriteError(f"choosing when needs E34, Fix v3.6 or E35; this one is {bridge.build:#04x}")
         return None
     return bridge.write(WHEN, bytes([WHEN_NAMES[name][0]]))
 
@@ -203,7 +229,7 @@ def cmd_status(bridge, args):
     select = bridge.read(SELECT, 1)[0]
     print(f"selected: {selection_name(select)}")
     if select == HOST_LIST:
-        print("  " + describe(decode_list(bridge.read(LIST, ocm_patch.WRITES_LIST_MAX))))
+        print("  " + describe(decode_list(bridge.read(LIST, ocm_patch.TESTS_LIST_MAX))))
     elif 1 <= select <= len(ocm_patch.WRITE_PRESETS):
         print("  " + describe(ocm_patch.WRITE_PRESETS[select - 1][1]))
     print(f"wakes that sent writes since power-up: {bridge.read(SENT, 1)[0]} (8-bit)")
@@ -295,11 +321,11 @@ def main(argv=None):
         return 0
     try:
         if args.command == "try":
-            ocm_patch.encode_writes([w for n in args.names for w in EXPERIMENTS[n][0]], ocm_patch.WRITES_LIST_MAX)
+            ocm_patch.encode_writes([w for n in args.names for w in EXPERIMENTS[n][0]], ocm_patch.TESTS_LIST_MAX)
         if args.command == "osc":
             parse_osc(args.value)
         if args.command == "list":              # check before touching anything
-            ocm_patch.encode_writes([parse_entry(e) for e in args.entries], ocm_patch.WRITES_LIST_MAX)
+            ocm_patch.encode_writes([parse_entry(e) for e in args.entries], ocm_patch.TESTS_LIST_MAX)
     except (WriteError, ocm_patch.PatchError) as error:
         sys.exit(f"error: {error}")
     if os.geteuid() != 0:

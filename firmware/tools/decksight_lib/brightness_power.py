@@ -1,6 +1,6 @@
 """`test brightness-power`: how much power the panel draws at higher brightness.
 
-Needs E32 (build 0xC1, "DeckSight E32 brightness test"): Fix v3.3 with test
+Needs Fix v3.6 or E35 (raw panel levels), or E32 (build 0xC1, "DeckSight E32 brightness test"): Fix v3.3 with test
 levels in the brightness table above 496 nits. The driver never asks for those,
 so everyday brightness is exactly Fix v3.3's (0x0280-0x0900). This test writes
 DPCD 0x320 itself to reach them.
@@ -46,7 +46,10 @@ TEST_NAME = "DeckSight E32 brightness test"
 WRCTRL_TEST_NAME = "DeckSight E33 brightness 53"     # E33: E32 + panel writes (53h settings at each wake)
 DIAG_TEST_NAME = "DeckSight E34 diagnostics"       # E34: E33 + write slots and reader skip
 WRCTRL_NAMES = (WRCTRL_TEST_NAME, DIAG_TEST_NAME)
-TEST_NAMES = (TEST_NAME, WRCTRL_TEST_NAME, DIAG_TEST_NAME)
+RAW_NAMES = ("DeckSight Fix v3.6", "DeckSight E35 raw brightness")   # any panel level, sent as-is (--brightness-raw)
+WRCTRL_NAMES = WRCTRL_NAMES + RAW_NAMES                 # these have panel writes and write slots too
+TEST_NAMES = (TEST_NAME, WRCTRL_TEST_NAME, DIAG_TEST_NAME) + RAW_NAMES
+raw = False                                             # set by check_firmware
 BATTERY = "/sys/class/power_supply/BAT1/"
 LEVEL, CONTROL = 0x320, 0x32E
 SETTLE = 3.0                    # seconds after a change before sampling
@@ -106,10 +109,20 @@ class Levels:
 
 def check_firmware(aux):
     name = decksight_version.parse_name(aux.read(decksight_version.NAME_DPCD, decksight_version.NAME_SIZE))
+    global raw
     if name not in TEST_NAMES:
-        raise SystemExit(f"this test needs E32, E33 or E34 (builds 0xc1-0xc3); the bridge runs {name or 'unnamed firmware'}."
-                         " Without the test levels, writes above 496 nits stay at 0x0900.")
+        raise SystemExit(f"this test needs Fix v3.6, E35 or E32-E34; the bridge runs {name or 'unnamed firmware'}."
+                         " Other firmware can't reach levels above its top.")
+    raw = name in RAW_NAMES
     return name
+
+
+def level_value(entry, level):
+    """The DPCD 0x320 value that reaches panel `level`: a raw level on Fix v3.6 / E35,
+    otherwise the test-level table entry (E32-E34)."""
+    if raw:
+        return ocm_patch.RAW_MARK << 24 | level
+    return ocm_patch.test_level_millinits(entry)
 
 
 def measure(seconds, stopped):
@@ -145,14 +158,14 @@ def run(a, mc, display, inputs, levels, backlight, rows):
     black, samples = measure(a.seconds, stopped)
     print(f"  black screen: {black:.2f} W", flush=True)
     for label, entry, level in plan():
-        row = {"label": label, "level": level, "millinits": ocm_patch.test_level_millinits(entry)}
+        row = {"label": label, "level": level, "millinits": level_value(entry, level)}
         levels.send(row["millinits"])
         display.show(scene(WHITE, label))
         time.sleep(SETTLE)
         row["watts"], row["samples"] = measure(a.seconds, stopped)
         rows.append(row)
         print(f"  {label}: {row['watts']:.2f} W", flush=True)
-        levels.send(ocm_patch.test_level_millinits(ocm_patch.TEST_LEVELS[0][0]))   # 0x0900 between steps
+        levels.send(level_value(ocm_patch.TEST_LEVELS[0][0], ocm_patch.TEST_LEVELS[0][1]))   # 0x0900 between steps
         display.show(scene(BLACK, "cooling down"))
         time.sleep(a.rest)
     return black

@@ -12,6 +12,7 @@ own 53 61) is shown twice, so you can see how consistent the answers are.
   sudo python3 firmware/tools/decksight.py test picture --brightness 20
   sudo python3 firmware/tools/decksight.py test picture --settings baseline wr-dc --repeats 2
   sudo python3 firmware/tools/decksight.py test picture --settings baseline ce-00 ce-24 --brightness 10
+  sudo python3 firmware/tools/decksight.py test picture --white --brightness 5 --settings baseline wr-dc hf3
 
 Keys:
   A / Enter / G     good          X / N     bad          Y / U     not sure
@@ -79,12 +80,31 @@ def setting_writes(name):
     value = osc_value(name)
     if value is not None:
         return [(0x0F, 0xCE, (value,))]
+    presets = dict(panel_write.ocm_patch.WRITE_PRESETS)
+    if name in presets:           # AYN's per-rate sets; they last until a full shutdown (odin-60 = this panel's own)
+        return list(presets[name])
     return list(panel_write.EXPERIMENTS[name][0])
+
+
+def preset_number(name):
+    """1-n if name is one of the firmware's built-in presets (AYN's sets: too long for the host list)."""
+    names = [n for n, _ in panel_write.ocm_patch.WRITE_PRESETS]
+    return names.index(name) + 1 if name in names else None
+
+
+def apply_setting(bridge, name):
+    """Select the setting's writes for the next wake: a built-in preset by number, else the host list."""
+    number = preset_number(name)
+    if number is None:
+        return panel_write.send_list(bridge, setting_writes(name))
+    bridge.write(panel_write.SELECT, bytes([panel_write.OFF]))
+    return bridge.write(panel_write.SELECT, bytes([number]))
 
 
 def setting_name(text):
     """argparse type: baseline, a panel-write experiment, or ce-XX."""
-    if text == BASELINE or text in panel_write.EXPERIMENTS or osc_value(text) is not None:
+    if (text == BASELINE or text in panel_write.EXPERIMENTS or osc_value(text) is not None
+            or text in dict(panel_write.ocm_patch.WRITE_PRESETS)):
         return text
     raise argparse.ArgumentTypeError(f"{text!r}: give baseline, ce-XX (oscillator trim, hex) or one of "
                                      + ", ".join(panel_write.EXPERIMENTS))
@@ -132,9 +152,13 @@ def picture_items():
     return items
 
 
-def scene(index, total, percent, picture, note=None):
+def scene(index, total, percent, picture, note=None, white=False):
     header = f"PICTURE TEST   SETTING {index} OF {total}   BRIGHTNESS {percent}"
     footer = note or "A GOOD   X BAD   Y NOT SURE   UP/DOWN BRIGHTNESS   B STOP"
+    if white:                     # a plain white field (the low-brightness bands show best here), small text
+        grey = (110, 110, 110)
+        return {"background": (255, 255, 255),
+                "items": [("text", header, 2, grey, 30, 12), ("text", footer, 2, grey, 30, SH - 30)]}
     return {"background": (0, 0, 0),
             "items": [("text", header, 4, (255, 255, 255), 30, 20), *picture,
                       ("text", footer, 4, (255, 210, 80), 30, SH - 90)]}
@@ -172,7 +196,8 @@ def tally(trials):
 
 def summary(meta, trials):
     lines = [f"DeckSight picture test, {meta['started']}", f"firmware: {meta['firmware']}",
-             f"brightness: started at {meta['brightness']}"]
+             f"brightness: started at {meta['brightness']}" + (f", {meta['hz']} Hz" if meta.get("hz") else "")
+             + (f", vertical timing {meta['vtiming']}" if meta.get("vtiming") else "")]
     for name, row in tally(trials).items():
         extra = f"   NOT SENT {row['unsent']}x" if row["unsent"] else ""
         lines.append(f"  {name:15} good {row['good']}  bad {row['bad']}  not sure {row['unsure']}{extra}"
@@ -189,9 +214,9 @@ def summary(meta, trials):
 class Panel:
     """The console screen: page flips for pictures, off and on for wakes."""
 
-    def __init__(self, mc, fd, crtc, conn_id, flip, first):
-        self.mc, self.fd, self.crtc, self.conn_id = mc, fd, crtc, conn_id
-        self.display = features.Display(rs, mc, fd, crtc, conn_id, flip, first)
+    def __init__(self, mc, fd, crtc, conn_id, flip, first, hz=60, v_timing=None):
+        self.mc, self.fd, self.crtc, self.conn_id, self.hz, self.v_timing = mc, fd, crtc, conn_id, hz, v_timing
+        self.display = features.Display(rs, mc, fd, crtc, conn_id, flip, first, hz, v_timing, True)
 
     def show(self, s):
         self.display.show(s)
@@ -201,30 +226,30 @@ class Panel:
         mc.drm.drmModeSetCrtc(self.fd, self.crtc, 0, 0, 0, None, 0, None)
         time.sleep(off_seconds)
         screen = self.display.screen
-        mode = mc.make_mode(60)
+        mode = mc.make_mode(self.hz, self.v_timing, True)
         if mc.drm.drmModeSetCrtc(self.fd, self.crtc, screen.bufs[screen.front]["fb"], 0, 0,
                                  ctypes.byref(ctypes.c_uint32(self.conn_id)), 1, ctypes.byref(mode)):
-            raise OSError(ctypes.get_errno(), "the kernel refused 60 Hz")
+            raise OSError(ctypes.get_errno(), f"the kernel refused {self.hz} Hz")
 
     def destroy(self):
         self.display.destroy()
 
 
 def run_plan(a, mc, panel, inputs, bridge, backlight, plan, trials):
-    picture = picture_items()
+    picture = [] if a.white else picture_items()
     percent = a.brightness
     for index, name in enumerate(plan, 1):
         backlight.set(round(percent / 100 * backlight.maximum))
-        panel.show(scene(index, len(plan), percent, picture, "CHANGING SETTING..."))
+        panel.show(scene(index, len(plan), percent, picture, "CHANGING SETTING...", a.white))
         before = panel_write.sent_count(bridge)
-        panel_write.send_list(bridge, setting_writes(name))
+        apply_setting(bridge, name)
         panel.off_on(a.off_seconds)
         time.sleep(WAKE_SETTLE)
         sent = None if name == BASELINE else (panel_write.sent_count(bridge) - before) % 256 > 0
         trial = {"index": index, "setting": name, "writes": panel_write.describe(setting_writes(name)),
                  "sent": sent, "brightness": percent, "time": time.time()}
         trials.append(trial)
-        panel.show(scene(index, len(plan), percent, picture))
+        panel.show(scene(index, len(plan), percent, picture, None, a.white))
         inputs.flush()
         shown = time.time()
         while "answer" not in trial:
@@ -238,7 +263,7 @@ def run_plan(a, mc, panel, inputs, bridge, backlight, plan, trials):
                     percent = max(1, min(100, percent + (STEP if key == "up" else -STEP)))
                     backlight.set(round(percent / 100 * backlight.maximum))
                     trial["brightness"] = percent
-                    panel.show(scene(index, len(plan), percent, picture))
+                    panel.show(scene(index, len(plan), percent, picture, None, a.white))
                 elif time.time() - shown >= SETTLE:
                     trial["answer"] = key
                     break
@@ -284,7 +309,7 @@ def console_phase(a, mc, bridge, backlight, session, plan, trials):
         saved_p = mc.drm.drmModeGetCrtc(fd, crtc_id)
         saved = saved_p.contents if saved_p else None
         panel = Panel(mc, fd, crtc_id, conn_id, a.flip_text,
-                      features.scene_text("DECKSIGHT PICTURE TEST", ["STARTING..."], "B = STOP"))
+                      features.scene_text("DECKSIGHT PICTURE TEST", ["STARTING..."], "B = STOP"), a.hz, a.vtiming)
         run_plan(a, mc, panel, inputs, bridge, backlight, plan, trials)
     except rs.Quit:
         stopped = "stopped by you"
@@ -336,9 +361,23 @@ def parse_args(argv):
     ap.add_argument("--seed", type=int, help="random seed, to repeat an order")
     ap.add_argument("--off-seconds", type=float, default=OFF_SECONDS,
                     help=f"how long the screen stays off for each wake (default {OFF_SECONDS:g})")
+    ap.add_argument("--white", action="store_true",
+                    help="a plain white screen instead of the ramps (for the bands across white at low brightness)")
+    ap.add_argument("--hz", type=int, default=60, help="refresh rate for the test, 40-85 (default 60; 81-85 use Game Mode's "
+                                                        "horizontal timing)")
+    ap.add_argument("--vtiming", type=lambda t: tuple(int(x) for x in t.split(",")), metavar="FP,SYNC,BP",
+                    help="vertical front porch, sync, back porch in lines (default 3,14,19 = 1956 lines, as "
+                         "DeckSight-85hz.lua; 3,14,61 = 1998 lines brings the low-brightness bars back; the "
+                         "EDID's is 8,2,26 = 1956, what KDE uses)")
     ap.add_argument("--flip-text", action="store_true", help="turn the picture 180 degrees")
     ap.add_argument("--vt", type=int, default=5, help="spare console to switch to (default 5)")
     a = ap.parse_args(argv)
+    from . import drm as mc
+    if a.vtiming is not None and (len(a.vtiming) != 3 or not all(1 <= v <= 200 for v in a.vtiming)):
+        ap.error("--vtiming: three numbers 1-200, e.g. 8,2,26")
+    if not 40 <= a.hz <= 85 or mc.make_mode(a.hz, a.vtiming, True).clock > mc.BRIDGE_LIMIT_KHZ:
+        ap.error("--hz: 40-85 (81-85 with Game Mode's shorter horizontal back porch); "
+                 "this combination is over the bridge's 200 MHz limit")
     if not 1 <= a.brightness <= 100:
         ap.error("--brightness must be 1-100")
     if a.repeats < 1:
@@ -349,7 +388,8 @@ def parse_args(argv):
 def main(argv=None):
     a = parse_args(argv)
     for name in a.settings:                              # check before touching anything
-        panel_write.ocm_patch.encode_writes(setting_writes(name), panel_write.ocm_patch.WRITES_LIST_MAX)
+        if preset_number(name) is None:
+            panel_write.ocm_patch.encode_writes(setting_writes(name), panel_write.ocm_patch.WRITES_LIST_MAX)
     if os.getuid() != 0:
         sys.exit("run as root: sudo python3 " + " ".join(sys.argv))
     if not os.environ.get("DECKSIGHT_INHIBITED"):
@@ -363,6 +403,7 @@ def main(argv=None):
     from . import snapshot as repro
     try:
         bridge = panel_write.Bridge()                    # checks the build (Fix v3.5 / E29)
+        panel_write.set_when(bridge, "init")             # E34: the writes where E29 sends them
     except (panel_write.WriteError, OSError) as error:
         sys.exit(f"error: {error}")
     started = time.time()
@@ -377,7 +418,7 @@ def main(argv=None):
     finally:
         bridge.close()
     meta = {"started": datetime.datetime.fromtimestamp(started).isoformat(timespec="seconds"),
-            "firmware": firmware, "brightness": a.brightness, "seed": a.seed, "plan": plan, "stopped": stopped}
+            "firmware": firmware, "brightness": a.brightness, "hz": a.hz, "vtiming": a.vtiming, "seed": a.seed, "plan": plan, "stopped": stopped}
     folder, log_path, summary_path = rs.output_paths("-picture")
     with open(log_path, "w") as f:
         f.write(json.dumps({"meta": meta, "trials": trials}) + "\n")

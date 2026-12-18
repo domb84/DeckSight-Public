@@ -19,11 +19,17 @@ registers the display.
   including stock. The installer's default.
 - `DeckSight-85hz.lua` (40-85 Hz): needs the bridge fix, Fix v3 or later
   ([firmware/README.md](../firmware/README.md)), for its faster eDP link
-  (2 x 5.4 Gbps). `decksight.py install` installs this one.
-- `DeckSight-90hz.lua` (40-90 Hz): **not recommended, not offered by the installer.**
-  Touch above about 89.6 Hz is only clean with Fix v3.5's panel oscillator trim, and
-  that trim turns the screen green at low brightness, so Fix v3.5 is withdrawn
-  (`firmware/TOUCH-TIMING-RESULTS.md`). Kept for reference.
+  (2 x 5.4 Gbps); Fix v3.6 is the current one. `decksight.py install` installs
+  this script. It also uses the panel's own 1956-line frame, which removes the
+  faint bars on white screens at low brightness.
+
+There is no 90 Hz script any more (`DeckSight-90hz.lua` was removed on
+2026-12-17). At 90 Hz the touchscreen is unreliable, and that can't be fixed
+from the display side: the panel draws its lines at about 176 kHz at 90 Hz,
+which lands in the touch controller's sensing band. The only firmware that
+cleaned it up (Fix v3.5, a panel oscillator trim) turned the screen green at
+low brightness, so it was withdrawn too. Details:
+[firmware/TOUCH-TIMING-RESULTS.md](../firmware/TOUCH-TIMING-RESULTS.md).
 
 Gamescope reads the script when Game Mode starts, so restart Game Mode (or the
 Deck) after changing it.

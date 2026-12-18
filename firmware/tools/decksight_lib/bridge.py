@@ -96,21 +96,25 @@ CRC_OFFSET = OCM_SIZE - 4
 VERSION_OFFSET = 0x100
 SERVICES = ("decksight-brightnessctrl.service", "decksight-panel.service")
 NATIVE_BRIGHTNESS_BUILDS = decksight_version.NATIVE_BRIGHTNESS_BUILDS
-FIX_BUILD = 0xFC                    # Fix v3.3 (Fix v3.3, 0xFE, is withdrawn: see FIX_V3_IMAGE)
+FIX_BUILD = 0xC4                    # Fix v3.6 (Fix v3.5, 0xFE, is withdrawn: see FIX_V3_IMAGE)
 STOCK_SHA256 = "ee18a7cee281ffc31587f989445ad49b16579b64a6519a5c625a39b293aba9cf"   # stock OCM v1.06.04
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOLS = os.path.dirname(HERE)
 FIRMWARE = os.path.dirname(TOOLS)
 REPO = os.path.dirname(FIRMWARE)
-# decksight.py install: Fix v3.3 (E28), the reference build again from 2026-12-14. Fix v3.3 (E31 = this
-# + the panel oscillator trim CE 06) fixed 90 Hz touch but turned the screen green below ~16% brightness
-# (any OSC1 digit >= 2; firmware/TOUCH-TIMING-RESULTS.md), so the Game Mode range is 40-85 Hz.
-FIX_V3_IMAGE = os.path.join(FIRMWARE, "decksight-fix-v3.3.bin")
-FIX_V3_SHA256 = "bddff5b083c2cf97ee5ca0a99b70e0b4494900f9ca4b5668cb0f2a71e8635bb8"
-FIX_V3_OPTIONS = dict(version_build=0xFC, panel_probe=True, panel_reads=True, panel_restart=True, fast_restart=True, native_brightness=True,
+# decksight.py install: Fix v3.6 (2026-12-17) = Fix v3.3 (E28) with the brightness range tuned on E35:
+# top 0x09E8 (r04: 0x900; the panel is no brighter above it), bottom 0x0005 (was 0x280; no dimmer below
+# it), and every diagnostic built in, idle until a tool uses it. Fix v3.5 (E31 = Fix v3.3 + the panel
+# oscillator trim CE 06) fixed 90 Hz touch but turned the screen green below ~16% brightness, and 90 Hz
+# touch can't be fixed (the panel's ~176 kHz line rate; firmware/TOUCH-TIMING-RESULTS.md), so it is
+# withdrawn and the Game Mode range is 40-85 Hz.
+FIX_V3_IMAGE = os.path.join(FIRMWARE, "decksight-fix-v3.6.bin")
+FIX_V3_SHA256 = "3e08948422da147db1ee180c3d777e4895662e6d11f2511d0276d86315b36c80"
+FIX_V3_OPTIONS = dict(version_build=0xC4, brightness_max=0x09E8, brightness_min=0x0005, panel_probe=True, panel_reads=True, panel_restart=True, fast_restart=True, native_brightness=True,
                       advertise_oled=True, follow_panel_enable=True, bridge_start=True, advertise_hbr2=True,
-                      panel_dimming=False, name="DeckSight Fix v3.3")
+                      panel_dimming=False, panel_writes=True, panel_diag=True, brightness_raw=True, panel_tests=True,
+                      name="DeckSight Fix v3.6")
 FIX_V3_LUA = os.path.join(REPO, "Gamescope", "DeckSight-85hz.lua")   # installed as DeckSight.lua
 LUA_KEEP_SUFFIX = ".before-fix-v3"
 # decksight.py install: KDE HDR (optional)
@@ -830,7 +834,7 @@ def sha256(data):
 
 
 def fix_v3_image(build=False):
-    """The Fix v3.3 image: the copy in the repository, or (build=True) built here
+    """The Fix v3.6 image: the copy in the repository, or (build=True) built here
     from the stock image with ocm_patch.py. Either way it must match FIX_V3_SHA256."""
     if not build:
         if not os.path.exists(FIX_V3_IMAGE):
@@ -846,10 +850,10 @@ def fix_v3_image(build=False):
         try:
             image = ocm_patch.build(read_file(base), **FIX_V3_OPTIONS).finish()
         except ocm_patch.PatchError as error:
-            sys.exit(f"Building Fix v3.3 from {base} failed: {error}")
+            sys.exit(f"Building Fix v3.6 from {base} failed: {error}")
         source = f"built from {base}"
     if sha256(image) != FIX_V3_SHA256:
-        sys.exit(f"Refusing: the Fix v3.3 image ({source}) has SHA-256 {sha256(image)}, expected {FIX_V3_SHA256}.")
+        sys.exit(f"Refusing: the Fix v3.6 image ({source}) has SHA-256 {sha256(image)}, expected {FIX_V3_SHA256}.")
     problems = check_image(image)
     if problems:
         sys.exit("Refusing: " + "; ".join(problems))
@@ -984,7 +988,7 @@ def cmd_install_v3(args):
     if not os.path.exists(FIX_V3_LUA):
         sys.exit(f"{FIX_V3_LUA} is missing: update the repository.")
     if args.simulate:
-        print(f"Fix v3.3 image: {source}\n  {describe_image(image)}; SHA-256 matches")
+        print(f"Fix v3.6 image: {source}\n  {describe_image(image)}; SHA-256 matches")
         print("Simulating the write only; no service, file or bridge is touched.")
         start = bytes(random.Random(3).randrange(256) for _ in range(OCM_SIZE))
         return run_write(image, simulate_from=start)
@@ -1006,10 +1010,10 @@ def cmd_install_v3(args):
     want_hdr = ask_yes_no("Enable KDE's HDR mode (wide colour gamut + the measured ICC profile)? This is "
                           "experimental and trades off against KDE's EDR highlights - you can turn it off "
                           "again later.", False)
-    print("\nFix v3.3 install. This will:")
+    print("\nFix v3.6 install. This will:")
     print("  1. remove " + (", ".join(what for _, what in found) if found
                             else "the old brightness/panel services (none found: nothing to remove)"))
-    print(f"  2. flash Fix v3.3 ({source}), about 8 minutes;"
+    print(f"  2. flash Fix v3.6 ({source}), about 8 minutes;"
           + (" the current firmware is saved to ~/decksight-bridge first" if not args.no_backup
              else " the current firmware is NOT saved (--no-backup)"))
     if want_lua:
@@ -1024,10 +1028,10 @@ def cmd_install_v3(args):
     remove_old_services(found, uid, home)
     if not found:
         print("  nothing to remove")
-    print("\n2. Flashing Fix v3.3")
+    print("\n2. Flashing Fix v3.6")
     rc = run_write(image, recovery=args.recovery, save_backup=not args.no_backup, confirmed=True, notes=False)
     if rc:
-        print("\nThe old services are removed, but Fix v3.3 isn't written. Run the same command again "
+        print("\nThe old services are removed, but Fix v3.6 isn't written. Run the same command again "
               "(DO NOT REBOOT first).")
         return rc
     if want_lua:

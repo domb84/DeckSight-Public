@@ -1281,8 +1281,10 @@ def main(argv=None):
                     help="a SEPARATE test: cycle the panel through several blanking timings (direct DRM "
                          "modesets, Desktop Mode, no Game Mode switch needed), 20 s each, with a paint "
                          "trail under your finger - for the touchscreen-vs-blanking investigation")
-    ap.add_argument("--touch-set", choices=("default", "blanking90"), default="default",
-                    help="with --touch-timing-test: which timings (blanking90 = five 90 Hz blanking shapes)")
+    ap.add_argument("--touch-set", choices=("default", "blanking90", "linerate", "harmonic"), default="default",
+                    help="with --touch-timing-test: which timings (blanking90 = 90 Hz blanking shapes; "
+                         "linerate = 90 Hz's 176 kHz line rate at 80/85 Hz, with 85 Hz controls; "
+                         "harmonic = 45 Hz, half that line rate)")
     ap.add_argument("--read-timing", action="store_true",
                     help="with --touch-timing-test: after each timing, read (only) the bridge's own measurement "
                          "of the incoming timing (0x20:48-83) and video M/N (0x22:90-A7)")

@@ -46,7 +46,8 @@ BRIDGE_H_BLANK = 161             # the EC table's HFP 136 + HSYNC 1 + HBP 24: th
 BRIDGE_LIMIT_KHZ = 200000      # 199.6 MHz worked (90 Hz); 210.6 MHz garbled the panel (2026-12-05)
 EDID_H_TIMINGS, EDID_V_TIMINGS = (32, 8, 100), (8, 2, 26)   # KWin's 143.18 MHz mode
 H_FP, H_SYNC, H_BP = 48, 32, 80
-V_FP, V_SYNC, V_BP = 3, 14, 61
+V_FP, V_SYNC, V_BP = 3, 14, 19     # 1956 lines, as DeckSight-85hz.lua: the panel's low-brightness PWM
+                                    # pattern is built for 1956; the old 3, 14, 61 (1998) shows ~10 bars
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 
@@ -133,15 +134,23 @@ DRM_IOCTL_MODE_MAP_DUMB = _ioc(0xB3, 16)
 DRM_IOCTL_MODE_DESTROY_DUMB = _ioc(0xB4, 4)
 
 
-def make_mode(hz):
-    ht = H_ACTIVE + H_FP + H_SYNC + H_BP
-    vt = V_ACTIVE + V_FP + V_SYNC + V_BP
+# Gamescope's DeckSight-85hz.lua: 81-85 Hz shorten only the horizontal back porch
+GAMESCOPE_H_BP = {81: 73, 82: 58, 83: 43, 84: 29, 85: 15}
+
+
+def make_mode(hz, v_timing=None, gamescope=False):
+    """v_timing: (front porch, sync, back porch) instead of V_FP, V_SYNC, V_BP.
+    gamescope: above 80 Hz, the 85 Hz script's shorter horizontal back porch."""
+    v_fp, v_sync, v_bp = v_timing or (V_FP, V_SYNC, V_BP)
+    h_bp = GAMESCOPE_H_BP.get(hz, H_BP) if gamescope else H_BP
+    ht = H_ACTIVE + H_FP + H_SYNC + h_bp
+    vt = V_ACTIVE + v_fp + v_sync + v_bp
     m = ModeInfo()
     m.clock = round(ht * vt * hz / 1000)          # kHz
     m.hdisplay, m.hsync_start = H_ACTIVE, H_ACTIVE + H_FP
     m.hsync_end, m.htotal = H_ACTIVE + H_FP + H_SYNC, ht
-    m.vdisplay, m.vsync_start = V_ACTIVE, V_ACTIVE + V_FP
-    m.vsync_end, m.vtotal = V_ACTIVE + V_FP + V_SYNC, vt
+    m.vdisplay, m.vsync_start = V_ACTIVE, V_ACTIVE + v_fp
+    m.vsync_end, m.vtotal = V_ACTIVE + v_fp + v_sync, vt
     m.vrefresh = hz
     m.flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC
     m.type = DRM_MODE_TYPE_USERDEF

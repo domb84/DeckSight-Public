@@ -131,7 +131,23 @@ Experiments (D-PHY settings where r04 differs from the Linux driver):
                       send higher panel levels (0x0A00-0x1FFF and r03's 99 19)
                       for `decksight.py test brightness-power`. Everyday
                       brightness is unchanged (0x280-0x900).
-  --stop-wait N       PHY_STOP_WAIT_TIME (DSI 0xA4 bits 8-15) = N instead of
+  --brightness-max DBV  (needs --native-brightness) the top panel level the
+                      slider reaches, instead of 0x900 (r04's limit). At most
+                      0x0A00: E32-E34 measured the panel flat from there up (its
+                      calibrated HBM3 band). Fix v3.6 uses 0x09E8 (E35's pulse
+                      test: the panel is no brighter above it).
+  --brightness-min DBV  (needs --native-brightness) the bottom panel level,
+                      instead of 0x280. At least 0x0001 (0 = off). Fix v3.6
+                      uses 0x0005: the panel is no dimmer below it (E35).
+  --brightness-raw    (needs --native-brightness) a DPCD 0x320 value
+                      0x5A00hhll is sent to the panel as level hhll (13 bits),
+                      skipping the table, for the brightness tests. The driver
+                      never writes such values. In Fix v3.6.
+  --panel-tests       (needs --panel-writes) E22's DSC test and E15's scaler
+                      test built in beside the reads, dormant: DPCD 0x3BD
+                      chooses what the asleep hook runs (0 reads, 1 DSC,
+                      2 scaler; 0 at power-up). In Fix v3.6.
+  --stop-wait N      PHY_STOP_WAIT_TIME (DSI 0xA4 bits 8-15) = N instead of
                       0 (Linux dw-mipi-dsi: 0x20). The DSI set-up (0x0103)
                       builds 0xA4 from the lane count with the other bytes
                       zero and writes it via 0x3832 at 0x03E8; that call is
@@ -525,6 +541,18 @@ READS_PAGE = 0x137D               # with --panel-writes: the reads' group (9F n)
 # to read past 32 bytes (A2 RDPPS: 128) with the same 32-byte data area. Applies to every
 # command but the first (a first read returns only 4 good bytes: the presets start with 0A).
 WRITES_WHEN = 0x13BF
+# --panel-tests (Fix v3.6): E22's DSC test and E15's scaler test built in beside the reads and
+# writes, dormant. TEST_MODE (DPCD 0x3BD: every other zone byte is taken, so it is the writes
+# list's last byte, and the list stops one short, TESTS_LIST_MAX; zone 7 is cleared at
+# power-up, so the mode starts at 0) picks what the asleep-A1 hook runs: 0 = the reads (Fix v3.3),
+# 1 = E22's DSC switch (request bits as E22), 2 = E15's size switch (request bits as E15). Each
+# test's wake record does nothing unless its mode is chosen. 0 at power-up. The tests keep their
+# results where E15/E22 did (0x1340-0x137E), over the reads' list, page and skip: write those again
+# (the tools do) after going back to mode 0. A sleep powers the bridge off: everything back to 0.
+TESTS_LIST_MAX = WRITES_LIST_MAX - 1
+TEST_MODE = WRITES_LIST + TESTS_LIST_MAX     # 0x13BD
+MODE_READS, MODE_DSC, MODE_SCALER = 0, 1, 2
+DSC_RECORD = 0xAE                 # --panel-tests: the DSC test's wake record (TEST_RECORD = the scaler's)
 WHEN_INIT, WHEN_BEFORE_SLEEP_OUT, WHEN_AFTER_DISPLAY_ON = 0, 1, 2
 READS_SKIP = 0x137E
 SLEEP_OUT = (GEN_HDR, 0x1105)
@@ -603,7 +631,19 @@ def image_name(data):
         at = data.find(NAME_MARK, at + 1)
     return None
 INIT_CALL, INIT_TARGET = 0x200A, 0x3C99   # video_init, before it waits for the EC (HPD still low)
-DBV_MIN, DBV_MAX = 0x280, 0x900   # decksight-brightnessctrl's range; never exceed 0x900
+DBV_MIN, DBV_MAX = 0x280, 0x900   # decksight-brightnessctrl's range: the default top level
+# --brightness-max (Fix v3.6): a higher top level. E32-E34 measured the panel flat from 0x0A00 up
+# (the module's calibrated HBM3 band; 360 nits full white, up to 480 in a small window), so 0x0A00
+# is the most that does anything; the default stays 0x900 so older builds rebuild byte for byte.
+DBV_PANEL_CAP = 0x0A00
+# --brightness-min (Fix v3.6): a lower bottom level. E35's pulse test (2026-12-17) found the panel no
+# dimmer below 0x0005 (levels 1-5 look the same, 6 is brighter) and no bars, flicker or colour cast down
+# to 0x0001; the default stays DBV_MIN so older builds rebuild byte for byte.
+DBV_PANEL_FLOOR = 0x0001          # 0 turns the panel off
+# --brightness-raw (E35, test only): a DPCD 0x320 value whose top byte is RAW_MARK is a panel level,
+# not millinits: 0x5A00hhll sends 51 hh ll (13 bits, hh & 0x1F) without the table. The driver never
+# writes such values (its maximum is 496000 = 0x00079180), so everyday brightness is unchanged.
+RAW_MARK = 0x5A
 MAX_NITS = 496                    # what the driver computes from the r04 EDID (max FALL 106)
 KWIN_ZERO_LIGHT = 0.04            # KWin 6.7.3: light at slider 0, relative to full
 BL_TABLE_ENTRIES = 1024           # one per 512 millinits (covers 0-524 nits)
@@ -765,8 +805,9 @@ def _ticks(ms):
     return value
 
 
-def brightness_table(gamma=None, test_levels=False):
-    """Panel level (DCS 0x51) for each 512-millinit step, DBV_MIN to DBV_MAX.
+def brightness_table(gamma=None, test_levels=False, top=DBV_MAX, bottom=DBV_MIN):
+    """Panel level (DCS 0x51) for each 512-millinit step, bottom to top (DBV_MIN and
+    DBV_MAX unless --brightness-min / --brightness-max).
 
     gamma None (Fix v2): a straight line over 1..MAX_NITS, the same feel as the
     old service.
@@ -774,6 +815,10 @@ def brightness_table(gamma=None, test_levels=False):
     makes it follow what KWin's EDR assumes, (0.04 + b) / 1.04 of full light at
     slider position b. Then KWin's dimming cancels the rise in panel light and
     normal white stays steady. Valve's bridge uses the same kind of curve (2.2)."""
+    if not DBV_MAX <= top <= DBV_PANEL_CAP:
+        raise PatchError(f"--brightness-max must be {DBV_MAX:#06x}-{DBV_PANEL_CAP:#06x}")
+    if not DBV_PANEL_FLOOR <= bottom <= DBV_MIN:
+        raise PatchError(f"--brightness-min must be {DBV_PANEL_FLOOR:#06x}-{DBV_MIN:#06x}")
     low, high = 1000, MAX_NITS * 1000
     table = []
     for i in range(BL_TABLE_ENTRIES):
@@ -781,10 +826,10 @@ def brightness_table(gamma=None, test_levels=False):
         level = min(max(i * 512 + 511, low), high)
         fraction = (level - low) / (high - low)
         if gamma is None:
-            table.append(DBV_MIN + round(fraction * (DBV_MAX - DBV_MIN)))
+            table.append(bottom + round(fraction * (top - bottom)))
         else:
             light = (KWIN_ZERO_LIGHT + fraction) / (1 + KWIN_ZERO_LIGHT)
-            table.append(max(DBV_MIN, round(DBV_MAX * light ** (1 / gamma))))
+            table.append(max(bottom, round(top * light ** (1 / gamma))))
     if test_levels:
         for entry, level, _ in TEST_LEVELS:
             if not (DBV_MIN <= level <= DBV_PANEL_MAX or level == R03_LEVEL):
@@ -795,7 +840,7 @@ def brightness_table(gamma=None, test_levels=False):
     return table
 
 
-def _brightness_asm(gamma=None, test_levels=False):
+def _brightness_asm(gamma=None, test_levels=False, top=DBV_MAX, raw=False, bottom=DBV_MIN):
     """(code after the state machine, routines). bl_send is a leaf: it calls
     nothing and leaves R0, R4 and R5 alone, so it fits where wait_tick does."""
     poll = f"""
@@ -847,7 +892,14 @@ def _brightness_asm(gamma=None, test_levels=False):
                 orl   a, r3
                 orl   a, r6
                 orl   a, r7
-                jz    bl_ret                        ; 0 = never set: keep the panel's own level
+                jz    bl_ret                        ; 0 = never set: keep the panel's own level{f"""
+                mov   a, r2                         ; E35: 0x{RAW_MARK:02X}00hhll = panel level hhll, no table
+                cjne  a, #{RAW_MARK:#04x}, bl_table_level
+                mov   a, r6
+                anl   a, #0x1f
+                mov   r6, a
+                sjmp  bl_out
+    bl_table_level:""" if raw else ""}
                 mov   a, r2
                 jnz   bl_clamp
                 mov   a, r3
@@ -868,7 +920,7 @@ def _brightness_asm(gamma=None, test_levels=False):
                 mov   a, #1
                 movc  a, @a+dptr
                 mov   r7, a
-                mov   dptr, #{DSI_PAGE << 8 | 0x70:#06x}   ; 51 hi lo (the old service's format)
+    bl_out:     mov   dptr, #{DSI_PAGE << 8 | 0x70:#06x}   ; 51 hi lo (the old service's format)
                 mov   a, #0x51
                 movx  @dptr, a
                 inc   dptr
@@ -898,14 +950,15 @@ def _brightness_asm(gamma=None, test_levels=False):
                 ljmp  rs_fifo
     """
     table = "bl_table:\n" + "\n".join(
-        "    db " + ", ".join(f"{v >> 8:#04x}, {v & 0xFF:#04x}" for v in brightness_table(gamma, test_levels)[i:i + 8])
+        "    db " + ", ".join(f"{v >> 8:#04x}, {v & 0xFF:#04x}" for v in brightness_table(gamma, test_levels, top, bottom)[i:i + 8])
         for i in range(0, BL_TABLE_ENTRIES, 8))
     return poll, routines + table
 
 
 def patch_brightness_init(image: Image, advertise: bool, follow=False, sleep=False, wake=False,
                           wake_order="A", linux=False, valve=False, only=False, start=False, hbr2=False,
-                          probe=False, scaler=False, reads=False, name=None, writes=False, diag=False):
+                          probe=False, scaler=False, reads=False, name=None, writes=False, diag=False,
+                          tests=False):     # tests: TEST_MODE is cleared with zone 7
     """At video_init, before the EC is waited for and so before HPD rises:
     open DPCD 0x300-0x33F to the host (stock refuses AUX writes there), clear
     the backlight registers (RAM contents are unknown at power-up) and, if
@@ -1363,7 +1416,7 @@ def _dsi_write32(register, value):
     return "\n".join(lines)
 
 
-def _panel_probe(source, scaler=False, dsc=False, reads=False, writes=False, diag=False):
+def _panel_probe(source, scaler=False, dsc=False, reads=False, writes=False, diag=False, tests=False):
     """--panel-probe (E12): runs from the main loop while the panel is asleep,
     the video is back (state A1) and the wake has not been sent. Jumped to, not
     called, so the reads stay at the restart's stack depth (loop hook + 4).
@@ -1387,7 +1440,8 @@ def _panel_probe(source, scaler=False, dsc=False, reads=False, writes=False, dia
                 ljmp  probe
     sm_go:      mov   dptr, #{STATE:#06x}""")
     if reads:
-        return source + _reads_asm(helper_text, writes, diag)
+        text = _reads_asm(helper_text, writes, diag)
+        return source + (_merged_tests(text) if tests else text)
     status = f"{DSI_PAGE << 8 | CMD_PKT_STATUS:#06x}"
     reads = DSC_READS if dsc else SCALER_READS if scaler else PROBE_READS
     table = "\n".join(f"    db {cmd:#04x}, {n}" for cmd, n in reads)
@@ -1592,6 +1646,60 @@ probe_reads:
     return source + text[:text.index(first)] + _scaler_asm() + text[text.index(last):]
 
 
+def _prefix_labels(text, prefix):
+    """Every label defined in text, and every use of it there, renamed prefix + label,
+    so a test's code can sit beside the others' (labels it only uses stay as they are)."""
+    import re
+    defined = set(re.findall(r"^[ \t]*([A-Za-z_]\w*):", text, re.M))
+    if not defined:
+        raise PatchError("no labels to rename")
+    pattern = r"\b(" + "|".join(sorted(defined, key=len, reverse=True)) + r")\b"
+    return re.sub(pattern, lambda m: prefix + m.group(1), text)
+
+
+def _test_chunk(prefix, **kind):
+    """A test's own hook code and helpers (E22's DSC or E15's scaler), labels prefixed."""
+    hook_start = f"    sm_state:   mov   dptr, #{STATE:#06x}"
+    hook_end = f"    sm_go:      mov   dptr, #{STATE:#06x}"
+    text = _panel_probe(hook_start, **kind)
+    if text.count(hook_end) != 1:
+        raise PatchError("the asleep hook's end not found")
+    return _prefix_labels(text.split(hook_end, 1)[1], prefix)
+
+
+def _merged_tests(reads_text):
+    """--panel-tests: E22's DSC test and E15's scaler test beside the reads. The hook
+    runs one of the three, as TEST_MODE says; each test's wake record (DSC_RECORD,
+    TEST_RECORD) does nothing unless its mode is chosen."""
+    entry = "    probe:      mov"
+    if reads_text.count(entry) != 1:
+        raise PatchError("the reads' entry not found")
+    reads_text = reads_text.replace(entry, "    rd_probe:   mov", 1)
+    return f"""
+    ; --panel-tests: TEST_MODE (DPCD 0x331, 0 at power-up) picks what the hook runs
+    probe:      mov   dptr, #{TEST_MODE:#06x}
+                movx  a, @dptr
+                jnz   pt_test
+                ljmp  rd_probe
+    pt_test:    cjne  a, #{MODE_DSC}, pt_scaler
+                ljmp  td_probe
+    pt_scaler:  cjne  a, #{MODE_SCALER}, pt_none
+                ljmp  ts_probe
+    pt_none:    ljmp  sm_go
+
+    ; the tests' wake records: nothing unless their mode is chosen
+    rs_dsc:     mov   dptr, #{TEST_MODE:#06x}
+                movx  a, @dptr
+                cjne  a, #{MODE_DSC}, pt_skip
+                ljmp  td_rs_test
+    rs_scaler:  mov   dptr, #{TEST_MODE:#06x}
+                movx  a, @dptr
+                cjne  a, #{MODE_SCALER}, pt_skip
+                ljmp  ts_rs_test
+    pt_skip:    ljmp  rs_next
+""" + reads_text + _test_chunk("td_", dsc=True) + _test_chunk("ts_", scaler=True)
+
+
 def _reads_asm(probe_text, page=False, skip=False):
     """--panel-reads (E24): in E13's asleep-A1 hook, reads the host's list
     (READS_LIST) on page 0, and nothing else. pr_read and pr_drain
@@ -1756,7 +1864,7 @@ def _header_asm(*data):
     return "\n".join(lines)
 
 
-def _writes_asm(when=False):
+def _writes_asm(when=False, list_max=WRITES_LIST_MAX):
     """--panel-writes (E29): the WRITES_RECORD handler. R4/R5 (the table pointer)
     are kept; R2 (list offset) and R3 (selection) survive rt_wait, which uses
     A, B, R0, R1, R6, R7 and DPTR. Every entry is a 9F group then a DCS long
@@ -1802,7 +1910,7 @@ def _writes_asm(when=False):
                 movx  @dptr, a
                 sjmp  pw_skip
     pw_ok:      {when_unlock}mov   r2, #0
-    pw_entry:   mov   r7, #{WRITES_LIST_MAX}
+    pw_entry:   mov   r7, #{list_max}
                 cjne  r3, #0xff, pw_lim_rom
                 sjmp  pw_lim
     pw_lim_rom: mov   r7, #{PRESET_SIZE - 1}
@@ -2493,7 +2601,12 @@ dsc_one:
 def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False, gamma=None, sleep=False,
                         wake=False, linux=False, valve=False, only=False, start=False, hbr2=False,
                         probe=False, scaler=False, dsc=False, reads=False, dimming=True, writes=False,
-                        osc=None, test_levels=False, diag=False):
+                        osc=None, test_levels=False, diag=False, top=DBV_MAX, raw=False, tests=False,
+                        bottom=DBV_MIN):
+    if tests and not writes:
+        raise PatchError("--panel-tests is built on --panel-writes (its mode byte is the writes list's last)")
+    if tests and (scaler or dsc):
+        raise PatchError("--panel-tests already has the scaler and DSC tests")
     if diag and not writes:
         raise PatchError("--panel-diag is built on --panel-writes (E29)")
     if osc is not None and not writes:
@@ -2536,7 +2649,7 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
 """
     a4_else = "sm_a5_jump" if follow else "sm_done"
     a5_jump = "sm_a5_jump: ljmp  sm_a5" if follow else ""
-    after, routines = _brightness_asm(gamma, test_levels) if brightness else (f"ljmp  {MAIN_LOOP_TARGET:#06x}", "")
+    after, routines = _brightness_asm(gamma, test_levels, top, raw, bottom) if brightness else (f"ljmp  {MAIN_LOOP_TARGET:#06x}", "")
     bl_dispatch = f"""cjne  r1, #{BL_RECORD:#04x}, rs_notbl
                 ljmp  rs_bl
     rs_notbl:   """ if brightness else ""
@@ -2548,6 +2661,12 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
         bl_dispatch += f"""cjne  r1, #{TEST_RECORD:#04x}, rs_nottest
                 ljmp  rs_test
     rs_nottest: """
+    if tests:
+        bl_dispatch += f"""cjne  r1, #{TEST_RECORD:#04x}, rs_notscl
+                ljmp  rs_scaler
+    rs_notscl:  cjne  r1, #{DSC_RECORD:#04x}, rs_notdsc
+                ljmp  rs_dsc
+    rs_notdsc:  """
     settle_ms = FAST_SETTLE_MS if fast else SETTLE_MS
     settle, ec_timeout, post_ec, cooldown = (_ticks(m) for m in (settle_ms, EC_TIMEOUT_MS, POST_EC_MS, COOLDOWN_MS))
     state_machine = f"""
@@ -2777,13 +2896,17 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
     """
     def wake_table(link_reset, label):
         records = wake_records(fast, brightness, link_reset, linux, dimming)
-        if scaler:                # the test commands and reads, right after the wake's own 48 03
+        if scaler or tests:       # the test commands and reads, right after the wake's own 48 03
             if records.count(TEST_AFTER) != 1:
                 raise PatchError("the wake's 48 03 not found")
             records.insert(records.index(TEST_AFTER) + 1, (TEST_RECORD, 0))
         if dsc:                   # E16: after the wake's 9F 01 (page 1, unlocked) and its B4 write
             records.insert(_dsc_record_at(records), (TEST_RECORD, 0))
-        return "\n" + _table_asm(with_writes(records), label)
+        records = with_writes(records)
+        if tests:                 # E22's place: after 9F 01 + B4 (and after the writes, which end on 9F 01)
+            at = records.index((WRITES_RECORD, WHEN_INIT)) + 1 if writes else _dsc_record_at(records)
+            records.insert(at, (DSC_RECORD, 0))
+        return "\n" + _table_asm(records, label)
     def with_writes(records):     # E29: the same place as E16's record; E30's CE 22 just before it
         if writes:
             records = list(records)
@@ -2918,9 +3041,9 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
         # and their DPCD bytes don't overlap (0x33A-0x33C vs 0x33E-0x37F).
         if not hbr2:
             raise PatchError("--panel-probe is built on --advertise-hbr2 (E11)")
-        source = _panel_probe(source, scaler, dsc, reads, writes, diag)
+        source = _panel_probe(source, scaler, dsc, reads, writes, diag, tests)
     if writes:
-        source += _writes_asm(diag)
+        source += _writes_asm(diag, TESTS_LIST_MAX if tests else WRITES_LIST_MAX)
     if start:
         if not (valve and only and linux):
             raise PatchError("--bridge-start needs the --valve-only design")
@@ -3036,7 +3159,8 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
           wake_after_sleep=False, wake_order="A", proper_wake=False, valve_wake=False,
           valve_only=False, bridge_start=False, advertise_hbr2=False, panel_probe=False,
           panel_scaler=False, panel_dsc=False, panel_reads=False, panel_dimming=True, name=None,
-          panel_writes=False, panel_osc=None, brightness_test_levels=False, panel_diag=False) -> Image:
+          panel_writes=False, panel_osc=None, brightness_test_levels=False, panel_diag=False,
+          brightness_max=None, brightness_raw=False, panel_tests=False, brightness_min=None) -> Image:
     if panel_scaler and panel_dsc:
         raise PatchError("--panel-dsc replaces --panel-scaler's test: use one")
     if panel_reads and (panel_scaler or panel_dsc):
@@ -3079,6 +3203,15 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
         raise PatchError("--brightness-gamma needs --native-brightness")
     if brightness_test_levels and not native_brightness:
         raise PatchError("--brightness-test-levels needs --native-brightness")
+    if brightness_max is not None and not native_brightness:
+        raise PatchError("--brightness-max needs --native-brightness")
+    if brightness_raw and not native_brightness:
+        raise PatchError("--brightness-raw needs --native-brightness")
+    if brightness_min is not None and not native_brightness:
+        raise PatchError("--brightness-min needs --native-brightness")
+    if brightness_max is not None or brightness_min is not None:
+        brightness_table(top=DBV_MAX if brightness_max is None else brightness_max,
+                         bottom=DBV_MIN if brightness_min is None else brightness_min)   # checks the ranges
     if brightness_gamma is not None and not 1.0 <= brightness_gamma <= 3.0:
         raise PatchError("--brightness-gamma must be 1.0-3.0")
     if follow_panel_enable and not advertise_oled:
@@ -3096,6 +3229,8 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
         raise PatchError("--panel-writes is built on Fix v3.3 (--panel-reads, --native-brightness)")
     if panel_diag and not panel_writes:
         raise PatchError("--panel-diag is built on --panel-writes (E29)")
+    if panel_tests and not panel_writes:
+        raise PatchError("--panel-tests is built on --panel-writes (its mode byte is the writes list's last)")
     if name is not None:
         name_bytes(name)          # checked before anything is built
         if not native_brightness:
@@ -3114,14 +3249,17 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
                                              dimming=panel_dimming, writes=panel_writes,
                                              osc=panel_osc,
                                              test_levels=brightness_test_levels,
-                                             diag=panel_diag)   # + counters
+                                             diag=panel_diag,
+                                             top=DBV_MAX if brightness_max is None else brightness_max,
+                                             raw=brightness_raw, tests=panel_tests,
+                                             bottom=DBV_MIN if brightness_min is None else brightness_min)   # + counters
     elif probe_counters:
         patch_probe_counters(image)
     if native_brightness:
         patch_brightness_init(image, advertise_oled, follow_panel_enable, sleep_on_panel_off,
                               wake_after_sleep, wake_order, linux, valve_wake, valve_only,
                               bridge_start, advertise_hbr2, panel_probe, panel_scaler or panel_dsc or panel_reads,
-                              panel_reads, name, panel_writes, panel_diag)
+                              panel_reads, name, panel_writes, panel_diag, panel_tests)
     if stop_wait is not None:
         patch_stop_wait(image, stop_wait)
     if clock_noncontinuous:
@@ -3190,6 +3328,9 @@ def main(argv=None):
                         help="E34, with --panel-writes: when the writes go (DPCD 0x3BF: 0 after the wake's B4, "
                              "1 before sleep out, 2 after display on) and a reader skip (DPCD 0x37E) to read "
                              "past 32 bytes; both 0 at power-up")
+    parser.add_argument("--panel-tests", action="store_true",
+                        help="with --panel-writes: E22's DSC test and E15's scaler test built in, dormant; DPCD "
+                             "0x3BD picks one (0 reads, 1 DSC, 2 scaler; 0 at power-up)")
     parser.add_argument("--no-panel-dimming", action="store_true",
                         help="with --bridge-start: every start-up sends 53 61 instead of r04's 53 69, so "
                              "the panel's brightness dimming (fade) is off and changes take effect at once")
@@ -3212,6 +3353,15 @@ def main(argv=None):
                         help="experiment: one sequence - after an early sleep, only wake the panel (order in DPCD 0x332)")
     parser.add_argument("--brightness-gamma", type=float, metavar="G",
                         help="experiment: brightness curve for a panel whose light follows level^G")
+    parser.add_argument("--brightness-max", type=lambda t: int(t, 0), metavar="DBV",
+                        help=f"top panel level instead of {DBV_MAX:#06x} (at most {DBV_PANEL_CAP:#06x}, the "
+                             "measured cap; Fix v3.6 uses 0x09E8)")
+    parser.add_argument("--brightness-min", type=lambda t: int(t, 0), metavar="DBV",
+                        help=f"bottom panel level instead of {DBV_MIN:#06x} (at least {DBV_PANEL_FLOOR:#06x}; "
+                             "Fix v3.6 uses 0x0005, where the panel stops getting dimmer)")
+    parser.add_argument("--brightness-raw", action="store_true",
+                        help=f"test (E35): DPCD 0x320 = 0x{RAW_MARK:02X}00hhll sends panel level hhll as-is "
+                             "(test brightness-search)")
     parser.add_argument("--brightness-test-levels", action="store_true",
                         help="test: levels above 0x0900 for DPCD 0x320 values over 496 nits (test brightness-power)")
     parser.add_argument("--stop-wait", type=lambda t: int(t, 0), help="experiment: PHY_STOP_WAIT_TIME")
@@ -3239,7 +3389,9 @@ def main(argv=None):
                       panel_reads=args.panel_reads, panel_dimming=not args.no_panel_dimming,
                       name=args.name, panel_writes=args.panel_writes,
                       brightness_test_levels=args.brightness_test_levels,
-                      panel_osc=args.panel_osc, panel_diag=args.panel_diag)
+                      panel_osc=args.panel_osc, panel_diag=args.panel_diag,
+                      brightness_max=args.brightness_max, brightness_raw=args.brightness_raw,
+                      panel_tests=args.panel_tests, brightness_min=args.brightness_min)
     except PatchError as error:
         sys.exit(f"error: {error}")
     data = bytes(image.data)

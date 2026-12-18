@@ -105,7 +105,7 @@ class GroupReads(unittest.TestCase):
 
     def test_layout_matches_the_firmware(self):
         self.assertEqual(pr.PAGE << 8 | (pr.GROUP & 0xFF), ocm_patch.READS_PAGE)
-        self.assertEqual(pr.GROUP_BUILDS, (0xFD, 0xFE, 0xC2, 0xC3))   # E29, Fix v3.5, E33, E34
+        self.assertEqual(pr.GROUP_BUILDS, (0xFD, 0xFE, 0xC2, 0xC3, 0xC4, 0xC5))   # E29, Fix v3.5, E33, E34, Fix v3.6, E35
 
     def test_group_lists_only_ayns_registers(self):
         written = {(g, c): len(p) for _, w in ocm_patch.WRITE_PRESETS for g, c, p in w}
@@ -116,7 +116,7 @@ class GroupReads(unittest.TestCase):
             self.assertEqual(reads[0], pr.FIRST)                    # the throwaway first read
             self.assertTrue(all((group, c) in pr.MANUFACTURER for c, _ in reads[1:]))
         self.assertEqual(pr.parse_list(["B2", "D3", "CB"], 7), ((0xB2, 7), (0xD3, 15), (0xCB, 7)))
-        for items, group in ((["B2"], 0), (["B3"], 7), (["11"], 7), (["B2"], 2), (["CE"], 4)):
+        for items, group in ((["B2"], 0), (["B6"], 7), (["11"], 7), (["B2"], 2), (["CE"], 4)):
             with self.subTest(items=items, group=group), self.assertRaises(pr.ReadError):
                 pr.parse_list(items, group)
         for group, reads in pr.GROUP_PRESETS.values():

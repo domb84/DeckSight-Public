@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """DeckSight bridge fix: install it, check it, test it, or go back to stock.
 
-  sudo python3 firmware/tools/decksight.py install           flash Fix v3.3 and the 40-85 Hz Game Mode script
+  sudo python3 firmware/tools/decksight.py install           flash Fix v3.6 and the 40-85 Hz Game Mode script
   sudo python3 firmware/tools/decksight.py status            which bridge firmware runs, and whether it works
   sudo python3 firmware/tools/decksight.py backup            save the bridge firmware to ~/decksight-bridge
   sudo python3 firmware/tools/decksight.py restore           put the stock bridge firmware back
@@ -11,7 +11,7 @@
   sudo python3 firmware/tools/decksight.py test features     dimming, light sensor, SDR vs HDR, KDE's EDR
   sudo python3 firmware/tools/decksight.py test features kde  SDR vs HDR again, in a KWin window, not the console
   sudo python3 firmware/tools/decksight.py test wake [N]     N sleeps and wakes (default 20)
-  sudo python3 firmware/tools/decksight.py test refresh      refresh-rate switches across 40-90 Hz
+  sudo python3 firmware/tools/decksight.py test refresh      refresh-rate switches across 40-85 Hz
   sudo python3 firmware/tools/decksight.py test adaptive     Steam's adaptive brightness (then: test adaptive-report)
   sudo python3 firmware/tools/decksight.py test touch-diag   log the eDP link and EC panel registers across a
                                                               Game Mode switch (for touchscreen debugging)
@@ -19,14 +19,17 @@
                                                               touch paint trail (for touchscreen debugging)
   sudo python3 firmware/tools/decksight.py test picture      rate panel settings (53h) by eye on grey ramps,
                                                               A good / X bad (for banding at low brightness)
-  sudo python3 firmware/tools/decksight.py test brightness-power  E32 only: battery power on full white at
+  sudo python3 firmware/tools/decksight.py test brightness-power  Fix v3.6 or E32: battery power on full white at
                                                               higher panel levels (charger unplugged)
-  sudo python3 firmware/tools/decksight.py test brightness-steps  E32 only: step through the brightness by eye
+  sudo python3 firmware/tools/decksight.py test brightness-steps  Fix v3.6 or E32: step through the brightness by eye
                                                               on a test pattern, bottom to panel maximum
+  sudo python3 firmware/tools/decksight.py test brightness-search  Fix v3.6: find the exact top level with a light meter
+  sudo python3 firmware/tools/decksight.py test brightness-floor   Fix v3.6: step below today's bottom (0x0280) by eye
        python3 firmware/tools/decksight.py test media        make the HDR test clips once (no sudo)
   sudo python3 firmware/tools/decksight.py panel-read ...    read the panel's registers (request / results / allowed)
-  sudo python3 firmware/tools/decksight.py panel-write ...   E29 / Fix v3.5 (withdrawn) only: panel register writes in every wake
+  sudo python3 firmware/tools/decksight.py panel-write ...   Fix v3.6: panel register writes in every wake (incl. oscillator trim)
   sudo python3 firmware/tools/decksight.py touch-chip ...    the touch chip's registers (read / noise-mode / report-rate)
+  sudo python3 firmware/tools/decksight.py panel-test ...    Fix v3.6: the built-in DSC and panel-scaler tests (idle until chosen)
 
 Run the tests in Desktop Mode. Writing commands ask you to type FLASH first.
 If the internal screen stays dark after a failed write, use SSH or an external
@@ -42,7 +45,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from decksight_lib import bridge  # noqa: E402
 
 TESTS = ("features", "wake", "refresh", "adaptive", "adaptive-report", "touch-diag", "touch-timing", "media",
-         "picture", "brightness-power", "brightness-steps")
+         "picture", "brightness-power", "brightness-steps", "brightness-search", "brightness-floor")
 
 
 def cmd_status(args):
@@ -80,6 +83,12 @@ def cmd_test(args):
     if name == "brightness-steps":
         from decksight_lib import brightness_steps
         return brightness_steps.main(rest)
+    if name == "brightness-floor":
+        from decksight_lib import brightness_floor
+        return brightness_floor.main(rest)
+    if name == "brightness-search":
+        from decksight_lib import brightness_search
+        return brightness_search.main(rest)
     if name == "brightness-power":
         from decksight_lib import brightness_power
         return brightness_power.main(rest)
@@ -110,7 +119,7 @@ def main(argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
-    install = sub.add_parser("install", help="flash Fix v3.3, remove the old services, install the Game Mode script")
+    install = sub.add_parser("install", help="flash Fix v3.6, remove the old services, install the Game Mode script")
     install.add_argument("--build", action="store_true",
                          help="build the image here from your stock backup instead of using firmware/ "
                               "(the SHA-256 must match either way)")
@@ -158,10 +167,15 @@ def main(argv=None):
     panel.add_argument("rest", nargs=argparse.REMAINDER)
     panel.set_defaults(func=lambda a: __import__("decksight_lib.panel_read").panel_read.main(a.rest))
 
-    writes = sub.add_parser("panel-write", help="E29 test firmware: panel register writes in every wake "
+    writes = sub.add_parser("panel-write", help="Fix v3.6: panel register writes in every wake "
                                                 "(presets / status / select / list)", add_help=False)
     writes.add_argument("rest", nargs=argparse.REMAINDER)
     writes.set_defaults(func=lambda a: __import__("decksight_lib.panel_write").panel_write.main(a.rest))
+
+    ptest = sub.add_parser("panel-test", help="Fix v3.6: the built-in DSC and panel-scaler tests (status / mode / "
+                                              "dsc / scaler)", add_help=False)
+    ptest.add_argument("rest", nargs=argparse.REMAINDER)
+    ptest.set_defaults(func=lambda a: __import__("decksight_lib.panel_test").panel_test.main(a.rest))
 
     chip = sub.add_parser("touch-chip", help="the touchscreen chip's registers (read / noise-mode)", add_help=False)
     chip.add_argument("rest", nargs=argparse.REMAINDER)
@@ -178,6 +192,13 @@ def main(argv=None):
     # hide both from --help: they're internal, run by `test features`, not meant to be invoked directly
     sub._choices_actions = [c for c in sub._choices_actions if c.dest not in ("edr-check", "kde-hdr-check")]
 
+    # pass-through commands get their options untouched (argparse's REMAINDER drops a leading --option)
+    argv = sys.argv[1:] if argv is None else list(argv)
+    passthrough = {"panel-read": "panel_read", "panel-write": "panel_write", "panel-test": "panel_test",
+                   "touch-chip": "touch_chip", "edr-check": "edr", "kde-hdr-check": "kde_hdr"}
+    if argv and argv[0] in passthrough:
+        module = passthrough[argv[0]]
+        return getattr(__import__("decksight_lib." + module), module).main(argv[1:])
     args = parser.parse_args(argv)
     if args.command in ("install", "backup", "restore", "write", "bios-restore-request"):
         bridge.install_signal_handlers()

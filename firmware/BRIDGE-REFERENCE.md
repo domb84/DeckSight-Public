@@ -322,8 +322,10 @@ GPC6 → `16` idle. Mailbox `0x0BA4` works only in `16`/`19`.
 | `0x202-0x204` | Lane status (`77 00 01` = locked, aligned) | HW |
 | `0x270` | `TEST_SINK`; bit 7 raises EC events | FW |
 | `0x300-0x33F` | Our firmware's use: brightness `0x317` (`0x13` = OLED, AUX brightness), `0x320-0x325` level/transition, `0x32E` apply, `0x32F` panel enable (driver), `0x330-0x33F` our status counters and probe | HW (needs zones 2-3) |
-| `0x340-0x37F` | Probe results (zones 4-5) | HW |
-| `0x380-0x39F` | Fix v3.3 on: the firmware's name, ASCII, NUL-padded (`DeckSight Fix v3.3`), copied at power-up (zone 6). Read by `decksight.py status` | emulated |
+| `0x340-0x37F` | Panel reads (zones 4-5): replies `0x340-0x35F`, list `0x360-0x36F`, counts, `0x37D` group, `0x37E` skip, `0x37F` RAM mark `0x5A`. In a test mode (below) the DSC/scaler results use `0x340-0x37E` instead | HW |
+| `0x380-0x39F` | Fix v3.3 on: the firmware's name, ASCII, NUL-padded (`DeckSight Fix v3.6`), copied at power-up (zone 6). Read by `decksight.py status` | emulated |
+| `0x3A0-0x3BF` | Fix v3.6 (and E29-E34): panel writes (zone 7, cleared at power-up): `0x3A0` selection, `0x3A1-0x3BC` the host's list, `0x3BE` wakes that sent writes, `0x3BF` which slot sends them | HW |
+| `0x3BD` | Fix v3.6 test mode (`--panel-tests`): 0 = panel reads (normal), 1 = DSC test (E22), 2 = scaler test (E15). `0x33E`/`0x33F` are then that test's request/status. `decksight.py panel-test` | emulated |
 | `0x52D` | ISP (flash over AUX) control | FW |
 | `0x600` | `SET_POWER`: 1 = D0, 2/5 = D3 (power-down) | FW, HW |
 | `0x2200` | Extended capability `14 19 c4 c1` (ignored by the driver) | HW |
@@ -348,7 +350,8 @@ A DPCD block is real storage only if a floating zone maps it
 |---|---|
 | Non-continuous DSI clock (`LPCLK_CTRL` 3) | no picture (DC) |
 | Input pixel clock above about 200 MHz | doubled picture, then black; once left the panel needing a full power-up |
-| DSC with the APU's picture, switched on mid-stream (E16-E22: slices, transmit mode, lane factor and line timing all varied) | black every time, `DSC_DEBUG_2` = `0x88`, panel `0F` "timing not met". With the colour bars through the encoder the panel showed a rolling corrupt picture with timing met. So the break is between the eDP input and the encoder. Analogix's driver sets DSC before `MCU_LOAD_DONE`, i.e. at the bridge's start-up, which we never tried |
+| DSC with the APU's picture, switched on mid-stream (E16-E22: slices, transmit mode, lane factor and line timing all varied) | black every time, `DSC_DEBUG_2` = `0x88`, panel `0F` "timing not met". With the colour bars through the encoder the panel showed a rolling corrupt picture with timing met. So the break is between the eDP input and the encoder |
+| DSC set at the bridge's own start-up, in Analogix's order (EC paused before `0x9E`, 2026-12-16) | applied by the stock start-up as planned, still `0x88` once video ran. See [DSC-INVESTIGATION.md](DSC-INVESTIGATION.md) |
 | Writing `0x01:80` | bridge stopped answering until a power cycle |
 
 ## 10. Hazards
@@ -378,7 +381,7 @@ Sharp panel and its PPS table is missing), but its order is:
    init, sleep out, display on.
 
 So the encoder is set up before the bridge's own start-up and before the eDP
-link exists. Every DeckSight test (E16-E22) switched it on mid-stream instead.
+link exists. E16-E27 switched it on mid-stream; the 2026-12-16 test did it in this order at start-up, with the same fault.
 (The newer ANX7625 Linux patches load the PPS first, then set `DSC_EN`.)
 
 ## 12. Not known yet
@@ -391,5 +394,6 @@ link exists. Every DeckSight test (E16-E22) switched it on mid-stream instead.
   header names only one byte each (`0x20:48`, `50`, `58`, `78`, `80`), and
   `HSTART`/`HSW`/`VSW` read `0`, so those are probably high bytes too. Width
   and height read correctly (`decksight-anx-status.py --identity`, in the `research-archive` tag).
-- How to set the encoder up so it takes the eDP picture (likely: DSC set
-  before `MCU_LOAD_DONE`, at the bridge's own start-up).
+- How to set the encoder up so it takes the eDP picture. Setting it before
+  `MCU_LOAD_DONE` at the bridge's start-up was tried and did not help:
+  see [DSC-INVESTIGATION.md](DSC-INVESTIGATION.md).

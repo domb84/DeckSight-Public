@@ -666,6 +666,61 @@ class NativeBrightness(PanelRestart):
 
 
 @unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
+class RawBrightness(NativeBrightness):
+    """--brightness-raw (E35): 0x5A00hhll in DPCD 0x320 sends level hhll as-is.
+    Only its own tests run here (the inherited ones are switched off below)."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(STOCK, "rb") as f:
+            cls.stock = f.read()
+        image = ocm_patch.Image(cls.stock)
+        cls.labels = ocm_patch.patch_panel_restart(image, True, True, raw=True)
+        cls.data = image.finish()
+
+    def test_raw_levels_go_straight_to_the_panel(self):
+        for level in (0x0280, 0x0900, 0x0940, 0x09C0, 0x0A00, 0x0A05, 0x1FFF):
+            with self.subTest(level=hex(level)):
+                cpu, _ = self.ready()
+                self.request(cpu, ocm_patch.RAW_MARK << 24 | level)
+                self.assertEqual(self.run_pass(cpu), [level])
+                self.assertEqual(self.run_pass(cpu), [])         # sent once only
+
+    def test_raw_keeps_13_bits(self):
+        cpu, _ = self.ready()
+        self.request(cpu, ocm_patch.RAW_MARK << 24 | 0xFFFF)
+        self.assertEqual(self.run_pass(cpu), [0x1FFF])
+
+    def test_driver_levels_still_use_the_table(self):
+        table = ocm_patch.brightness_table()
+        for millinits in (1000, 150_000, 496_000, 0x1000000, 0x5B000A00):
+            with self.subTest(millinits=millinits):
+                cpu, _ = self.ready()
+                self.request(cpu, millinits)
+                self.assertEqual(self.run_pass(cpu), [table[min(millinits >> 9, len(table) - 1)]])
+
+    def test_without_the_option_raw_values_clamp(self):
+        image = ocm_patch.Image(self.stock)
+        plain = ocm_patch.patch_panel_restart(image, True, True)
+        saved = type(self).labels, type(self).data
+        type(self).labels, type(self).data = plain, image.finish()
+        try:
+            cpu, _ = self.ready()
+            self.request(cpu, ocm_patch.RAW_MARK << 24 | 0x0A00)
+            self.assertEqual(self.run_pass(cpu), [ocm_patch.brightness_table()[-1]])
+        finally:
+            type(self).labels, type(self).data = saved
+
+    def test_needs_native_brightness(self):
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, panel_restart=True, brightness_raw=True)
+
+
+for _name in dir(NativeBrightness):
+    if _name.startswith("test") and _name not in RawBrightness.__dict__:
+        setattr(RawBrightness, _name, None)
+
+
 class FollowPanelEnable(NativeBrightness):
     """Every earlier test again with --follow-panel-enable, plus replays of
     the Deck's own timing (watch-20261129-220211.log)."""
@@ -960,6 +1015,40 @@ class GammaBrightnessImage(unittest.TestCase):
     def test_test_levels_need_native_brightness(self):
         with self.assertRaises(ocm_patch.PatchError):
             ocm_patch.build(self.stock, panel_restart=True, brightness_test_levels=True)
+
+    def test_brightness_max_line(self):
+        table = ocm_patch.brightness_table(top=0x0A00)
+        self.assertEqual((table[0], table[-1]), (0x280, 0x0A00))
+        self.assertEqual(table, sorted(table))
+        self.assertEqual(ocm_patch.brightness_table(top=ocm_patch.DBV_MAX), ocm_patch.brightness_table())
+        for top in (0x8FF, 0x0A01, 0x0FFF):
+            with self.assertRaises(ocm_patch.PatchError):
+                ocm_patch.brightness_table(top=top)
+
+    def test_brightness_min_line(self):
+        table = ocm_patch.brightness_table(top=0x09E8, bottom=0x0005)
+        self.assertEqual((table[0], table[-1]), (0x0005, 0x09E8))
+        self.assertEqual(table, sorted(table))
+        self.assertEqual(ocm_patch.brightness_table(), ocm_patch.brightness_table(bottom=ocm_patch.DBV_MIN))
+        for bad in (0, ocm_patch.DBV_MIN + 1):
+            with self.assertRaises(ocm_patch.PatchError):
+                ocm_patch.brightness_table(bottom=bad)
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, brightness_min=5)                 # needs --native-brightness
+
+    def test_brightness_max_changes_only_the_table(self):
+        plain = bytes(ocm_patch.build(self.stock, **self.OPTIONS).data)
+        high = bytes(ocm_patch.build(self.stock, brightness_max=0x0A00, **self.OPTIONS).data)
+        as_bytes = lambda table: b"".join(v.to_bytes(2, "big") for v in table)
+        at = plain.index(as_bytes(ocm_patch.brightness_table()))
+        size = 2 * ocm_patch.BL_TABLE_ENTRIES
+        self.assertEqual(high[at:at + size], as_bytes(ocm_patch.brightness_table(top=0x0A00)))
+        outside = [i for i in range(len(plain)) if plain[i] != high[i] and not at <= i < at + size]
+        self.assertTrue(all(i >= ocm_patch.CRC_OFFSET for i in outside))
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, panel_restart=True, brightness_max=0x0A00)
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, brightness_max=0x0B00, **self.OPTIONS)
 
     def test_test_levels_change_only_the_top_of_the_table(self):
         plain = ocm_patch.build(self.stock, **self.OPTIONS).data
@@ -3567,6 +3656,102 @@ class StockDscTable(unittest.TestCase):
         dsc = self.run_table(dp.OcmConfig(h_active=active, h_front=front, h_sync=sync, h_back=back, dsc=True), True)
         self.assertEqual(self.dsi(dsc, 0x3C), 360)
         self.assertEqual(self.dsi(dsc, 0x50), 3 * sum(ocm_patch.DSC_TABLE) // 4)   # 312: 1248 bytes over 4 lanes
+
+
+def _tests_image(stock):
+    """The --panel-tests image these classes share: E34's reads, writes and slots, plus the
+    dormant DSC and scaler tests (as Fix v3.6 builds them)."""
+    image = ocm_patch.Image(stock)
+    labels = ocm_patch.patch_panel_restart(image, True, True, True, None, True, True, True, True, True,
+                                           True, True, True, reads=True, writes=True, diag=True, tests=True)
+    return labels, image.finish()
+
+
+class PanelTestsIdle(PanelDiag):
+    """--panel-tests with mode 0 (as at power-up): every E34 test (reads, writes, slots,
+    skip) on the merged image. The DSC and scaler records in the wake send nothing."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.labels, cls.data = _tests_image(cls.stock)
+
+    def test_mode_byte_is_past_the_list(self):
+        self.assertEqual(ocm_patch.TEST_MODE, 0x13BD)
+        self.assertEqual(ocm_patch.WRITES_LIST + ocm_patch.TESTS_LIST_MAX, ocm_patch.TEST_MODE)
+        self.assertLess(ocm_patch.TEST_MODE, ocm_patch.WRITES_SENT)
+
+    def test_host_list_bounds(self):          # E29's, with the list one byte shorter (0x3BD is the mode)
+        cases = (
+            (bytes([27, 7, 0xD3, *range(25)]), ((7, 0xD3, tuple(range(25))),)),   # 1 + 27: exactly the list
+            (bytes([28, 7, 0xD3, *range(26)]), ()),                              # 1 + 28: one too many
+            (bytes([1, 7, 0xB2]), ()),
+            (bytes([3, 7, 0xB2, 5, 0, 3, 7, 0xCB, 1]), ((7, 0xB2, (5,)),)),
+        )
+        for listing, writes in cases:
+            with self.subTest(listing=listing.hex(" ")):
+                cpu, _ = self.wake_with(0xFF, listing)
+                self.assertEqual(self.dsi_writes(cpu), self.expected(writes))
+                self.assertEqual(cpu.xdata[ocm_patch.WRITES_SENT], 8 if writes else 7)
+
+    def test_power_up_clears_the_mode(self):
+        options = dict(FixV32Reads.OPTIONS, panel_dimming=False, name="DeckSight Fix v3.6")
+        data = bytes(ocm_patch.build(self.stock, panel_writes=True, panel_diag=True, panel_tests=True,
+                                     **options).data)
+        cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = bytearray(b"\xa5" * 0x10000)
+        cpu.call(data[ocm_patch.INIT_CALL + 1] << 8 | data[ocm_patch.INIT_CALL + 2], 20_000)
+        self.assertEqual(cpu.xdata[ocm_patch.TEST_MODE], ocm_patch.MODE_READS)
+
+    def test_unknown_mode_runs_nothing_in_the_hook(self):
+        cpu, st = PanelProbe.probe_machine(self, self.REPLIES, request=ocm_patch.REQ_READ)
+        cpu.xdata[ocm_patch.TEST_MODE] = 7
+        cpu.xdata.log.clear()
+        self.probe_pass(cpu)
+        self.assertEqual(cpu.xdata.reads, [])
+        self.assertEqual(cpu.xdata[ocm_patch.PROBE_REQUEST], ocm_patch.REQ_READ)    # left for later
+
+    def test_option_checks(self):
+        options = dict(FixV32Reads.OPTIONS, panel_dimming=False, name="DeckSight Fix v3.6")
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, panel_tests=True, **options)                     # needs the writes
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, panel_tests=True, panel_writes=True, panel_dsc=True, **options)
+        without = bytes(ocm_patch.build(self.stock, panel_writes=True, **options).data)
+        with_tests = bytes(ocm_patch.build(self.stock, panel_writes=True, panel_tests=True, **options).data)
+        self.assertNotEqual(with_tests, without)
+
+
+class _InMode:
+    """Mixin: every machine starts with TEST_MODE = MODE (the host picked the test)."""
+    MODE = None
+
+    def machine(self, *args, **kwargs):
+        cpu, state = super().machine(*args, **kwargs)
+        cpu.xdata[ocm_patch.TEST_MODE] = self.MODE
+        cpu.xdata.log.clear()
+        return cpu, state
+
+
+class PanelTestsDsc(_InMode, PanelDsc):
+    """--panel-tests with mode 1: every E22 DSC test on the merged image."""
+    MODE = ocm_patch.MODE_DSC
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.labels, cls.data = _tests_image(cls.stock)
+
+
+class PanelTestsScaler(_InMode, PanelScaler):
+    """--panel-tests with mode 2: every E15 scaler test on the merged image."""
+    MODE = ocm_patch.MODE_SCALER
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.labels, cls.data = _tests_image(cls.stock)
 
 
 if __name__ == "__main__":

@@ -31,10 +31,10 @@ import sys
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD = 0xF8
-BUILDS = (0xF8, 0xF9, 0xFA, 0xFC, 0xFD, 0xFE, 0xC0, 0xC1, 0xC2, 0xC3) # Fix v3.1 (E24); Fix v3.2 (E25), E26, Fix v3.3 and E29 have the same reader
-GROUP_BUILDS = (0xFD, 0xFE, 0xC2, 0xC3)                # E29: the reads' group (9F n) is DPCD 0x37D
+BUILDS = (0xF8, 0xF9, 0xFA, 0xFC, 0xFD, 0xFE, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5) # Fix v3.1 (E24); Fix v3.2 (E25), E26, Fix v3.3 and E29 have the same reader
+GROUP_BUILDS = (0xFD, 0xFE, 0xC2, 0xC3, 0xC4, 0xC5)                # E29: the reads' group (9F n) is DPCD 0x37D
 GROUP = 0x37D
-DIAG_BUILDS = (0xC3,)                   # E34: --skip (DPCD 0x37E): every read but the first asks for skip +
+DIAG_BUILDS = (0xC3, 0xC4, 0xC5)                   # E34: --skip (DPCD 0x37E): every read but the first asks for skip +
 SKIP = 0x37E                            # length bytes and keeps the last length (past 32 bytes, e.g. A2's 128)
 MAX_SKIP_TOTAL = 255                    # skip + length: one byte (the maximum return size the reader asks for)
 REQUEST, STATUS = 0x33E, 0x33F          # DPCD (zone 3, AUX)
@@ -76,6 +76,8 @@ MANUFACTURER = {
     (7, 0xB2): (7, "PWM Control 1 (AYN: per rate)"), (7, 0xD3): (15, "PWM HMD WD1 MODE0 (AYN: per rate)"),
     (7, 0xCB): (7, "PWM HMD Control 1 (AYN: per rate)"),
     # the four per-mode sets (Chipone OTP script): normal B2/CB/D3, HF1 B3/CC/D5, HF2 B4/CD/D7, HF3 B5/CE/D9
+    (7, 0xB3): (7, "PWM control, HF1 (Chipone OTP layout: B2 normal, B3 HF1, B4 HF2, B5 HF3)"),
+    (7, 0xB4): (7, "PWM control, HF2"), (7, 0xB5): (7, "PWM control, HF3"),
     (7, 0xCC): (7, "HMD control, HF1"), (7, 0xCD): (7, "HMD control, HF2"), (7, 0xCE): (7, "HMD control, HF3"),
     (7, 0xD5): (15, "WD1, HF1"), (7, 0xD7): (15, "WD1, HF2"), (7, 0xD9): (15, "WD1, HF3"),
     (2, 0xEF): (5, "GPO map (Chipone: GPO1 error flag, GPO2 TE, GPO3 TP_VSYNC, GPO4 TP_HSYNC)"),
@@ -94,6 +96,7 @@ FIRST = (0x0A, 1)
 GROUP_PRESETS = {name: (group, (FIRST, *reads)) for name, (group, reads) in {
     "pwm": (7, ((0xB2, 7), (0xD3, 15), (0xCB, 7))), "timing": (1, ((0xB3, 6), (0xB4, 5))),
     "modes": (7, ((0xCB, 7), (0xCC, 7), (0xCD, 7), (0xCE, 7))),
+    "pwm-modes": (7, ((0xB2, 7), (0xB3, 7), (0xB4, 7), (0xB5, 7))),   # PWM control per mode (bands at low brightness)
     "wd": (7, ((0xD5, 15), (0xD9, 15))),
     "sync": (2, ((0xEF, 5), (0xD6, 6), (0xDD, 6), (0xDE, 6))),
     "power": (2, ((0xB7, 16), (0xB8, 13))),
@@ -288,7 +291,7 @@ def cmd_request(bridge, args, out):
         if skip:
             out(f"skip: {skip} (the second read keeps bytes {skip}-{skip + reads[1][1] - 1})")
     elif skip:
-        raise ReadError(f"--skip needs E34 (build {DIAG_BUILDS[0]:#04x}); this one is {bridge.build:#04x}")
+        raise ReadError(f"--skip needs E34, Fix v3.6 or E35; this one is {bridge.build:#04x}")
     if reads is not None:
         how = bridge.write_list(encode(reads))
         out(f"list written ({how}): " + " ".join(f"{c:02X}:{n}" for c, n in reads))

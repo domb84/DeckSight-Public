@@ -1,5 +1,10 @@
 # Touch-vs-blanking-timing results
 
+**2026-12-17: the cause is the panel's line rate (see "The cause" at the end), so 90 Hz is off
+the table for good.** Fix v3.5's image and `DeckSight-90hz.lua` are removed from the repository (the
+history below still names them). The release is Fix v3.6 (Fix v3.3 + the 0x0A00 brightness top) with
+`DeckSight-85hz.lua`, which now uses a 1956-line frame (166 kHz at 85 Hz).
+
 **Final, 2026-12-14: locked to 85 Hz again (Fix v3.3 + `DeckSight-85hz.lua`). Fix v3.5 is withdrawn.**
 Fix v3.5's oscillator trim (`CE 06`) did make 90 Hz touch clean, but it also turns the screen green
 below about 16% brightness, in Game Mode and Desktop Mode alike (greys go green/blue, blacks lift,
@@ -510,3 +515,43 @@ the voltages that matter most at the lowest grey levels, where each pixel's curr
 Left untested (long shots, no lead): `src-keep`, `osc-cal`. Outcome: Fix v3.3 is the reference build
 again, `decksight.py install` flashes it with `DeckSight-85hz.lua`, and `install.sh` offers 40-80 or
 40-85 Hz only.
+
+## The cause: the panel's line rate (2026-12-17)
+
+The touch chip's datasheet (FT3519T) gives its drive clock as 50-400 kHz, typically 150 kHz. The
+panel draws lines at refresh rate x lines per frame. With our ~1955-line frame, the bad band
+(89.6-91 Hz) is a line rate of 175-178 kHz, and clean 89.3 Hz is 174.6 kHz. Every earlier probe
+away from 90 Hz kept ~1955 lines (166 kHz at 85 Hz), so a 176 kHz line rate at another refresh rate
+had never been tried. `test touch-timing --touch-set linerate`, E34 (`CE 00`), slow circles:
+
+| Timing | H | V | Lines | Line rate | Clock | Spikes per 1000 | 95% jitter |
+|---|---|---|---|---|---|---|---|
+| 85 Hz, Game Mode's shape | 48/32/15 | 3/14/19 | 1956 | 166 kHz | 195.4 MHz | 0.4 | 2.5 px |
+| 85 Hz, short h | 8/16/16 | 3/14/19 | 1956 | 166 kHz | 186.2 MHz | 0.4 | 2.2 px |
+| **85 Hz** | 8/16/16 | 3/14/133 | 2070 | **176 kHz** | 197.1 MHz | **157.7** | 126 px |
+| **80 Hz** | 8/16/16 | 3/14/262 | 2199 | **176 kHz** | 197.0 MHz | **145.8** | 109 px |
+
+**Confirmed: the line rate breaks touch, not the refresh rate.** The touch report rate stayed at
+124.4/s throughout (the chip never syncs to the display); it picks up the panel's line switching
+when that is near its own drive frequency. This also explains the earlier results: more lines at
+90 Hz made touch worse (1966 lines = 176.9 kHz, 1980 = 178.2 kHz), and the oscillator trim (`CE`)
+only lowered the amplitude of the same noise.
+
+What it means for 90 Hz: 90 Hz can't go below 176 kHz (fewer than ~1955 lines is black, the
+panel's PWM frame), and going above the band is capped by the bridge: line rate = pixel clock /
+htotal, and with the shortest proven htotal (1120) 200 MHz gives at most 178.6 kHz (204.1 MHz:
+182 kHz), still inside or at the edge of the band. The remaining routes are on the touch side
+(its drive frequency, or the panel's sync into its GPIO3 "TE input for display SYNC"; the panel's
+GPO map `EF` reads zero and the `gpo-tp` write didn't stick). Rule for any timing: keep the line
+rate well below ~174 kHz (or check its 2x harmonic: 45 Hz x 1956 lines = 88 kHz is half of 176).
+
+Harmonic check, `--touch-set harmonic` (Game Mode's 48/32/80, 3/14/19, 1956 lines), same day:
+
+| Rate | Line rate | Spikes per 1000 | Jitter median / 95% |
+|---|---|---|---|
+| 40 Hz | 78 kHz | 0.4 | 1.1 / 3.0 px |
+| 45 Hz | 88 kHz (half of 176) | 0.4 | 2.2 / 6.3 px |
+| 50 Hz | 98 kHz | 0.4 | 1.1 / 3.2 px |
+
+At 45 Hz the 2x harmonic is just visible (jitter doubled) but there are no spikes: not a problem in
+use. 40-85 Hz in Game Mode is safe.

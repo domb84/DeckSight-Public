@@ -367,10 +367,12 @@ main() {
             "Gamescope Script")
                 if [[ "$action" == "Install" ]]; then
                     refresh_choice=$(zenity --title "DeckSight" --list --radiolist \
-                        --width=620 --height=300 \
+                        --width=620 --height=340 \
                         --text="Which Game Mode refresh range?\n\n\
     • Stock DeckSight (40-80 Hz) – works with any bridge firmware.\n\
-    • 40-85 Hz – needs DeckSight bridge Fix v3 or later.\n\
+    • 40-85 Hz – needs DeckSight bridge Fix v3 or later (Fix v3.6 recommended).\n\
+      Also removes the faint bars on white at low brightness.\n\
+    (There is no 90 Hz option: touch is unreliable at 90 Hz on this panel.)\n\
       If unsure, choose Stock." \
                         --column "Select" --column "Refresh range" \
                         TRUE "Stock DeckSight (40-80 Hz)" \
