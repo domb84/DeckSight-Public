@@ -2,7 +2,7 @@
 
 **2026-12-17: the cause is the panel's line rate (see "The cause" at the end), so 90 Hz is off
 the table for good.** Fix v3.5's image and `DeckSight-90hz.lua` are removed from the repository (the
-history below still names them). The release is Fix v3.6 (Fix v3.3 + the 0x0A00 brightness top) with
+history below still names them). The release is Fix v3.7 (Fix v3.3 with a wider brightness range and its own EDID) with
 `DeckSight-85hz.lua`, which now uses a 1956-line frame (166 kHz at 85 Hz).
 
 **Final, 2026-12-14: locked to 85 Hz again (Fix v3.3 + `DeckSight-85hz.lua`). Fix v3.5 is withdrawn.**

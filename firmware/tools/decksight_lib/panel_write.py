@@ -31,9 +31,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "bios"))
 import ocm_patch  # noqa: E402
 
-BUILDS = (0xFD, 0xFE, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9)
+BUILDS = (0xFD, 0xFE, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA)
 SELECT, LIST, SENT = 0x3A0, 0x3A1, 0x3BE                # DPCD (zone 7, AUX)
-DIAG_BUILDS = (0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9)                                   # E34: when the writes go (DPCD 0x3BF)
+DIAG_BUILDS = (0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA)                                   # E34: when the writes go (DPCD 0x3BF)
 WHEN = 0x3BF
 WHEN_NAMES = {"init": (0, "after the wake's init (9F 01 + B4), before video starts (E29's place)"),
               "before-sleep-out": (1, "asleep, just before sleep out (11h), after FD 5A 5A"),
@@ -205,7 +205,7 @@ class Bridge:
             raise
         if self.build not in BUILDS:
             self.close()
-            raise WriteError(f"needs Fix v3.6 (build 0xc4), E35 (0xc5), E36 (0xc6), E37 (0xc7), E38 (0xc8), E39 (0xc9), E34 (0xc3), E33 (0xc2), E29 (0xfd) or Fix v3.5 (0xfe); "
+            raise WriteError(f"needs Fix v3.7 (build 0xca), Fix v3.6 (0xc4), E35 (0xc5), E36 (0xc6), E37 (0xc7), E38 (0xc8), E39 (0xc9), E34 (0xc3), E33 (0xc2), E29 (0xfd) or Fix v3.5 (0xfe); "
                              f"this one is {self.build:#04x}")
 
     def close(self):

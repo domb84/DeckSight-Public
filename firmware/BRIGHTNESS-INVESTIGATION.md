@@ -13,7 +13,7 @@ In short:
   and a set of undocumented switches were all tested; none does it.
 - **Dimming the panel after a bright frame is too late.** About 20 ms of overload
   starts the bars, so a helper program that watches the picture can't prevent them (§7).
-- **The best firmware-only answer is a fixed top of about 484 nits** (test build E39, §8):
+- **The best firmware-only answer is a fixed top of about 484 nits** (Fix v3.7, tested as build E39; §8):
   about 15% more than Fix v3.6 and 50% more than r04.
 - **The DeckSight takes all its power from the Deck's 3.3 V LCD-VDD line**, which
   carried 72 mA for the stock LCD. A separate, stronger supply wire is the likely
@@ -263,7 +263,7 @@ For any of them:
   each at `0x0900`-`0x0B80`), for the real wattage at the bars edge.
 
 **After a successful fix**, the firmware side is easy: the bridge already sends
-`53 E0` in the E39 test build, and raising its top level from `0x0A6A` toward
+`53 E0` in Fix v3.7, and raising its top level from `0x0A6A` toward
 `0x0FFF` is a table change.
 
 ## 7. Can the light follow the picture?
@@ -381,25 +381,26 @@ fixed level (HW, `test auto-limit-check --max`):
 | 10 s runs | `0x0A98`, `0x0A9A`, `0x0A9C` (2 of 2 each) | `0x0A9E` (1 of 4), `0x0A9F` (1 of 2) |
 | 20 s runs, half an hour later, one level down at each failure | **`0x0A87` (3 of 3)** | every level from `0x0A9D` down to `0x0A88` |
 
-E39's top, `0x0A6A` (about 484 nits), is 3% less light than `0x0A87`.
+Fix v3.7's top, `0x0A6A` (about 484 nits), is 3% less light than `0x0A87`.
 
 ## 8. Firmware state
 
 | Build | What it does |
 |---|---|
-| **Fix v3.6** (released) | `53 61` (HBM3), top `0x09E8`, about 419 nits |
+| Fix v3.6 | `53 61` (HBM3), top `0x09E8`, about 419 nits |
 | E37 | Fix v3.6 + the bridge's own EDID: the Game Mode script's refresh rates and the measured colours |
 | E38 | E37 + `53 E0`, a measured brightness curve, EDID peak 520. Top `0x0B80`: **bars on full white** |
-| **E39** (test build, running on the test Deck) | E38 with the top at `0x0A6A`, about 484 nits, and EDID peak 488 |
+| E39 | E38 with the top at `0x0A6A`, about 484 nits, and EDID peak 488 |
+| **Fix v3.7** (released) | E39 under its release name |
 
-E39 has been checked for minutes at a time on one Deck, not yet in long, hot
-gaming sessions. How to build it: [HOW-IT-WORKS.md](HOW-IT-WORKS.md#test-build-e39-brighter).
+It has been checked for minutes at a time on one Deck, not yet in long, hot
+gaming sessions. How to build it: [HOW-IT-WORKS.md](HOW-IT-WORKS.md#build-it-yourself).
 
-**The measured curve:** in E38 and E39 the light rises in a straight line with the
+**The measured curve:** from E38 on the light rises in a straight line with the
 backlight level, so the driver's nits are real ones. The middle is much brighter than
 on Fix v3.6, and the dim end has fewer very dark steps (estimates):
 
-| Backlight level | Fix v3.6 | E39 |
+| Backlight level | Fix v3.6 | Fix v3.7 |
 |---|---|---|
 | 1% | 1 nit | 5 nits |
 | 10% | 3 | 49 |
@@ -416,7 +417,7 @@ on Fix v3.6, and the dim end has fewer very dark steps (estimates):
 | DeckSight r03 | `99 19` (`0x1919`) with `53 61` | about 420 nits (the HBM3 ceiling) |
 | DeckSight r04 | `0x0900` | about 324 nits |
 | Fix v3.6 | `0x09E8` | about 419 nits |
-| E39 | `0x0A6A` | about 484 nits |
+| **Fix v3.7** | `0x0A6A` | about 484 nits |
 | Steam Deck LCD | - | 400 nits (Valve) |
 | Steam Deck OLED | - | 600 nits SDR, 1000 HDR peak (Valve) |
 
@@ -433,7 +434,7 @@ Without more power to the panel, about 484 nits is the end of the firmware road.
   group 14 registers while the panel sleeps.
 - `test abm-stats [--enable] [--block N]`: reads the display engine's per-frame
   brightness statistics; `--enable` switches them on for the test (§7).
-- `test auto-limit-check --max` (E38/E39): finds the highest level that is safe for any
+- `test auto-limit-check --max` (Fix v3.7, E38, E39): finds the highest level that is safe for any
   picture; `--from`/`--to` narrow the range, `--down-from` steps down with 20 s runs.
   Its other modes (`--find`, `--check`, `--jumps`, `--greys`, `--drawn`, `--fade`) are the tests in §7.
 - `test bounce`: a moving white box at a fixed level, to see how long it holds.

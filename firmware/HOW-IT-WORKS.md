@@ -19,9 +19,9 @@ the same image yourself. Installing it: [README.md](README.md).
   from its own flash. Only that firmware is rewritten (bridge flash
   `0x1000-0x8FFF`), through the EC's bridge mailbox; every chunk is read back.
   The BIOS, the EC firmware and the panel aren't touched.
-- The image, `firmware/decksight-fix-v3.6.bin`, is the stock Analogix firmware
+- The image, `firmware/decksight-fix-v3.7.bin`, is the stock Analogix firmware
   (v1.06.04, the copy your BIOS carries) plus about 9 KB of new code and data, a
-  few redirects into it, a new version byte (`0xC4`) and CRC. The stock firmware
+  few redirects into it, a new version byte (`0xCA`) and CRC. The stock firmware
   isn't distributed here; see [Build it yourself](#build-it-yourself).
 - What the new code does: puts the panel to sleep before the bridge's video
   output resets and wakes it once the new video is stable (display off, sleep
@@ -29,7 +29,8 @@ the same image yourself. Installing it: [README.md](README.md).
   brightness, display on); does the same itself after every power-up instead of
   the EC's stock start-up; turns the driver's brightness level (DPCD
   `0x320`) into the panel's brightness command; tells the driver the link can
-  run at 5.4 Gbps; serves its name at DPCD `0x380`.
+  run at 5.4 Gbps; serves its own EDID (refresh rates, colours, brightness) and its
+  name at DPCD `0x380`.
 - Diagnostic tools, idle unless a tool turns them on (a sleep turns them off):
   panel register reads and writes (including the oscillator trim), raw
   brightness levels, and the DSC and panel-scaler tests. See
@@ -97,8 +98,8 @@ research tools are kept in the `research-archive` git tag.
 
 The image in this folder:
 
-- name `DeckSight Fix v3.6`, version header `01 06 c4`, CRC `0x996e2abf`
-- SHA-256 `3e08948422da147db1ee180c3d777e4895662e6d11f2511d0276d86315b36c80`
+- name `DeckSight Fix v3.7`, version header `01 06 ca`, CRC `0x0bba87b4`
+- SHA-256 `edfa7c50aabf92ff10622c78f8a8553ca70d172ad6c55db2082572b143a87b4f`
   (`install` checks it before writing anything)
 
 `firmware/tools/bios/ocm_patch.py` makes the same bytes from your own stock
@@ -106,55 +107,40 @@ backup (`decksight.py backup` while the stock firmware is on the bridge); every
 changed byte is listed by `--audit`:
 
 ```sh
-python3 firmware/tools/bios/ocm_patch.py STOCK_BACKUP.bin decksight-fix-v3.6-rebuilt.bin \
-    --version-build 0xC4 --panel-restart --fast-restart \
-    --native-brightness --advertise-oled --follow-panel-enable \
-    --bridge-start --advertise-hbr2 --panel-probe --panel-reads \
-    --no-panel-dimming --brightness-max 0x09E8 --brightness-min 0x0005 \
-    --panel-writes --panel-diag \
-    --brightness-raw --panel-tests --name "DeckSight Fix v3.6"
-sha256sum decksight-fix-v3.6-rebuilt.bin firmware/decksight-fix-v3.6.bin
-```
-
-`decksight.py install --build` does the same build and check for you.
-
-Fix v3.6 is Fix v3.3 with a wider brightness range, tuned on the Deck by eye
-(`test brightness-search`): top `0x09E8` (was `0x0900`; the panel gets no
-brighter above it) and bottom `0x0005` (was `0x0280`; it gets no dimmer below
-it), and every diagnostic built in, idle until a tool uses it: panel writes
-and their timing (`--panel-writes --panel-diag`), raw brightness levels
-(`--brightness-raw`) and the DSC and scaler tests (`--panel-tests`). Fix v3.3 is kept in this folder (`decksight-fix-v3.3.bin`, build `0xFC`,
-SHA-256 `bddff5b0...`; the same command without `--brightness-max`, with
-`--version-build 0xFC` and its own name) in case you want the old maximum back:
-`sudo python3 firmware/tools/decksight.py write firmware/decksight-fix-v3.3.bin`.
-Older releases (Fix v1 to v3.2) are in the `research-archive` git tag.
-
-### Test build E39 (brighter)
-
-E39 is a test build, not a release: `install` still writes Fix v3.6, and there is no
-E39 image in this folder. It goes to about 484 nits (Fix v3.6: about 419). It adds:
-
-- `--hbm1`: the panel's brighter HBM1 range (`53 E0` instead of `53 61`), with the top at
-  `0x0A6A`, just under where a sudden white screen gives rolling bars;
-- `--brightness-measured`: the light follows the slider evenly, using camera measurements;
-- `--own-edid` and the `--edid-...` options: the bridge serves its own EDID, with the Game
-  Mode script's exact refresh rates, the measured colours and the new peak.
-
-The measurements behind it: [BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md).
-
-```sh
-python3 firmware/tools/bios/ocm_patch.py STOCK_BACKUP.bin decksight-e39.bin \
-    --version-build 0xC9 --panel-restart --fast-restart \
+python3 firmware/tools/bios/ocm_patch.py STOCK_BACKUP.bin decksight-fix-v3.7-rebuilt.bin \
+    --version-build 0xCA --panel-restart --fast-restart \
     --native-brightness --advertise-oled --follow-panel-enable \
     --bridge-start --advertise-hbr2 --panel-probe --panel-reads \
     --no-panel-dimming --brightness-max 0x0A6A --brightness-min 0x0005 \
     --panel-writes --panel-diag \
     --brightness-raw --panel-tests --hbm1 --brightness-measured \
-    --own-edid --edid-name "DeckSight E39" --edid-modes 60,85,75,72,50,48 \
-    --edid-colour measured --edid-peak 488 --name "DeckSight E39 brightness"
-sha256sum decksight-e39.bin
-sudo python3 firmware/tools/decksight.py write decksight-e39.bin
+    --own-edid --edid-modes 60,85,75,72,50,48 \
+    --edid-colour measured --edid-peak 488 --name "DeckSight Fix v3.7"
+sha256sum decksight-fix-v3.7-rebuilt.bin firmware/decksight-fix-v3.7.bin
 ```
 
-The SHA-256 must be `60dbd98b1fc31aaff16270a656eebf20181767c829b6e58f80d8703339d07229`.
-Then shut down fully. To go back, run `decksight.py install`.
+`decksight.py install --build` does the same build and check for you.
+
+### What Fix v3.7 adds to Fix v3.6
+
+- `--hbm1`: the panel's brighter HBM1 range (`53 E0` instead of `53 61`), with the top at
+  `0x0A6A`, just under where a sudden white screen gives rolling bars;
+- `--brightness-measured`: the light follows the backlight level evenly, using camera measurements;
+- `--own-edid` and the `--edid-...` options: the bridge serves its own EDID, with the Game
+  Mode script's exact refresh rates, the measured colours and the new peak.
+
+It was tested as build E39 (`0xC9`), which has the same code under another name. The
+measurements behind it: [BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md).
+
+### Older versions
+
+- **Fix v3.6** (`decksight-fix-v3.6.bin`, build `0xC4`, SHA-256 `3e089484...`): Fix v3.3 with top
+  `0x09E8` and bottom `0x0005`, and every diagnostic built in, idle until a tool uses it: panel
+  writes and their timing (`--panel-writes --panel-diag`), raw brightness levels
+  (`--brightness-raw`) and the DSC and scaler tests (`--panel-tests`). Same command as above without
+  `--hbm1`, `--brightness-measured` and the EDID options, with `--brightness-max 0x09E8`, its
+  build and its name.
+- **Fix v3.3** (`decksight-fix-v3.3.bin`, build `0xFC`, SHA-256 `bddff5b0...`): r04's brightness range.
+- Fix v1 to v3.2 are in the `research-archive` git tag.
+
+Either one goes on with `sudo python3 firmware/tools/decksight.py write FILE`.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """DeckSight bridge fix: install it, check it, test it, or go back to stock.
 
-  sudo python3 firmware/tools/decksight.py install           flash Fix v3.6 and the 40-85 Hz Game Mode script
+  sudo python3 firmware/tools/decksight.py install           flash Fix v3.7 and the 40-85 Hz Game Mode script
   sudo python3 firmware/tools/decksight.py status            which bridge firmware runs, and whether it works
   sudo python3 firmware/tools/decksight.py backup            save the bridge firmware to ~/decksight-bridge
   sudo python3 firmware/tools/decksight.py restore           put the stock bridge firmware back
@@ -18,28 +18,28 @@
                                                               touch paint trail (for touchscreen debugging)
   sudo python3 firmware/tools/decksight.py test picture      rate panel settings (53h) by eye on grey ramps,
                                                               A good / X bad (for banding at low brightness)
-  sudo python3 firmware/tools/decksight.py test brightness-power  Fix v3.6 or E32: battery power on full white at
+  sudo python3 firmware/tools/decksight.py test brightness-power  Fix v3.6+ or E32: battery power on full white at
                                                               higher panel levels (charger unplugged)
-  sudo python3 firmware/tools/decksight.py test brightness-steps  Fix v3.6 or E32: step through the brightness by eye
+  sudo python3 firmware/tools/decksight.py test brightness-steps  Fix v3.6+ or E32: step through the brightness by eye
                                                               on a test pattern, bottom to panel maximum
-  sudo python3 firmware/tools/decksight.py test brightness-search  Fix v3.6: find the exact top level with a light meter
-  sudo python3 firmware/tools/decksight.py test brightness-floor   every panel level at the bottom, by eye (Fix v3.6/E35)
+  sudo python3 firmware/tools/decksight.py test brightness-search  Fix v3.6+: find the exact top level with a light meter
+  sudo python3 firmware/tools/decksight.py test brightness-floor   every panel level at the bottom, by eye (Fix v3.6+/E35)
   sudo python3 firmware/tools/decksight.py test abm-stats  does the display engine measure each frame's brightness?
                                                               (reads only; --enable switches its statistics on)
   sudo python3 firmware/tools/decksight.py test auto-limit  dropped prototype (E38): dims by picture content
                                                               (--watch only measures, any firmware)
   sudo python3 firmware/tools/decksight.py test auto-limit-speed  how fast auto-limit reacts, at 85 Hz (FLICKERS)
-  sudo python3 firmware/tools/decksight.py test auto-limit-check  E38/E39: where do rolling bars start? --max finds the highest safe top
-  sudo python3 firmware/tools/decksight.py test bounce           E38/E39: a 26% white box bouncing at full level: how long does it hold?
+  sudo python3 firmware/tools/decksight.py test auto-limit-check  E38/E39/Fix v3.7: where do rolling bars start? --max finds the highest safe top
+  sudo python3 firmware/tools/decksight.py test bounce           E38/E39/Fix v3.7: a 26% white box bouncing at full level: how long does it hold?
        python3 firmware/tools/decksight.py test hdr-video    moving HDR10 video vs its SDR twin in KDE (no sudo)
        python3 firmware/tools/decksight.py menu              controller menu of the no-root tests (Game Mode)
        python3 firmware/tools/decksight.py menu --add-to-steam  add that menu to Steam, with an icon (no sudo)
        python3 firmware/tools/decksight.py light-meter PHOTO...  real nits per level from the menu's
                                                               Measure brightness photos (no sudo)
   sudo python3 firmware/tools/decksight.py panel-read ...    read the panel's registers (request / results / allowed)
-  sudo python3 firmware/tools/decksight.py panel-write ...   Fix v3.6: panel register writes in every wake (incl. oscillator trim)
+  sudo python3 firmware/tools/decksight.py panel-write ...   Fix v3.6+: panel register writes in every wake (incl. oscillator trim)
   sudo python3 firmware/tools/decksight.py touch-chip ...    the touch chip's registers (read / noise-mode / report-rate)
-  sudo python3 firmware/tools/decksight.py panel-test ...    Fix v3.6: the built-in DSC and panel-scaler tests (idle until chosen)
+  sudo python3 firmware/tools/decksight.py panel-test ...    Fix v3.6+: the built-in DSC and panel-scaler tests (idle until chosen)
 
 Run the tests in Desktop Mode. Writing commands ask you to type FLASH first.
 If the internal screen stays dark after a failed write, use SSH or an external
@@ -146,7 +146,7 @@ def main(argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
-    install = sub.add_parser("install", help="flash Fix v3.6, remove the old services, install the Game Mode script")
+    install = sub.add_parser("install", help="flash Fix v3.7, remove the old services, install the Game Mode script")
     install.add_argument("--build", action="store_true",
                          help="build the image here from your stock backup instead of using firmware/ "
                               "(the SHA-256 must match either way)")
@@ -194,12 +194,12 @@ def main(argv=None):
     panel.add_argument("rest", nargs=argparse.REMAINDER)
     panel.set_defaults(func=lambda a: __import__("decksight_lib.panel_read").panel_read.main(a.rest))
 
-    writes = sub.add_parser("panel-write", help="Fix v3.6: panel register writes in every wake "
+    writes = sub.add_parser("panel-write", help="Fix v3.6+: panel register writes in every wake "
                                                 "(presets / status / select / list)", add_help=False)
     writes.add_argument("rest", nargs=argparse.REMAINDER)
     writes.set_defaults(func=lambda a: __import__("decksight_lib.panel_write").panel_write.main(a.rest))
 
-    ptest = sub.add_parser("panel-test", help="Fix v3.6: the built-in DSC and panel-scaler tests (status / mode / "
+    ptest = sub.add_parser("panel-test", help="Fix v3.6+: the built-in DSC and panel-scaler tests (status / mode / "
                                               "dsc / scaler)", add_help=False)
     ptest.add_argument("rest", nargs=argparse.REMAINDER)
     ptest.set_defaults(func=lambda a: __import__("decksight_lib.panel_test").panel_test.main(a.rest))

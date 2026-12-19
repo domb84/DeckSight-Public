@@ -92,8 +92,8 @@ def _table():
         from . import bridge
         _TABLES[measured] = ocm_patch.brightness_table(
             (ocm_patch.MEASURED, measured // 1000) if measured else None,
-            top={E38_MAXIMUM: ocm_patch.DBV_HBM1_SAFE, E39_MAXIMUM: ocm_patch.DBV_E39_TOP}[measured] if measured else bridge.FIX_V3_OPTIONS["brightness_max"],
-            bottom=bridge.FIX_V3_OPTIONS["brightness_min"])
+            top={E38_MAXIMUM: ocm_patch.DBV_HBM1_SAFE, E39_MAXIMUM: ocm_patch.DBV_E39_TOP}[measured] if measured else bridge.V36_OPTIONS["brightness_max"],
+            bottom=bridge.V36_OPTIONS["brightness_min"])
     return _TABLES[measured]
 
 

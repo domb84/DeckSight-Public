@@ -5,7 +5,7 @@ Two ways to run them:
 - **Game Mode menu** ("DeckSight Tests" in Steam): the tests that need no root.
 - **Konsole in Desktop Mode** (`firmware/tools/decksight.py`): everything else.
 
-Fix v3.6 runs every test except the ones marked E38/E39. Results go to `~/decksight-suite/`. B (or Esc / Q)
+Fix v3.7 runs every test. Fix v3.6 runs all but `auto-limit-check`, `bounce` and `auto-limit`. Results go to `~/decksight-suite/`. B (or Esc / Q)
 stops any test and puts the screen and brightness back.
 
 ## Game Mode menu
@@ -41,7 +41,7 @@ and RAW processing cancel out: plain photos, no settings. Set 1 has the tablet's
 slider all the way up (500 nits; `--reference-nits` to change), set 2 all the way
 down. No sudo; uses SteamOS's own LibRaw. `--check` compares a few photos.
 The ASKED vs MEASURED line shows whether the slider's nits are real: Fix v3.6
-measured ^2.2 (50% asks 248 nits, gives 65); about ^1.0 is the aim of test builds E38 and E39.
+measured ^2.2 (50% asks 248 nits, gives 65); about ^1.0 is the aim of Fix v3.7.
 
 ```sh
 python3 firmware/tools/decksight.py light-meter ~/Pictures/decksight/*.DNG
@@ -135,7 +135,7 @@ sudo python3 firmware/tools/decksight.py test brightness-floor
 sudo python3 firmware/tools/decksight.py test brightness-floor --from 0x0100 --to 0x0040
 ```
 
-**auto-limit-check** (E38/E39): finds where the rolling bars start. It shows the pictures and sets
+**auto-limit-check**: finds where the rolling bars start. It shows the pictures and sets
 the brightness itself; press A when you see bars, B to stop. Very bright, and some modes flash
 black and white. Without an option it runs `--find` and `--check`.
 
@@ -151,7 +151,7 @@ sudo python3 firmware/tools/decksight.py test auto-limit-check --max
 sudo python3 firmware/tools/decksight.py test auto-limit-check --max --down-from 0x0A9D
 ```
 
-**bounce** (E38/E39): a white box moving round the screen at a fixed level, to see how long it holds.
+**bounce**: a white box moving round the screen at a fixed level, to see how long it holds.
 
 ```sh
 sudo python3 firmware/tools/decksight.py test bounce --window 26 --minutes 5

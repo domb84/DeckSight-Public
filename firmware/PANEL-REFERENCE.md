@@ -220,8 +220,8 @@ manufacturer register contents.
 | `28` / `29` | display off / on | HW |
 | `48 03` (WRDSIM) | DSI mode = video, bypassing the panel's frame memory (GRAM) | HW: required. Bits 1:0: `00` command via GRAM, `01` reserved, `10` video via GRAM, `11` video bypass. Bits 5:4: frame-rate (HFR) mode, normal / HF1 / HF2 / HF3. `48 00`/`02` made the picture go white, `01` gave lines; `48 02` was black in E15 (the datasheet mentions an undocumented "mode change sequence") |
 | `49` | read back `48` | HW: reads `03` (or what was last sent) |
-| `53 69` (WRCTRL) | brightness control. DS: bits 7:6 HBM threshold, bit 5 BCTL, bit 3 dimming, bit 2 DC mode, bit 0 HBM enable. `69` = BCTL on, dimming on, HBM on, threshold `01` (decode INF) | EC, HW (read back `69` with `54`). **HW 2026-12-07: bit 3 is dimming** (with `69` a brightness jump fades; `53 61` sent live made it instant). Bits 7:6 pick the brightness range: `20` normal, `61` HBM3 (Fix v3.6), `A1` HBM2, `E0` HBM1, the brightest (E38/E39; also Linux and the bench code). See [BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md) §2.1 |
-| `51` (WRDISBV) | brightness level, up to 13 bits, sent MSB first as 2 bytes (`51 0D BB`) | HW: r04 sends `51 09 00 00 00 00`; Fix v3.6 uses `0x0005`-`0x09E8` (flat above that with `53 61`); E39 uses `0x0005`-`0x0A6A` with `53 E0`, where the light rises to about `0x1000` |
+| `53 69` (WRCTRL) | brightness control. DS: bits 7:6 HBM threshold, bit 5 BCTL, bit 3 dimming, bit 2 DC mode, bit 0 HBM enable. `69` = BCTL on, dimming on, HBM on, threshold `01` (decode INF) | EC, HW (read back `69` with `54`). **HW 2026-12-07: bit 3 is dimming** (with `69` a brightness jump fades; `53 61` sent live made it instant). Bits 7:6 pick the brightness range: `20` normal, `61` HBM3 (Fix v3.6), `A1` HBM2, `E0` HBM1, the brightest (Fix v3.7; also Linux and the bench code). See [BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md) §2.1 |
+| `51` (WRDISBV) | brightness level, up to 13 bits, sent MSB first as 2 bytes (`51 0D BB`) | HW: r04 sends `51 09 00 00 00 00`; Fix v3.6 uses `0x0005`-`0x09E8` (flat above that with `53 61`); Fix v3.7 uses `0x0005`-`0x0A6A` with `53 E0`, where the light rises to about `0x1000` |
 | `34`, `44 00 10`, `35` | TE off, TE scanline 16, TE on | EC |
 | `07 01` then `07 00` | Compression mode packet on, then off | EC (r04 sends both); the `A2` read shows the PPS selected by the last one |
 | `9F 02`, `ED 00 30`, `9F 01`, `B4 10 00 00 03 10` | Manufacturer writes in the r04 init, meaning unknown | EC |
@@ -297,7 +297,7 @@ gamma and OTP-backed settings for this one panel.
 | Fact | How known |
 |---|---|
 | `51` takes a level of up to 13 bits (max `0x1FFF`; the light is flat above about `0x1000`), MSB first, 2 bytes | DS (layout), REF, HW |
-| r04 boots at `0x0900`; Fix v2 maps the driver's 1-496 nits linearly onto `0x0280`-`0x0900`; Fix v3.6 onto `0x0005`-`0x09E8`. On the DeckSight's power supply a sudden white screen gives rolling bars from about `0x0A88` up ([BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md)) | HW |
+| r04 boots at `0x0900`; Fix v2 maps the driver's 1-496 nits linearly onto `0x0280`-`0x0900`; Fix v3.6 onto `0x0005`-`0x09E8`; Fix v3.7 follows a measured curve up to `0x0A6A`. On the DeckSight's power supply a sudden white screen gives rolling bars from about `0x0A88` up ([BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md)) | HW |
 | Vendor tuning targets (GVO G1700 gamma script, white x/y 0.31/0.32, same for the 60/90/120/144 Hz modes): `0x0FFF` = 1153 nits, `0x0DBB` = 923, `0x0A05` = 461, `0x0516` = 104, `0x01DF` = 11.5, `0x0001` = 2.3. `0x0DBB` is the vendor's normal maximum ("LV=800 of 1000") | REF (verified in the script) |
 | Measured on the DeckSight: about 324 nits at `0x0900` (interpolated), 419 at `0x09E8` (camera), 484 at `0x0A6A` (estimate). Close to that tuning | HW/INF |
 | Odin 2 Portal: maximum setting 3515 (`0x0DBB`), listed peak 786 nits | REF |

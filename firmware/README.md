@@ -1,6 +1,6 @@
-# DeckSight bridge fix (Fix v3.6)
+# DeckSight bridge fix (Fix v3.7)
 
-Fix v3.6 is new firmware for the display bridge chip in your Steam Deck (the
+Fix v3.7 is new firmware for the display bridge chip in your Steam Deck (the
 chip between the processor and the DeckSight OLED), plus an updated Game Mode
 script. It:
 
@@ -9,8 +9,17 @@ script. It:
 - **gives native brightness control.** The driver sends brightness straight to
   the bridge, so DeckSight Brightness Control isn't needed (and must not run).
   Changes are instant, and KDE's HDR highlights and Steam's adaptive brightness work.
-- **goes brighter and dimmer.** The panel level now runs from `0x0005` to
-  `0x09E8` (r04: `0x0280` to `0x0900`), the full range the panel responds to.
+- **goes brighter and dimmer.** About 484 nits at most (r04: about 324, Fix v3.6:
+  about 420) and under 1 nit at the bottom. The light rises evenly with the
+  backlight level, so the middle of the slider is much brighter than on Fix v3.6.
+- **adds refresh rates and accurate colours to Desktop Mode (KDE).** The EDID, the
+  data that tells the system what the screen can do, now lives in the bridge's
+  firmware and replaces the BIOS's copy. KDE gets:
+  - **48, 50, 60, 72, 75 and 85 Hz** (the BIOS's EDID only has 60 Hz), with the same
+    timings as Game Mode. Pick one in System Settings > Display Configuration.
+  - **the panel's measured colours.** To use them, set the colour profile there to
+    **Built-in**; no ICC file is needed.
+  - **the new peak brightness**, for HDR.
 - **adds 81-85 Hz to Game Mode.** The link to the bridge runs twice as fast
   (2 lanes x 5.4 Gbps), which also gives 80 Hz full 8-bit colour.
 - **removes the faint bars on white screens at low brightness.** The 40-85 Hz
@@ -29,26 +38,19 @@ tested on one Deck.
 - **85 Hz is the limit.** Above about 89 Hz the touchscreen gets phantom
   touches, and no display setting fixes it
   ([TOUCH-TIMING-RESULTS.md](TOUCH-TIMING-RESULTS.md)).
-- **Maximum brightness is about 420 nits.** The firmware keeps the panel in its
-  HBM3 range, so levels above `0x09E8` change nothing. The brighter HBM1 range
-  reaches about 1000 nits in a small window, but full white breaks into rolling
-  bars above about 500 nits, most likely because the panel's power supply runs out
-  ([BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md)). Test build E39,
-  below, goes as far as the supply allows.
+- **Maximum brightness is about 484 nits** (an estimate, good to about 10%).
+  Above about 500 nits a sudden white screen breaks into rolling bars, most likely
+  because the panel's power supply runs out
+  ([BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md)). The limit leaves a small
+  margin, tested for minutes at a time on one Deck, not in long, hot gaming sessions.
+  If you see rolling bars, lower the brightness a little, or go back to Fix v3.6 (below).
+- **Fewer very dark steps than Fix v3.6.** 1% backlight is about 5 nits (was 1).
 - **8-bit colour to the panel.** The link from the bridge to the panel carries 8
   bits per colour; 10-bit would need DSC (below).
 - **No DSC, so no 120 Hz.** The bridge's compression engine faulted in every
   test ([DSC-INVESTIGATION.md](DSC-INVESTIGATION.md)).
 - A SteamOS update could change how the driver handles brightness. If the
   slider stops working, check `max_brightness` in `status`.
-
-## Test build: E39 (about 484 nits)
-
-E39 is Fix v3.6 with a higher maximum: about 484 nits instead of 420 (r04: about
-324; all estimates). The light also follows the slider evenly, so the middle of the
-slider is much brighter. The very bottom has fewer dark steps. It runs well on one Deck so far, but
-hasn't been through long gaming sessions, so `install` still gives you Fix v3.6. To
-try it, build it yourself: [HOW-IT-WORKS.md](HOW-IT-WORKS.md#test-build-e39-brighter).
 
 ## Install
 
@@ -65,12 +67,13 @@ It asks a few questions, shows what it will do and asks you to type `FLASH`. The
 1. removes the old brightness and panel services, if installed;
 2. saves a backup of the bridge firmware in `~/decksight-bridge/` (you can skip
    this). The first one is your **stock backup**: copy it somewhere safe;
-3. flashes `firmware/decksight-fix-v3.6.bin` (about 8 minutes);
+3. flashes `firmware/decksight-fix-v3.7.bin` (about 8 minutes);
 4. installs the 40-85 Hz Game Mode script, keeping your old one as
    `DeckSight.lua.before-fix-v3`;
 5. adds the DeckSight Tests menu to Steam (you can skip this);
 6. turns on KDE's HDR mode, if you choose it (experimental, off by default).
 
+A progress bar shows the time left while it reads, writes and checks the firmware.
 **Don't turn the Deck off or let it sleep until you see `Done`.** If the write
 fails, **don't reboot**: run the same command again. Then shut down fully
 (`sudo systemctl poweroff`; a restart isn't enough) and turn the Deck on.
@@ -89,9 +92,9 @@ sudo python3 firmware/tools/decksight.py status
 
 You should see:
 
-- `bridge firmware: DeckSight Fix v3.6 (build 0xc4)`
+- `bridge firmware: DeckSight Fix v3.7 (build 0xca)`
 - `link caps ... advertised 2 lanes x 5.4 Gbps; in use 2 x 5.4`
-- `max_brightness 496000` (65535 means native brightness isn't working)
+- `max_brightness 488000` (65535 means native brightness isn't working)
 - `AUX and the bridge agree.` at the end
 
 Then check by eye: the brightness slider works in both modes, Game Mode goes to
@@ -112,6 +115,12 @@ in Settings > Display.
   `restore` picks your newest backup that matches the stock firmware's SHA-256,
   and writes nothing if none does. Afterwards, reinstall DeckSight Brightness
   Control and run `sudo systemctl poweroff`.
+
+- **Fix v3.6** (darker, with more very dark steps), then power off fully:
+
+  ```sh
+  sudo python3 firmware/tools/decksight.py write firmware/decksight-fix-v3.6.bin
+  ```
 
 - **If a write fails part-way:** don't reboot; run the same command again.
 

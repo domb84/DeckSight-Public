@@ -1,13 +1,12 @@
 # DeckSight-Public
  DeckSight BIOS and utillities
 
-> **Colour shift / green cast, brightness and 85 Hz fix (Fix v3.6):** a community fix in
+> **Colour shift / green cast, brightness and 85 Hz fix (Fix v3.7):** a community fix in
 > the display bridge's firmware. It also adds native brightness control (replacing DeckSight
 > Brightness Control) with a higher maximum than r04 allows, and 81-85 Hz in Game Mode without
 > the low-brightness bars. 90 Hz isn't offered: touch is unreliable there. One command installs it:
 > `sudo python3 firmware/tools/decksight.py install`. Details, tests and roll-back: [firmware/README.md](firmware/README.md).
-> A brighter test build (E39, about 484 nits instead of 420) can be built from source; how bright the panel can go and what
-> stops it: [firmware/BRIGHTNESS-INVESTIGATION.md](firmware/BRIGHTNESS-INVESTIGATION.md).
+> It reaches about 484 nits (r04: about 324, estimates). How bright the panel can go and what stops it: [firmware/BRIGHTNESS-INVESTIGATION.md](firmware/BRIGHTNESS-INVESTIGATION.md).
  
 ## Preferred Method
 - Go to https://www.shadetechnik.com/decksight-bios-inst, download the DeckSight.desktop.download file and follow the instructions. That is a downloader script that will automate the process of downloading the
@@ -26,6 +25,7 @@ release from this repo, flashing the BIOS, etc. This repo does not contain gener
     
 - ## EDID
     - edid.bin is just here for reference. It is the binary version of the EDID that is patched into the BIOS. decksight_edid.bin is an EDID file with CEA extension that Gamescope will reference to enable HDR support. 
+    - With the bridge fix (Fix v3.7), the bridge serves its own EDID instead of the BIOS's. It adds 48, 50, 72, 75 and 85 Hz to Desktop Mode (KDE) and the panel's measured colours: [firmware/README.md](firmware/README.md).
     
 - ## DeckSight.icc ICC profile.
     - This ICC profile was generated with a colorimeter and provides good color representation for SDR in X11 based desktops (SteamOS), it can otherwise be a bit over saturated. There is currently no good way to apply it in SteamOS as KDE Plasma on X11 does not support ICC profiles unless the packages colord and colord-kde are installed but these packages are outside of SteamOS repos. Enabling the holo repo will allow the installation of these packages but in SteamOS they won't survive an update. Once colord and colord-kde are installed the ICC profile can easily be applied from display settings. 

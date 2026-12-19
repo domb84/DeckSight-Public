@@ -15,6 +15,7 @@ import os
 import random
 import sys
 import unittest
+import unittest.mock
 
 sys.dont_write_bytecode = True
 TOOLS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -436,6 +437,85 @@ class Recovery(unittest.TestCase):
         with self.assertRaises(SystemExit):
             tool.preflight(mailbox, recovery=True)
         self.assertEqual(m.x[0x0FD2], 0x18)
+
+
+
+class ProgressBar(unittest.TestCase):
+    class Out:
+        def __init__(self, tty=True, broken=False):
+            self.text, self.tty, self.broken = "", tty, broken
+
+        def isatty(self):
+            return self.tty
+
+        def write(self, text):
+            if self.broken:
+                raise BrokenPipeError
+            self.text += text
+
+        def flush(self):
+            pass
+
+    def write(self, out, pace=1.0):
+        """A simulated flash whose clock runs `pace` times the measured seconds per mailbox operation."""
+        flash = bytearray(b"\xff" * tool.FLASH_LIMIT)
+        mailbox = tool.SimulatedMailbox(tool.SimulatedBridge(flash))
+        image, lines = tool.read_file(tool.FIX_V3_IMAGE), []
+        clock = lambda: mailbox.ops * tool.SECONDS_PER_OP * pace
+        bar = tool.Progress(tool.write_plan(image), clock, out)
+
+        def progress(*args):
+            bar(*args)
+            ops = bar.before[args[0]] + bar.steps[args[0]][args[1] * (len(bar.steps[args[0]]) - 1) // args[2]]
+            lines.append((clock(), ops / bar.total, bar.left(ops, clock())))
+        with unittest.mock.patch.object(tool.time, "sleep", lambda s: None):
+            tool.FlashWriter(mailbox).write_image(image, progress=progress)
+        self.assertEqual(bytes(mailbox.bridge.flash[tool.OCM_BASE:tool.OCM_END]), image)
+        return clock(), lines
+
+    def test_time_left_is_right(self):
+        for pace in (1.0, 1.4):                             # as measured, and a slower Deck
+            out = self.Out()
+            end, lines = self.write(out, pace)
+            shares = [share for _, share, _ in lines]
+            self.assertEqual(shares, sorted(shares))        # never goes backwards
+            self.assertEqual(shares[-1], 1.0)
+            for now, share, left in lines:
+                if share > 0.06:
+                    self.assertAlmostEqual(left, end - now, delta=0.06 * end)
+            self.assertIn("Checking", out.text)
+            self.assertIn("100%  done in", out.text)
+
+    def test_log_file_gets_few_lines(self):
+        out = self.Out(tty=False)
+        self.write(out)
+        self.assertNotIn("\r", out.text)
+        self.assertLessEqual(out.text.count("\n"), 11)
+
+    def test_closed_terminal_does_not_stop_the_write(self):
+        self.write(self.Out(broken=True))
+
+    def test_operation_counts(self):
+        image = tool.read_file(tool.FIX_V3_IMAGE)
+        mailbox = tool.SimulatedMailbox(tool.SimulatedBridge(bytearray(b"\xff" * tool.FLASH_LIMIT), busy_polls=0))
+        writer, counts = tool.FlashWriter(mailbox), []
+        writer.halt_mcu()
+        writer.unprotect()
+        for step in (lambda: writer.read_chunk(0x1000), lambda: writer.program_chunk(0x1000, image[:32]),
+                     lambda: writer.erase_sector(0x1000)):
+            before = mailbox.ops
+            step()
+            counts.append(mailbox.ops - before)
+        self.assertEqual(counts, [tool.OPS_READ_CHUNK, tool.OPS_PROGRAM_CHUNK, tool.OPS_ERASE_SECTOR])
+
+    def test_backup(self):
+        out, now = self.Out(), [0.0]
+        bar = tool.Progress(tool.read_plan(tool.OCM_SIZE), lambda: now[0], out)
+        for done in range(tool.CHUNK, tool.OCM_SIZE + 1, tool.CHUNK):
+            now[0] += 0.076
+            bar(done, tool.OCM_SIZE)
+        self.assertIn("Reading", out.text)
+        self.assertIn("done in 1:18", out.text)
 
 
 if __name__ == "__main__":

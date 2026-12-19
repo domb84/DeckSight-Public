@@ -96,25 +96,31 @@ CRC_OFFSET = OCM_SIZE - 4
 VERSION_OFFSET = 0x100
 SERVICES = ("decksight-brightnessctrl.service", "decksight-panel.service")
 NATIVE_BRIGHTNESS_BUILDS = decksight_version.NATIVE_BRIGHTNESS_BUILDS
-FIX_BUILD = 0xC4                    # Fix v3.6 (Fix v3.5, 0xFE, is withdrawn: see FIX_V3_IMAGE)
+FIX_BUILD = 0xCA                    # Fix v3.7 (Fix v3.5, 0xFE, is withdrawn: see FIX_V3_IMAGE)
 STOCK_SHA256 = "ee18a7cee281ffc31587f989445ad49b16579b64a6519a5c625a39b293aba9cf"   # stock OCM v1.06.04
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOLS = os.path.dirname(HERE)
 FIRMWARE = os.path.dirname(TOOLS)
 REPO = os.path.dirname(FIRMWARE)
-# decksight.py install: Fix v3.6 (2026-12-17) = Fix v3.3 (E28) with the brightness range tuned on E35:
-# top 0x09E8 (r04: 0x900; the panel is no brighter above it), bottom 0x0005 (was 0x280; no dimmer below
-# it), and every diagnostic built in, idle until a tool uses it. Fix v3.5 (E31 = Fix v3.3 + the panel
+# Fix v3.6 (2026-12-17) = Fix v3.3 (E28) with the brightness range tuned on E35: top 0x09E8 (r04: 0x900; the
+# panel is no brighter above it with 53 61), bottom 0x0005 (was 0x280; no dimmer below it), and every
+# diagnostic built in, idle until a tool uses it. Fix v3.5 (E31 = Fix v3.3 + the panel
 # oscillator trim CE 06) fixed 90 Hz touch but turned the screen green below ~16% brightness, and 90 Hz
 # touch can't be fixed (the panel's ~176 kHz line rate; firmware/TOUCH-TIMING-RESULTS.md), so it is
 # withdrawn and the Game Mode range is 40-85 Hz.
-FIX_V3_IMAGE = os.path.join(FIRMWARE, "decksight-fix-v3.6.bin")
-FIX_V3_SHA256 = "3e08948422da147db1ee180c3d777e4895662e6d11f2511d0276d86315b36c80"
-FIX_V3_OPTIONS = dict(version_build=0xC4, brightness_max=0x09E8, brightness_min=0x0005, panel_probe=True, panel_reads=True, panel_restart=True, fast_restart=True, native_brightness=True,
-                      advertise_oled=True, follow_panel_enable=True, bridge_start=True, advertise_hbr2=True,
-                      panel_dimming=False, panel_writes=True, panel_diag=True, brightness_raw=True, panel_tests=True,
-                      name="DeckSight Fix v3.6")
+V36_OPTIONS = dict(version_build=0xC4, brightness_max=0x09E8, brightness_min=0x0005, panel_probe=True, panel_reads=True, panel_restart=True, fast_restart=True, native_brightness=True,
+                   advertise_oled=True, follow_panel_enable=True, bridge_start=True, advertise_hbr2=True,
+                   panel_dimming=False, panel_writes=True, panel_diag=True, brightness_raw=True, panel_tests=True,
+                   name="DeckSight Fix v3.6")
+# decksight.py install: Fix v3.7 (2026-12-19) = Fix v3.6 + the bridge's own EDID (the Game Mode script's modes,
+# the measured colours, peak 488), the HBM1 range (53 E0) with the top just under where a sudden white screen
+# gives rolling bars, and a measured brightness curve. Tested as E39 (0xC9); only the names and build differ.
+FIX_V3_IMAGE = os.path.join(FIRMWARE, "decksight-fix-v3.7.bin")
+FIX_V3_SHA256 = "edfa7c50aabf92ff10622c78f8a8553ca70d172ad6c55db2082572b143a87b4f"
+FIX_V3_OPTIONS = dict(V36_OPTIONS, version_build=FIX_BUILD, name="DeckSight Fix v3.7", brightness_max=0x0A6A, hbm1=True,
+                      brightness_measured=True, own_edid=True, edid_modes=[60, 85, 75, 72, 50, 48],
+                      edid_colour="measured", edid_peak=488)
 FIX_V3_LUA = os.path.join(REPO, "Gamescope", "DeckSight-85hz.lua")   # installed as DeckSight.lua
 LUA_KEEP_SUFFIX = ".before-fix-v3"
 # decksight.py install: KDE HDR (optional)
@@ -505,7 +511,8 @@ class FlashWriter(FlashReader):
                 if progress:
                     progress("program", offset + CHUNK, OCM_SIZE)
             self.protect()
-            final = self.read(OCM_BASE, OCM_SIZE)
+            final = self.read(OCM_BASE, OCM_SIZE,
+                              progress=progress and (lambda done, total: progress("verify", done, total)))
             if final != image:
                 bad = next(i for i in range(OCM_SIZE) if final[i] != image[i])
                 raise FlashError(f"final verify failed at {OCM_BASE + bad:#06x}")
@@ -610,13 +617,73 @@ def timestamp():
     return time.strftime("%Y%m%d-%H%M%S")
 
 
-def make_progress(began):
-    def progress(*args):
+# Mailbox operations per step, counted in the simulation (without busy waits): what the progress bar and its time left go by.
+OPS_READ_CHUNK, OPS_PROGRAM_CHUNK, OPS_ERASE_SECTOR = 15, 46, 11
+BAR_WIDTH, DRAW_EVERY = 30, 0.25
+
+
+def read_plan(length, verify=False):
+    """[(stage, operations of each step)] for Progress."""
+    return [("read", [OPS_READ_CHUNK * (2 if verify else 1)] * (length // CHUNK))]
+
+
+def write_plan(image):
+    blank = b"\xff" * CHUNK                         # not programmed, only read back
+    return [("erase", [OPS_ERASE_SECTOR] * (OCM_SIZE // SECTOR)),
+            ("program", [OPS_READ_CHUNK + (OPS_PROGRAM_CHUNK if image[i:i + CHUNK] != blank else 0)
+                         for i in range(0, OCM_SIZE, CHUNK)]),
+            ("verify", [OPS_READ_CHUNK] * (OCM_SIZE // CHUNK))]
+
+
+def clock_text(seconds):
+    seconds = max(0, round(seconds))
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+class Progress:
+    """A progress bar with the time left; called as progress(done, total) or progress(stage, done, total).
+    The time left starts from the measured mailbox speed and follows the real one after a few seconds.
+    It never raises: a closed terminal must not stop a write half-way."""
+
+    LABELS = {"read": "Reading", "erase": "Erasing", "program": "Writing", "verify": "Checking"}
+
+    def __init__(self, plan, clock=time.monotonic, out=None):
+        import itertools
+        self.clock, self.out, self.began = clock, out or sys.stdout, clock()
+        self.before, self.steps, self.total = {}, {}, 0
+        for stage, ops in plan:
+            self.before[stage], self.steps[stage] = self.total, [0, *itertools.accumulate(ops)]
+            self.total += self.steps[stage][-1]
+        self.drawn, self.tenth = None, -1
+
+    def left(self, done_ops, elapsed):
+        pace = SECONDS_PER_OP
+        if elapsed > 0 and done_ops:
+            trust = min(1.0, done_ops / (0.05 * self.total))       # the real pace counts fully after 5%
+            pace += trust * (elapsed / done_ops - pace)
+        return (self.total - done_ops) * pace
+
+    def __call__(self, *args):
         stage, done, total = args if len(args) == 3 else ("read", *args)
-        if done % 0x400 == 0 or done == total:
-            rate = done / max(time.monotonic() - began, 1e-6)
-            print(f"\r  {stage:8} {done:#07x}/{total:#07x} bytes  ({rate:.0f} B/s)   ", end="", flush=True)
-    return progress
+        steps = self.steps[stage]
+        ops = self.before[stage] + steps[min(len(steps) - 1, done * (len(steps) - 1) // total)]
+        now, finished = self.clock(), ops >= self.total
+        if not finished and self.drawn is not None and now - self.drawn < DRAW_EVERY:
+            return
+        self.drawn = now
+        share, elapsed = ops / self.total, now - self.began
+        filled = int(share * BAR_WIDTH)
+        time_text = f"done in {clock_text(elapsed)}" if finished else f"about {clock_text(self.left(ops, elapsed))} left"
+        text = f"  {self.LABELS[stage]:<9}[{'#' * filled}{'.' * (BAR_WIDTH - filled)}] {int(share * 100):3d}%  {time_text}"
+        try:
+            if self.out.isatty():
+                self.out.write(f"\r{text:<70}")
+            elif int(share * 10) > self.tenth:      # a log file: one line every 10%
+                self.tenth = int(share * 10)
+                self.out.write(text + "\n")
+            self.out.flush()
+        except (OSError, ValueError):
+            pass
 
 
 def compare(data, reference):
@@ -651,11 +718,10 @@ def cmd_dump(args):
             print("\nCheck the OLED. If it still looks normal, run without --probe.")
             return 0
         reader.wide = not args.narrow
-        began = time.monotonic()
         print(f"Reading bridge flash {start:#06x}..{start + length - 1:#06x}"
               f"{' (each chunk twice)' if args.verify else ''}")
-        data = reader.read(start, length, verify=args.verify, progress=make_progress(began))
-        print(f"\n  done in {time.monotonic() - began:.1f} s")
+        data = reader.read(start, length, verify=args.verify, progress=Progress(read_plan(length, args.verify)))
+        print()
     finally:
         mailbox.close()
     path = save(data, f"bridge-flash-{start:05x}-{start + length:05x}-{timestamp()}.bin")
@@ -698,8 +764,7 @@ def run_write(image, simulate_from=None, recovery=False, save_backup=True, confi
         bridge = SimulatedBridge(flash)
         mailbox = SimulatedMailbox(bridge)
         writer = FlashWriter(mailbox)
-        began = time.monotonic()
-        writer.write_image(image, progress=make_progress(began))
+        writer.write_image(image, progress=Progress(write_plan(image)))
         print()
         ok = bytes(bridge.flash[OCM_BASE:OCM_END]) == image
         untouched = bytes(bridge.flash[:OCM_BASE]) == bytes(flash[:OCM_BASE])
@@ -720,7 +785,7 @@ def run_write(image, simulate_from=None, recovery=False, save_backup=True, confi
         preflight(mailbox, recovery)
         writer = FlashWriter(mailbox)
         print("Reading the current bridge firmware" + (" for a backup..." if save_backup else " to compare..."))
-        current = writer.read(OCM_BASE, OCM_SIZE, progress=make_progress(time.monotonic()))
+        current = writer.read(OCM_BASE, OCM_SIZE, progress=Progress(read_plan(OCM_SIZE)))
         print()
         state = f"{describe_image(current)}; {'valid' if not check_image(current) else 'NOT a valid image'}"
         if save_backup:
@@ -738,15 +803,14 @@ def run_write(image, simulate_from=None, recovery=False, save_backup=True, confi
             confirm("\nThis erases and rewrites the bridge firmware (flash 0x1000-0x8FFF).\n"
                     "The internal display may freeze or go dark until you power-cycle the Deck.\n"
                     "Do not suspend, shut down or touch the power button until it finishes.")
-        began = time.monotonic()
         try:
-            writer.write_image(image, progress=make_progress(began))
+            writer.write_image(image, progress=Progress(write_plan(image)))
         except (FlashError, PermissionError, TimeoutError) as error:
             print(f"\n\nWRITE FAILED: {error}")
             print("DO NOT REBOOT. The previous firmware is still running from the bridge's RAM.")
             print("Run the same command again. Your backup is", path)
             return 2
-        print(f"\n  written and verified in {time.monotonic() - began:.1f} s")
+        print("\n  written and verified")
     finally:
         mailbox.close()
     if notes:
@@ -834,7 +898,7 @@ def sha256(data):
 
 
 def fix_v3_image(build=False):
-    """The Fix v3.6 image: the copy in the repository, or (build=True) built here
+    """The Fix v3.7 image: the copy in the repository, or (build=True) built here
     from the stock image with ocm_patch.py. Either way it must match FIX_V3_SHA256."""
     if not build:
         if not os.path.exists(FIX_V3_IMAGE):
@@ -850,10 +914,10 @@ def fix_v3_image(build=False):
         try:
             image = ocm_patch.build(read_file(base), **FIX_V3_OPTIONS).finish()
         except ocm_patch.PatchError as error:
-            sys.exit(f"Building Fix v3.6 from {base} failed: {error}")
+            sys.exit(f"Building Fix v3.7 from {base} failed: {error}")
         source = f"built from {base}"
     if sha256(image) != FIX_V3_SHA256:
-        sys.exit(f"Refusing: the Fix v3.6 image ({source}) has SHA-256 {sha256(image)}, expected {FIX_V3_SHA256}.")
+        sys.exit(f"Refusing: the Fix v3.7 image ({source}) has SHA-256 {sha256(image)}, expected {FIX_V3_SHA256}.")
     problems = check_image(image)
     if problems:
         sys.exit("Refusing: " + "; ".join(problems))
@@ -1004,7 +1068,7 @@ def cmd_install_v3(args):
     if not os.path.exists(FIX_V3_LUA):
         sys.exit(f"{FIX_V3_LUA} is missing: update the repository.")
     if args.simulate:
-        print(f"Fix v3.6 image: {source}\n  {describe_image(image)}; SHA-256 matches")
+        print(f"Fix v3.7 image: {source}\n  {describe_image(image)}; SHA-256 matches")
         print("Simulating the write only; no service, file or bridge is touched.")
         start = bytes(random.Random(3).randrange(256) for _ in range(OCM_SIZE))
         return run_write(image, simulate_from=start)
@@ -1033,10 +1097,10 @@ def cmd_install_v3(args):
     want_hdr = ask_yes_no("Enable KDE's HDR mode (wide colour gamut + the measured ICC profile)? This is "
                           "experimental and trades off against KDE's EDR highlights - you can turn it off "
                           "again later.", False)
-    print("\nFix v3.6 install. This will:")
+    print("\nFix v3.7 install. This will:")
     print("  1. remove " + (", ".join(what for _, what in found) if found
                             else "the old brightness/panel services (none found: nothing to remove)"))
-    print(f"  2. flash Fix v3.6 ({source}), about 8 minutes;"
+    print(f"  2. flash Fix v3.7 ({source}), about 8 minutes;"
           + (" the current firmware is saved to ~/decksight-bridge first" if not args.no_backup
              else " the current firmware is NOT saved (backup skipped)"))
     if want_lua:
@@ -1053,10 +1117,10 @@ def cmd_install_v3(args):
     remove_old_services(found, uid, home)
     if not found:
         print("  nothing to remove")
-    print("\n2. Flashing Fix v3.6")
+    print("\n2. Flashing Fix v3.7")
     rc = run_write(image, recovery=args.recovery, save_backup=not args.no_backup, confirmed=True, notes=False)
     if rc:
-        print("\nThe old services are removed, but Fix v3.6 isn't written. Run the same command again "
+        print("\nThe old services are removed, but Fix v3.7 isn't written. Run the same command again "
               "(DO NOT REBOOT first).")
         return rc
     if want_lua:

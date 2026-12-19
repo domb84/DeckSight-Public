@@ -105,7 +105,7 @@ class GroupReads(unittest.TestCase):
 
     def test_layout_matches_the_firmware(self):
         self.assertEqual(pr.PAGE << 8 | (pr.GROUP & 0xFF), ocm_patch.READS_PAGE)
-        self.assertEqual(pr.GROUP_BUILDS, (0xFD, 0xFE, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9))   # E29, Fix v3.5, E33, E34, Fix v3.6, E35, E36, E37
+        self.assertEqual(pr.GROUP_BUILDS, (0xFD, 0xFE, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA))   # E29, Fix v3.5, E33, E34, Fix v3.6, E35, E36, E37
 
     def test_group_lists_only_ayns_registers(self):
         written = {(g, c): len(p) for _, w in ocm_patch.WRITE_PRESETS for g, c, p in w}

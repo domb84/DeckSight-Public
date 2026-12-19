@@ -3765,7 +3765,7 @@ class OwnEdid(unittest.TestCase):
     """--own-edid (E36): the bridge copies its own EDID over the EC's at video_init's
     table load, as Galileo does, then runs the stock table load."""
 
-    OPTIONS = dict(bridge.FIX_V3_OPTIONS, version_build=0xC6, name="DeckSight E36 own EDID")
+    OPTIONS = dict(bridge.V36_OPTIONS, version_build=0xC6, name="DeckSight E36 own EDID")
 
     @classmethod
     def setUpClass(cls):
@@ -3893,7 +3893,7 @@ class EdidModes(unittest.TestCase):
     """--edid-modes / --edid-colour (E37): the own EDID lists Gamescope-timed modes (clocks
     rounded up to 10 kHz, as DeckSight-85hz.lua does) and the lua's measured colours."""
 
-    OPTIONS = dict(bridge.FIX_V3_OPTIONS, version_build=0xC7, name="DeckSight E37 EDID modes")
+    OPTIONS = dict(bridge.V36_OPTIONS, version_build=0xC7, name="DeckSight E37 EDID modes")
     EDID = dict(edid_name="DeckSight E37", edid_modes=list(ocm_patch.EDID_MODES_E37), edid_colour="measured")
 
     @classmethod

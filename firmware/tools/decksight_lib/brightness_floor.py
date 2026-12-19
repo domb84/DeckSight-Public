@@ -41,8 +41,8 @@ from . import bridge, brightness, brightness_power as bp, brightness_steps as st
 
 ocm_patch = bp.ocm_patch
 SW, SH = features.SW, features.SH
-TOP_LEVEL = bridge.FIX_V3_OPTIONS["brightness_max"]       # 0x09E8: Fix v3.6's top, for reference
-BOTTOM_LEVEL = bridge.FIX_V3_OPTIONS["brightness_min"]    # 0x0005: Fix v3.6's bottom, for reference
+TOP_LEVEL = bridge.V36_OPTIONS["brightness_max"]       # 0x09E8: Fix v3.6's top, for reference
+BOTTOM_LEVEL = bridge.V36_OPTIONS["brightness_min"]    # 0x0005: Fix v3.6's bottom, for reference
 HIGHEST = 0x1FFF                                          # 13-bit panel levels
 FROM, TO = 0x0040, 0x0000
 VIEWS = ("pattern", "white", "grey")

@@ -323,9 +323,9 @@ GPC6 → `16` idle. Mailbox `0x0BA4` works only in `16`/`19`.
 | `0x270` | `TEST_SINK`; bit 7 raises EC events | FW |
 | `0x300-0x33F` | Our firmware's use: brightness `0x317` (`0x13` = OLED, AUX brightness), `0x320-0x325` level/transition, `0x32E` apply, `0x32F` panel enable (driver), `0x330-0x33F` our status counters and probe | HW (needs zones 2-3) |
 | `0x340-0x37F` | Panel reads (zones 4-5): replies `0x340-0x35F`, list `0x360-0x36F`, counts, `0x37D` group, `0x37E` skip, `0x37F` RAM mark `0x5A`. In a test mode (below) the DSC/scaler results use `0x340-0x37E` instead | HW |
-| `0x380-0x39F` | Fix v3.3 on: the firmware's name, ASCII, NUL-padded (`DeckSight Fix v3.6`), copied at power-up (zone 6). Read by `decksight.py status` | emulated |
-| `0x3A0-0x3BF` | Fix v3.6 (and E29-E34): panel writes (zone 7, cleared at power-up): `0x3A0` selection, `0x3A1-0x3BC` the host's list, `0x3BE` wakes that sent writes, `0x3BF` which slot sends them | HW |
-| `0x3BD` | Fix v3.6 test mode (`--panel-tests`): 0 = panel reads (normal), 1 = DSC test (E22), 2 = scaler test (E15). `0x33E`/`0x33F` are then that test's request/status. `decksight.py panel-test` | emulated |
+| `0x380-0x39F` | Fix v3.3 on: the firmware's name, ASCII, NUL-padded (`DeckSight Fix v3.7`), copied at power-up (zone 6). Read by `decksight.py status` | emulated |
+| `0x3A0-0x3BF` | Fix v3.6 on (and E29-E34): panel writes (zone 7, cleared at power-up): `0x3A0` selection, `0x3A1-0x3BC` the host's list, `0x3BE` wakes that sent writes, `0x3BF` which slot sends them | HW |
+| `0x3BD` | Fix v3.6 on: test mode (`--panel-tests`): 0 = panel reads (normal), 1 = DSC test (E22), 2 = scaler test (E15). `0x33E`/`0x33F` are then that test's request/status. `decksight.py panel-test` | emulated |
 | `0x52D` | ISP (flash over AUX) control | FW |
 | `0x600` | `SET_POWER`: 1 = D0, 2/5 = D3 (power-down) | FW, HW |
 | `0x2200` | Extended capability `14 19 c4 c1` (ignored by the driver) | HW |
