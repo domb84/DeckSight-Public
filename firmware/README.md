@@ -29,12 +29,26 @@ tested on one Deck.
 - **85 Hz is the limit.** Above about 89 Hz the touchscreen gets phantom
   touches, and no display setting fixes it
   ([TOUCH-TIMING-RESULTS.md](TOUCH-TIMING-RESULTS.md)).
-- **Maximum brightness is the panel's own limit.** Levels above `0x09E8` change
-  nothing; the real brightness in nits hasn't been measured with a proper meter.
+- **Maximum brightness is about 420 nits.** The firmware keeps the panel in its
+  HBM3 range, so levels above `0x09E8` change nothing. The brighter HBM1 range
+  reaches about 1000 nits in a small window, but full white breaks into rolling
+  bars above about 500 nits, most likely because the panel's power supply runs out
+  ([BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md)). Test build E39,
+  below, goes as far as the supply allows.
+- **8-bit colour to the panel.** The link from the bridge to the panel carries 8
+  bits per colour; 10-bit would need DSC (below).
 - **No DSC, so no 120 Hz.** The bridge's compression engine faulted in every
   test ([DSC-INVESTIGATION.md](DSC-INVESTIGATION.md)).
 - A SteamOS update could change how the driver handles brightness. If the
   slider stops working, check `max_brightness` in `status`.
+
+## Test build: E39 (about 484 nits)
+
+E39 is Fix v3.6 with a higher maximum: about 484 nits instead of 420 (r04: about
+324; all estimates). The light also follows the slider evenly, so the middle of the
+slider is much brighter. The very bottom has fewer dark steps. It runs well on one Deck so far, but
+hasn't been through long gaming sessions, so `install` still gives you Fix v3.6. To
+try it, build it yourself: [HOW-IT-WORKS.md](HOW-IT-WORKS.md#test-build-e39-brighter).
 
 ## Install
 

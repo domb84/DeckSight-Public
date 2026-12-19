@@ -1021,9 +1021,11 @@ class GammaBrightnessImage(unittest.TestCase):
         self.assertEqual((table[0], table[-1]), (0x280, 0x0A00))
         self.assertEqual(table, sorted(table))
         self.assertEqual(ocm_patch.brightness_table(top=ocm_patch.DBV_MAX), ocm_patch.brightness_table())
-        for top in (0x8FF, 0x0A01, 0x0FFF):
+        for top in (0x8FF, ocm_patch.DBV_HBM1_SAFE + 1, 0x0FFF):
             with self.assertRaises(ocm_patch.PatchError):
                 ocm_patch.brightness_table(top=top)
+        with self.assertRaisesRegex(ocm_patch.PatchError, "needs --hbm1"):      # 53 61 caps the panel at 0x0A00
+            ocm_patch.build(self.stock, brightness_max=0x0A01, **self.OPTIONS)
 
     def test_brightness_min_line(self):
         table = ocm_patch.brightness_table(top=0x09E8, bottom=0x0005)
@@ -3756,3 +3758,221 @@ class PanelTestsScaler(_InMode, PanelScaler):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+@unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
+class OwnEdid(unittest.TestCase):
+    """--own-edid (E36): the bridge copies its own EDID over the EC's at video_init's
+    table load, as Galileo does, then runs the stock table load."""
+
+    OPTIONS = dict(bridge.FIX_V3_OPTIONS, version_build=0xC6, name="DeckSight E36 own EDID")
+
+    @classmethod
+    def setUpClass(cls):
+        with open(STOCK, "rb") as f:
+            cls.stock = f.read()
+        cls.image = ocm_patch.build(cls.stock, own_edid=True, edid_name="DeckSight E36", **cls.OPTIONS)
+        cls.data = bytes(cls.image.data)
+
+    def run_hook(self, buffer):
+        cpu = Cpu(self.data + b"\xff" * (0x10000 - len(self.data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = bytearray(b"\xa5" * 0x10000)
+        cpu.xdata[0x300:0x400] = buffer
+        seen = {}
+        cpu.hooks[ocm_patch.TABLE_LOAD] = lambda c: seen.setdefault("sp", c.sfr[0x81])
+        cpu.call(self.data[ocm_patch.EDID_CALL + 1] << 8 | self.data[ocm_patch.EDID_CALL + 2], 100_000)
+        return cpu, seen
+
+    def test_r04_edid_is_the_bios_copy(self):
+        self.assertEqual(ocm_patch.check_edid(ocm_patch.R04_EDID), [])
+        self.assertEqual(ocm_patch.make_edid(), ocm_patch.R04_EDID)
+        self.assertIn(b"DeckSight\n", ocm_patch.R04_EDID)
+
+    def test_name_changes_only_the_descriptor_and_checksum(self):
+        edid = ocm_patch.make_edid("DeckSight E36")
+        diffs = [i for i in range(256) if edid[i] != ocm_patch.R04_EDID[i]]
+        self.assertTrue(all(77 <= i < 90 or i == 127 for i in diffs), diffs)
+        self.assertEqual(edid[77:90], b"DeckSight E36")
+        self.assertEqual(ocm_patch.make_edid("Deck")[77:90], b"Deck\n        ")
+        for bad in ("", "x" * 14, "caf\xe9"):
+            with self.assertRaises(ocm_patch.PatchError):
+                ocm_patch.make_edid(bad)
+
+    def test_hook_serves_our_edid_and_runs_the_table_load(self):
+        cpu, seen = self.run_hook(ocm_patch.R04_EDID)                # what the EC pushed
+        self.assertEqual(bytes(cpu.xdata[0x300:0x400]), ocm_patch.make_edid("DeckSight E36"))
+        self.assertEqual(seen["sp"], 0xEF + 2)                       # the stock call's depth, nothing more
+        self.assertEqual((cpu.xdata[0x2FF], cpu.xdata[0x400]), (0xA5, 0xA5))
+        cpu, _ = self.run_hook(b"\x00" * 256)                        # whatever the buffer held
+        self.assertEqual(bytes(cpu.xdata[0x300:0x400]), ocm_patch.make_edid("DeckSight E36"))
+
+    def test_only_the_hook_and_its_data_change(self):
+        base = bytes(ocm_patch.build(self.stock, **self.OPTIONS).data)
+        diffs = {i for i in range(len(base)) if base[i] != self.data[i]}
+        added = {a for a, _, new, why in self.image.changes if "own EDID" in why for a in range(a, a + len(new))}
+        allowed = added | {ocm_patch.EDID_CALL + 1, ocm_patch.EDID_CALL + 2} | set(range(0x7FFC, 0x8000))
+        self.assertLessEqual(diffs, allowed)
+
+    def test_options_are_checked(self):
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(self.stock, edid_name="DeckSight E36")    # needs --own-edid
+        bad = bytearray(ocm_patch.R04_EDID)
+        bad[10] ^= 1
+        self.assertTrue(ocm_patch.check_edid(ocm_patch.edid_checksum_fix(bad)))   # not DSO 5001
+
+
+class MeasuredBrightness(unittest.TestCase):
+    """--brightness-measured / --edid-peak (E38): the table sends the level whose measured light
+    is the asked-for millinits; the EDID's peak sets the driver's maximum."""
+
+    TABLE = ocm_patch.brightness_table(ocm_patch.MEASURED, top=0x09E8, bottom=0x0005)
+
+    def test_the_table_hits_the_measured_points(self):
+        for level, nits in ocm_patch.MEASURED_LIGHT[5:]:                       # 0.5-nit entries: from 4 nits up
+            if level > 0x09E8:
+                continue                                                   # above this table's top
+            entry = int(nits * 1000) >> 9
+            self.assertLess(abs(self.TABLE[entry] - level) / level, 0.05, (hex(level), nits))
+
+    def test_the_table_rises_and_stays_in_range(self):
+        self.assertEqual(self.TABLE, sorted(self.TABLE))
+        self.assertEqual((self.TABLE[0], self.TABLE[-1]), (0x0005, 0x09E8))     # floor; top above the peak
+        self.assertEqual(self.TABLE[1], 0x0005)                                 # under 0.86 nits: the floor
+
+    def test_measured_level_between_points(self):
+        light = ((0x0010, 1.0), (0x0040, 16.0))                                 # light ~ level ** 2
+        self.assertEqual(ocm_patch.measured_level(4.0, light), 0x0020)
+        self.assertEqual(ocm_patch.measured_level(0.5, light), 0x0010)
+        self.assertEqual(ocm_patch.measured_level(99, light), 0x0040)
+
+    def test_edid_peak_and_the_drivers_maximum(self):
+        self.assertEqual(ocm_patch.driver_max_nits(0x6A), 496)                 # r04: 106 -> 496000
+        self.assertEqual((ocm_patch.edid_peak_code(419), ocm_patch.driver_max_nits(98)), (98, 416))
+        code = ocm_patch.edid_peak_code(ocm_patch.EDID_PEAK_E38)
+        self.assertEqual((code, ocm_patch.driver_max_nits(code)), (108, 520))   # E38: the table's limit
+        edid = ocm_patch.make_edid("DeckSight E38", ocm_patch.EDID_MODES_E37,
+                                   ocm_patch.EDID_COLOUR_MEASURED, 419)
+        same = ocm_patch.make_edid("DeckSight E38", ocm_patch.EDID_MODES_E37, ocm_patch.EDID_COLOUR_MEASURED)
+        self.assertEqual(edid[132:139].hex(), "e6060501626200")                 # max CLL, max FALL 98; min 0
+        self.assertEqual([i for i in range(256) if edid[i] != same[i]], [136, 137, 255])
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.edid_peak_code(20)
+
+    def test_stretched_to_a_brighter_top(self):
+        table = ocm_patch.brightness_table((ocm_patch.MEASURED, 520), top=0x0B80, bottom=0x0005)
+        self.assertEqual(table, sorted(table))
+        self.assertEqual(table[520_000 >> 9], 0x0B80)                          # the driver's top = the panel's
+        light = [ocm_patch.measured_light(table[e]) for e in (195, 390, 780)]   # 100, 200, 400 asked
+        self.assertAlmostEqual(light[1] / light[0], 2, delta=0.15)             # a straight line
+        self.assertAlmostEqual(light[2] / light[1], 2, delta=0.1)
+        self.assertEqual(ocm_patch.measured_level(ocm_patch.measured_light(0x0700)), 0x0700)
+
+    def test_hbm1_checks(self):
+        with self.assertRaisesRegex(ocm_patch.PatchError, "needs --hbm1"):
+            ocm_patch.build(b"", native_brightness=True, brightness_max=0x0B80)
+        with self.assertRaisesRegex(ocm_patch.PatchError, "no-panel-dimming"):
+            ocm_patch.build(b"", native_brightness=True, hbm1=True)
+        with self.assertRaisesRegex(ocm_patch.PatchError, "0x0b80"):
+            ocm_patch.brightness_table(top=0x0B81)
+        records = ocm_patch.restart_records(dimming=ocm_patch.HBM1)
+        self.assertIn(ocm_patch.WRCTRL_HBM1, records)
+        self.assertNotIn(ocm_patch.WRCTRL_NO_DIMMING, records)
+        self.assertNotIn(ocm_patch.WRCTRL_R04, records)
+
+    def test_option_checks(self):
+        with self.assertRaisesRegex(ocm_patch.PatchError, "needs --native-brightness"):
+            ocm_patch.build(b"", brightness_measured=True)
+        with self.assertRaisesRegex(ocm_patch.PatchError, "use one"):
+            ocm_patch.build(b"", native_brightness=True, brightness_measured=True, brightness_gamma=2.0)
+        with self.assertRaisesRegex(ocm_patch.PatchError, "need --own-edid"):
+            ocm_patch.build(b"", edid_peak=419)
+
+
+class EdidModes(unittest.TestCase):
+    """--edid-modes / --edid-colour (E37): the own EDID lists Gamescope-timed modes (clocks
+    rounded up to 10 kHz, as DeckSight-85hz.lua does) and the lua's measured colours."""
+
+    OPTIONS = dict(bridge.FIX_V3_OPTIONS, version_build=0xC7, name="DeckSight E37 EDID modes")
+    EDID = dict(edid_name="DeckSight E37", edid_modes=list(ocm_patch.EDID_MODES_E37), edid_colour="measured")
+
+    @classmethod
+    def setUpClass(cls):
+        with open(STOCK, "rb") as f:
+            cls.stock = f.read()
+
+    @staticmethod
+    def dtds(edid):
+        """(refresh in mHz, h fp/sync/bp, v fp/sync/bp) for each DTD, in order."""
+        out = []
+        for off in [54, 72, 90, 108] + list(range(128 + edid[130], 255 - 17, 18)):
+            d = edid[off:off + 18]
+            if not d[0] | d[1]:
+                continue
+            clock = (d[0] | d[1] << 8) * 10_000
+            ha, hb = d[2] | (d[4] >> 4) << 8, d[3] | (d[4] & 15) << 8
+            va, vb = d[5] | (d[7] >> 4) << 8, d[6] | (d[7] & 15) << 8
+            hfp, hs = d[8] | (d[11] >> 6) << 8, d[9] | (d[11] >> 4 & 3) << 8
+            vfp, vs = d[10] >> 4 | (d[11] >> 2 & 3) << 4, d[10] & 15 | (d[11] & 3) << 4
+            out.append(((ha, va), clock * 1000 // ((ha + hb) * (va + vb)), (hfp, hs, hb - hfp - hs), (vfp, vs, vb - vfp - vs)))
+        return out
+
+    def test_modes_match_gamescope(self):
+        edid = ocm_patch.make_edid("DeckSight E37", ocm_patch.EDID_MODES_E37)
+        self.assertEqual(ocm_patch.check_edid(edid), [])
+        modes = self.dtds(edid)
+        self.assertEqual([m[1] // 1000 for m in modes], list(ocm_patch.EDID_MODES_E37))   # first = preferred (60)
+        for (size, mhz, h, v), hz in zip(modes, ocm_patch.EDID_MODES_E37):
+            self.assertEqual(size, (1080, 1920))
+            self.assertEqual(h, (48, 32, {81: 73, 82: 58, 83: 43, 84: 29, 85: 15}.get(hz, 80)))   # the lua's
+            self.assertEqual(v, (3, 14, 19))                                  # 1956 lines
+            self.assertLess(mhz - hz * 1000, 5)                               # rounded up, by under 0.005 Hz
+        self.assertEqual(edid[108 + 3], 0xFC)                                 # the name after the DTDs
+        self.assertEqual(edid[24] & 1, 0)                                     # not "continuous"
+        self.assertEqual(edid[128:139], ocm_patch.R04_EDID[128:139])          # HDR block untouched
+
+    def test_lua_rounds_the_same_way(self):
+        import math
+        with open(os.path.join(os.path.dirname(__file__), "..", "..", "..", "Gamescope", "DeckSight-85hz.lua")) as f:
+            self.assertIn("mode.htotal * mode.vtotal * refresh ) + 9999 ) / 10000 ) * 10", f.read())
+        for hz in range(40, 86):
+            hfp, hs, hbp, vfp, vs, vbp = ocm_patch.gamescope_timing(hz)
+            total = (1080 + hfp + hs + hbp) * (1920 + vfp + vs + vbp)
+            clock = math.floor((total * hz + 9999) / 10000) * 10                # the lua, in kHz
+            self.assertEqual(clock, ocm_patch.edid_clock_khz(hz))
+            self.assertEqual(math.floor(1000 * clock / total), hz)              # calc_vrefresh's floor
+            ocm_patch.edid_dtd(hz)                                              # under the clock and line limits
+
+    def test_colour(self):
+        edid = ocm_patch.make_edid(colour=ocm_patch.EDID_COLOUR_MEASURED)
+        self.assertEqual(edid[24] & 4, 0)                                     # not "sRGB"
+        lo, hi = edid[25:27], edid[27:35]
+        values = [(hi[i] << 2 | (lo[i // 4] >> (6 - 2 * (i % 4))) & 3) / 1024 for i in range(8)]
+        for got, want in zip(values, [v for xy in ocm_patch.EDID_COLOUR_MEASURED for v in xy]):
+            self.assertAlmostEqual(got, want, delta=0.0005)
+        diffs = [i for i in range(256) if edid[i] != ocm_patch.R04_EDID[i]]
+        self.assertTrue(all(i in (24, 127) or 25 <= i < 35 for i in diffs), diffs)
+
+    def test_few_and_too_many_modes(self):
+        for n in range(1, 10):
+            edid = ocm_patch.make_edid("X", list(range(60, 60 + n)))
+            self.assertEqual(len(self.dtds(edid)), n)
+            self.assertEqual(edid[54 + 18 * min(n, 3) + 3], 0xFC)
+        for bad in ([], [60, 60], list(range(40, 50)), [39], [86], [90]):
+            with self.assertRaises(ocm_patch.PatchError):
+                ocm_patch.make_edid("X", bad)
+
+    def test_build_serves_the_e37_edid(self):
+        stock = self.stock
+        image = bytes(ocm_patch.build(stock, own_edid=True, **self.EDID, **self.OPTIONS).data)
+        want = ocm_patch.make_edid("DeckSight E37", ocm_patch.EDID_MODES_E37, ocm_patch.EDID_COLOUR_MEASURED)
+        self.assertIn(want, image)
+
+    def test_options_are_checked(self):
+        stock = self.stock
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(stock, edid_modes=[60])                   # needs --own-edid
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(stock, own_edid=True, edid_modes=[60, 85])     # 85 needs --advertise-hbr2
+        with self.assertRaises(ocm_patch.PatchError):
+            ocm_patch.build(stock, own_edid=True, edid_colour="spec")

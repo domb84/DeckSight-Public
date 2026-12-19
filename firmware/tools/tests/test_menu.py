@@ -27,6 +27,8 @@ class MenuTestCase(unittest.TestCase):
         self.app = menu.App(self.hw, clock=self.clock, offset=lambda: self.offset[0], session="test")
         self.adaptive = [None]                                   # Steam's saved switch, faked
         self.app.adaptive_setting = lambda: self.adaptive[0]
+        self.kde = [None]                                        # `kscreen-doctor -o`, faked
+        self.app.display_settings = lambda: self.kde[0]
 
     def tearDown(self):
         menu.RESULTS = self.saved_results
@@ -59,7 +61,7 @@ class MenuNavigation(MenuTestCase):
 
     def test_lists_only_game_mode_tests(self):
         keys = [it.key for _, it in self.app.top.flat]
-        self.assertEqual(keys, ["wake", "refresh", "adaptive", "bars", "hdr", "steps", "power", "touch",
+        self.assertEqual(keys, ["wake", "refresh", "adaptive", "bars", "hdr", "steps", "power", "light", "touch",
                                 "last", "exit"])
         self.assertTrue(all(it.make for _, it in self.app.top.flat))
 
@@ -123,6 +125,94 @@ class Steps(MenuTestCase):
         screen, text = self.result()
         self.assertEqual(screen.headline, "Some steps did not get brighter")
         self.assertIn("levels seen: 3 of 12", text)
+
+
+class LightMeter(MenuTestCase):
+    def setUp(self):
+        super().setUp()
+        from decksight_lib import light_meter as lm
+        saved, lm.MAXIMUM = lm.MAXIMUM, lm.R04_MAXIMUM     # Fix v3.6's EDID, whatever this Deck runs
+        self.addCleanup(setattr, lm, "MAXIMUM", saved)
+
+    def test_walks_every_shot_and_set(self):
+        from decksight_lib import light_meter as lm
+        t = self.run_test(menu.LightMeterTest)
+        self.assertEqual((t.phase, self.hw.backlight.get()), ("setup", 496000))
+        self.app.button("A")                                     # tablet photographed
+        shots = lm.plan()
+        seen = []
+        while self.app.top is t:
+            if t.phase == "set":
+                self.assertEqual(t.shot.set, len({s.set for s in shots[:t.index + 1]}))
+                self.app.button("A")
+                continue
+            self.assertEqual(self.hw.backlight.get(), t.shot.value)
+            seen.append(t.shot.number)
+            self.app.button("A")
+        self.assertEqual(seen, [s.number for s in shots])
+        screen, text = self.result()
+        self.assertEqual(screen.headline, "Done: 14 photos (2 sets)")
+        self.assertIn("decksight.py light-meter PHOTO", text)
+        self.assertEqual(self.hw.backlight.get(), menu.FakeBacklight.original)
+
+    def test_back_and_skip_the_last_set(self):
+        from decksight_lib import light_meter as lm
+        t = self.run_test(menu.LightMeterTest)
+        self.app.button("A")
+        self.app.button("A")
+        self.app.button("X")                                     # back to shot 1
+        self.assertEqual((t.index, self.hw.backlight.get()), (0, 496000))
+        while not (t.phase == "set" and t.shot.set == len(lm.SETS)):
+            self.app.button("A")
+        self.app.button("Y")
+        screen, text = self.result()
+        self.assertEqual(screen.headline, f"Done: {len(lm.plan(1))} photos (1 set)")
+
+    KDE = """Output: 1 DP-1 enabled connected
+	Automatic brightness: supported, enabled
+	Allow EDR: always
+Output: 2 eDP-1 f73c
+	HDR: incapable
+	Color profile source: EDID
+	Brightness control: supported, set to 33% and dimming to 100%
+	Allow EDR: always
+	Automatic brightness: supported, enabled
+"""
+
+    def test_kde_settings_that_change_white_are_refused(self):
+        problems = menu.kde_display_problems(self.KDE)
+        self.assertEqual(len(problems), 3)
+        self.assertIn("Automatic brightness", problems[0])
+        self.assertIn("Allow EDR to Never", problems[1])
+        self.assertIn("Built-in", problems[2])
+        good = self.KDE.split("Output: 2")[0] + "Output: 2 eDP-1 x\n\tColor profile source: sRGB\n" \
+            "\tAllow EDR: never\n\tAutomatic brightness: supported, disabled\n\tdimming to 100%\n"
+        self.assertEqual(menu.kde_display_problems(good), [])     # the external screen's settings don't count
+        self.assertEqual(menu.kde_display_problems(None), [])
+        self.kde[0] = self.KDE
+        self.app.push(menu.LightMeterTest(self.app))
+        self.app.button("A")
+        self.assertIsInstance(self.app.top, menu.MessageScreen)
+        self.assertIn("Allow EDR", self.app.top.message)
+        self.app.pop()
+        self.kde[0] = good
+        self.run_test(menu.LightMeterTest)
+
+    def test_stop_and_adaptive_brightness(self):
+        self.app.session = "Game Mode"
+        self.adaptive[0] = True
+        self.app.push(menu.LightMeterTest(self.app))
+        self.app.button("A")
+        self.assertIsInstance(self.app.top, menu.MessageScreen)
+        self.adaptive[0] = False
+        self.app.pop()
+        t = self.run_test(menu.LightMeterTest)
+        self.app.button("A")
+        self.app.button("A")
+        self.app.button("B")
+        screen, text = self.result()
+        self.assertEqual(screen.headline, f"Stopped after 1 of {len(t.shots)} shots")
+        self.assertIn("incomplete", text)
 
 
 class Power(MenuTestCase):

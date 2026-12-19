@@ -89,7 +89,8 @@ The BIOS only does this when the bridge isn't reporting ready.
 
 Technical details: [BRIDGE-REFERENCE.md](BRIDGE-REFERENCE.md) (the bridge) and
 [PANEL-REFERENCE.md](PANEL-REFERENCE.md) (the panel); everything tried for DSC is in
-[DSC-INVESTIGATION.md](DSC-INVESTIGATION.md). The full test log and the
+[DSC-INVESTIGATION.md](DSC-INVESTIGATION.md), and for brightness in
+[BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md). The full test log and the
 research tools are kept in the `research-archive` git tag.
 
 ## Build it yourself
@@ -127,3 +128,33 @@ SHA-256 `bddff5b0...`; the same command without `--brightness-max`, with
 `--version-build 0xFC` and its own name) in case you want the old maximum back:
 `sudo python3 firmware/tools/decksight.py write firmware/decksight-fix-v3.3.bin`.
 Older releases (Fix v1 to v3.2) are in the `research-archive` git tag.
+
+### Test build E39 (brighter)
+
+E39 is a test build, not a release: `install` still writes Fix v3.6, and there is no
+E39 image in this folder. It goes to about 484 nits (Fix v3.6: about 419). It adds:
+
+- `--hbm1`: the panel's brighter HBM1 range (`53 E0` instead of `53 61`), with the top at
+  `0x0A6A`, just under where a sudden white screen gives rolling bars;
+- `--brightness-measured`: the light follows the slider evenly, using camera measurements;
+- `--own-edid` and the `--edid-...` options: the bridge serves its own EDID, with the Game
+  Mode script's exact refresh rates, the measured colours and the new peak.
+
+The measurements behind it: [BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md).
+
+```sh
+python3 firmware/tools/bios/ocm_patch.py STOCK_BACKUP.bin decksight-e39.bin \
+    --version-build 0xC9 --panel-restart --fast-restart \
+    --native-brightness --advertise-oled --follow-panel-enable \
+    --bridge-start --advertise-hbr2 --panel-probe --panel-reads \
+    --no-panel-dimming --brightness-max 0x0A6A --brightness-min 0x0005 \
+    --panel-writes --panel-diag \
+    --brightness-raw --panel-tests --hbm1 --brightness-measured \
+    --own-edid --edid-name "DeckSight E39" --edid-modes 60,85,75,72,50,48 \
+    --edid-colour measured --edid-peak 488 --name "DeckSight E39 brightness"
+sha256sum decksight-e39.bin
+sudo python3 firmware/tools/decksight.py write decksight-e39.bin
+```
+
+The SHA-256 must be `60dbd98b1fc31aaff16270a656eebf20181767c829b6e58f80d8703339d07229`.
+Then shut down fully. To go back, run `decksight.py install`.

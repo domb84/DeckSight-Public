@@ -6,6 +6,8 @@
 > Brightness Control) with a higher maximum than r04 allows, and 81-85 Hz in Game Mode without
 > the low-brightness bars. 90 Hz isn't offered: touch is unreliable there. One command installs it:
 > `sudo python3 firmware/tools/decksight.py install`. Details, tests and roll-back: [firmware/README.md](firmware/README.md).
+> A brighter test build (E39, about 484 nits instead of 420) can be built from source; how bright the panel can go and what
+> stops it: [firmware/BRIGHTNESS-INVESTIGATION.md](firmware/BRIGHTNESS-INVESTIGATION.md).
  
 ## Preferred Method
 - Go to https://www.shadetechnik.com/decksight-bios-inst, download the DeckSight.desktop.download file and follow the instructions. That is a downloader script that will automate the process of downloading the

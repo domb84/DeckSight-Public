@@ -31,9 +31,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "bios"))
 import ocm_patch  # noqa: E402
 
-BUILDS = (0xFD, 0xFE, 0xC2, 0xC3, 0xC4, 0xC5)
+BUILDS = (0xFD, 0xFE, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9)
 SELECT, LIST, SENT = 0x3A0, 0x3A1, 0x3BE                # DPCD (zone 7, AUX)
-DIAG_BUILDS = (0xC3, 0xC4, 0xC5)                                   # E34: when the writes go (DPCD 0x3BF)
+DIAG_BUILDS = (0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9)                                   # E34: when the writes go (DPCD 0x3BF)
 WHEN = 0x3BF
 WHEN_NAMES = {"init": (0, "after the wake's init (9F 01 + B4), before video starts (E29's place)"),
               "before-sleep-out": (1, "asleep, just before sleep out (11h), after FD 5A 5A"),
@@ -124,6 +124,28 @@ WRCTRL_EXPERIMENTS = {
 }
 for _name, (_value, _source) in WRCTRL_EXPERIMENTS.items():
     EXPERIMENTS[_name] = (((0, 0x53, (_value,)),), "ICNA3512 datasheet 53h WRCTRL. " + _source, WRCTRL_LASTS)
+# The brightness cap (2026-12-18): the panel stops getting brighter at about 51h 0x09E8. AYN's Odin 2
+# Portal (Android dtsi, on-command) writes these two before its 53 E0; r04 never writes them. Both are
+# working copies the panel reloads from its own memory at every power-up. Too long to send together
+# (28 bytes a list), so each goes with 53 E0 on its own.
+AYN_BC_CONTROL_2 = (5, 0xB3, (0x82, 0x00, 0x00, 0x99, 0x99, 0x09, 0x99, 0x00, 0x3E, 0xFE))
+AYN_PWM_HBM_AREA = (7, 0xE5, (0x01,) + (0x85, 0x17) * 8)
+AYN_WRCTRL = (0, 0x53, (0xE0,))
+AYN_LASTS = "until a full shutdown (53h: until a wake without it)"
+EXPERIMENTS.update({
+    "ayn-bc": ((AYN_BC_CONTROL_2,), "AYN Odin 2 Portal: 9F 05, B3 \"BC Control 2\" (brightness control)", AYN_LASTS),
+    "ayn-bc-e0": ((AYN_BC_CONTROL_2, AYN_WRCTRL), "AYN Odin 2 Portal: BC Control 2, then 53 E0, as AYN sends them",
+                  AYN_LASTS),
+    "ayn-hbm-area-e0": ((AYN_PWM_HBM_AREA, AYN_WRCTRL),
+                        "AYN Odin 2 Portal: 9F 07, E5 \"PWM HBM Area Control\", then 53 E0, as AYN sends them",
+                        AYN_LASTS),
+    # Content limit (2026-12-18): ACL/MCL changed nothing on full white. Does the panel even keep them?
+    # Select this, wake once, then panel-read --preset brightness: 56 should read 03 40 and 5E 00 40.
+    "acl-mcl-check": ((AYN_WRCTRL, (0, 0x55, (0x03, 0x40)), (0, 0x5D, (0x00, 0x40))),
+                      "ICNA3512 datasheet 55h WRACL (rate 3, value 64) and 5Dh WRMCL (64), after 53 E0: "
+                      "to read back with panel-read --preset brightness",
+                      "until the panel powers off (53h: until a wake without it)"),
+})
 
 
 class WriteError(Exception):
@@ -183,7 +205,7 @@ class Bridge:
             raise
         if self.build not in BUILDS:
             self.close()
-            raise WriteError(f"needs Fix v3.6 (build 0xc4), E35 (0xc5), E34 (0xc3), E33 (0xc2), E29 (0xfd) or Fix v3.5 (0xfe); "
+            raise WriteError(f"needs Fix v3.6 (build 0xc4), E35 (0xc5), E36 (0xc6), E37 (0xc7), E38 (0xc8), E39 (0xc9), E34 (0xc3), E33 (0xc2), E29 (0xfd) or Fix v3.5 (0xfe); "
                              f"this one is {self.build:#04x}")
 
     def close(self):

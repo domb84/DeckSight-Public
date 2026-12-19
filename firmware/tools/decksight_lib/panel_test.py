@@ -36,7 +36,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "bios"))
 import ocm_patch  # noqa: E402
 
-BUILDS = (0xC4, 0xC5)                  # Fix v3.6, E35
+BUILDS = (0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9)                  # Fix v3.6, E35
 MODE = ocm_patch.TEST_MODE & 0x3FF     # DPCD 0x3BD
 REQUEST, STATUS = ocm_patch.PROBE_REQUEST & 0x3FF, ocm_patch.PROBE_STATUS & 0x3FF
 MODES = {"reads": ocm_patch.MODE_READS, "dsc": ocm_patch.MODE_DSC, "scaler": ocm_patch.MODE_SCALER}
@@ -122,7 +122,7 @@ class Bridge(panel_read.Bridge):
         super().__init__()
         if self.build not in BUILDS:
             self.close()
-            raise TestError(f"needs Fix v3.6 (build 0xc4) or E35 (0xc5); this one is {self.build:#04x}")
+            raise TestError(f"needs Fix v3.6 (build 0xc4), E35 (0xc5), E36 (0xc6), E37 (0xc7), E38 (0xc8) or E39 (0xc9); this one is {self.build:#04x}")
 
     def byte(self, address):
         return self.ram(address & 0xFF, 1)[0]

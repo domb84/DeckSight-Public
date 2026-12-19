@@ -34,8 +34,8 @@ from . import version as decksight_version  # noqa: E402
 
 BACKLIGHT = "/sys/class/backlight/amdgpu_bl0/"
 LEVEL_DPCD = 0x320                      # the level the driver sends the bridge, millinits (4 bytes LE)
-NO_DIMMING_BUILDS = (0xFA, 0xFC, 0xFD, 0xFE, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5) # E26, Fix v3.3, E29: start-ups send 53 61
-READS_BUILDS = (0xF8, 0xF9, 0xFA, 0xFC, 0xFD, 0xFE, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5) # firmware with the panel reader
+NO_DIMMING_BUILDS = (0xFA, 0xFC, 0xFD, 0xFE, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9) # E26, Fix v3.3, E29: start-ups send 53 61
+READS_BUILDS = (0xF8, 0xF9, 0xFA, 0xFC, 0xFD, 0xFE, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9) # firmware with the panel reader
 SW, SH = 1920, 1080                     # the screen, landscape (Canvas.screen_rect's coordinates)
 
 # Answers. Controller: A 304, B 305, X 307. Keyboard: Enter 28, keypad Enter 96, Y 21, N 49, Esc 1, Q 16.
@@ -292,7 +292,7 @@ def scene_text(title, lines, footer, colour=(230, 230, 230), background=(0, 0, 0
 
 class Display:
     def __init__(self, rs, mc, fd, crtc, conn_id, flip, scene, hz=60, v_timing=None, gamescope=False):
-        self.rs, self.mc, self.fd, self.crtc = rs, mc, fd, crtc
+        self.rs, self.mc, self.fd, self.crtc, self.conn_id = rs, mc, fd, crtc, conn_id
         self.screen = rs.Screen(mc, fd, mc.H_ACTIVE, mc.V_ACTIVE, flip)
         paint(self.screen.bufs[0]["canvas"], scene)
         self.screen.front = 0

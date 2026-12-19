@@ -31,10 +31,10 @@ import sys
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD = 0xF8
-BUILDS = (0xF8, 0xF9, 0xFA, 0xFC, 0xFD, 0xFE, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5) # Fix v3.1 (E24); Fix v3.2 (E25), E26, Fix v3.3 and E29 have the same reader
-GROUP_BUILDS = (0xFD, 0xFE, 0xC2, 0xC3, 0xC4, 0xC5)                # E29: the reads' group (9F n) is DPCD 0x37D
+BUILDS = (0xF8, 0xF9, 0xFA, 0xFC, 0xFD, 0xFE, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9) # Fix v3.1 (E24); Fix v3.2 (E25), E26, Fix v3.3 and E29 have the same reader
+GROUP_BUILDS = (0xFD, 0xFE, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9)                # E29: the reads' group (9F n) is DPCD 0x37D
 GROUP = 0x37D
-DIAG_BUILDS = (0xC3, 0xC4, 0xC5)                   # E34: --skip (DPCD 0x37E): every read but the first asks for skip +
+DIAG_BUILDS = (0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9)                   # E34: --skip (DPCD 0x37E): every read but the first asks for skip +
 SKIP = 0x37E                            # length bytes and keeps the last length (past 32 bytes, e.g. A2's 128)
 MAX_SKIP_TOTAL = 255                    # skip + length: one byte (the maximum return size the reader asks for)
 REQUEST, STATUS = 0x33E, 0x33F          # DPCD (zone 3, AUX)
@@ -85,6 +85,29 @@ MANUFACTURER = {
     (2, 0xDD): (6, "SRC chop"), (2, 0xDE): (6, "GMA chop"),
     (2, 0xB7): (16, "step-up control 1"), (2, 0xB8): (13, "step-up control 2 (VGL)"),
     (15, 0xCE): (1, "oscillators (Chipone CE 22 = 126 MHz both; AYN CE 52)"),
+    # the brightness cap (2026-12-18): AYN's Odin 2 Portal writes these before 53 E0; never read here
+    (5, 0xB3): (10, "BC Control 2 (AYN writes 82 00 00 99 99 09 99 00 3E FE)"),
+    # The content limit (2026-12-18): the rest of group 5 ("BC", brightness control) as Chipone's
+    # GVO G1700 bench script for this chip writes it (csvke/panel-chipone-icna3512). Bench values in
+    # the names, to compare with this panel's. ACL/MCL do nothing here: their switch or tables may be in these.
+    (5, 0xB2): (6, "BC (bench 24 20 05 0F FF FF)"),
+    (5, 0xB4): (11, "BC fingerprint area threshold (bench 00 00 00 00 00 85 16 05 16 05 16)"),
+    (5, 0xB5): (20, "BC band DBV thresholds (bench 0F FF 0D BB 0A 05 05 16 01 DF 00 01 + 00 x 8)"),
+    (5, 0xB6): (20, "BC (bench 0F FF + 00 x 18)"),
+    (5, 0xB8): (8, "BC (bench all 00)"),
+    (5, 0xB9): (16, "BC (bench 33 10 20 05, then 90 78 5A 3C x 3)"),
+    (5, 0xBA): (6, "BC (bench all 00)"),
+    (5, 0xBB): (18, "BC DBV compensation, first table (bench 1FFF 1FFF 1E00 1C00 1A00 1800 1600 1400 1200)"),
+    (5, 0xBC): (18, "BC DBV compensation (bench script writes only BB of BB-C6)"),
+    (5, 0xCD): (21, "BC (bench 00 EC 65 CC B6 32 00 42 00 00 77 6C B7 67 D6 6C 67 40 08 00 00)"),
+    (5, 0xCE): (5, "BC (bench E8 00 00 F8 0E)"),
+    (7, 0xE5): (17, "PWM HBM Area Control (AYN writes 01, then 85 17 x 8)"),
+    # group 14, image enhancement (2026-12-18): AYN's dtsi writes these at every start, with these names;
+    # Chipone's HDR script the same (B6 00) before 57 08 "HDR ON". 57h switches the functions on.
+    (14, 0xB2): (3, "CE Control (AYN 70 76 04)"), (14, 0xB3): (5, "EDGE Control (AYN 41 A4 0A 17 14)"),
+    (14, 0xB4): (1, "Contrast Control (AYN 31)"), (14, 0xB5): (1, "HDR Control (AYN 61)"),
+    (14, 0xB6): (1, "HDR Dimming Control (AYN 01, Chipone 00)"),
+    (14, 0xB7): (16, "SLR Control (AYN 61, then 20 x 15)"), (14, 0xD6): (3, "PAPERMODE (AYN 14 24 08)"),
     # DSC (Chipone bench script): C6 decoders/slices (11 8A = 2 x 540, 11 88 = 1 x 1080), C7-C9 = PPS bytes 0-87
     (1, 0xC6): (2, "DSC decoders and slice width"), (1, 0xC7): (31, "PPS copy, bytes 0-31 (31 fit after 0A)"),
     (1, 0xC8): (31, "PPS copy, bytes 32-63 (31 fit after 0A)"), (1, 0xC9): (24, "PPS copy, bytes 64-87"),
@@ -101,6 +124,21 @@ GROUP_PRESETS = {name: (group, (FIRST, *reads)) for name, (group, reads) in {
     "sync": (2, ((0xEF, 5), (0xD6, 6), (0xDD, 6), (0xDE, 6))),
     "power": (2, ((0xB7, 16), (0xB8, 13))),
     "osc": (15, ((0xCE, 1),)),
+    "bc": (5, ((0xB3, 10),)),                               # brightness cap: AYN's BC Control 2
+    "hbm-area": (7, ((0xE5, 17),)),                         # brightness cap: AYN's PWM HBM area
+    # the content limit: group 5 against Chipone's bench values (one preset per wake, 32 bytes each)
+    "bc-1": (5, ((0xB2, 6), (0xB4, 11), (0xB8, 8), (0xBA, 6))),
+    "bc-2": (5, ((0xB5, 20),)),
+    "bc-3": (5, ((0xB9, 16),)),
+    "bc-4": (5, ((0xBB, 18),)),
+    "bc-5": (5, ((0xBC, 18),)),
+    "bc-6": (5, ((0xCD, 21), (0xCE, 5))),
+    # 2026-12-18: only B5 answered in bc-1..6 (= the bench values). Retry one register a wake, with B3
+    # (answers, = the bench) after it: B3 fine + the other silent = that register doesn't answer reads.
+    **{f"bc-{c:02x}": (5, ((c, n), (0xB3, 10))) for c, n in ((0xB2, 6), (0xB8, 8), (0xB9, 16), (0xBA, 6), (0xBB, 18))},
+    # image enhancement (group 14): does the panel hold AYN's / Chipone's HDR settings already?
+    "hdr-1": (14, ((0xB2, 3), (0xB3, 5), (0xB4, 1), (0xB5, 1), (0xB6, 1), (0xD6, 3))),
+    "hdr-2": (14, ((0xB7, 16), (0xB5, 1))),
     "dsc": (1, ((0xC6, 2), (0xC9, 24)))}.items()}
 PRESETS = {
     "status": ((0xDA, 1), (0xDB, 1), (0xDC, 1), (0x0A, 1), (0x0E, 1), (0x0F, 1), (0x05, 1), (0x54, 1)),
@@ -365,7 +403,7 @@ def main(argv=None):
     req.add_argument("commands", nargs="*", help="hex commands, optionally :length (e.g. 0A 0F A0:27)")
     req.add_argument("--preset", choices=tuple(PRESETS) + tuple(GROUP_PRESETS),
                      help="a ready-made list (E29 group presets: " + ", ".join(GROUP_PRESETS) + ")")
-    req.add_argument("--group", type=int, default=0, help="E29: manufacturer group to read (1, 2, 7 or 15; default 0)")
+    req.add_argument("--group", type=int, default=0, help="E29: manufacturer group to read (1, 2, 5, 7 or 15; default 0)")
     req.add_argument("--skip", type=int, default=0, help="E34: one command, its first SKIP bytes thrown away "
                                                          "(e.g. A2:31 --skip 31 for PPS bytes 31-61)")
     res = sub.add_parser("results", help="show the last reads")

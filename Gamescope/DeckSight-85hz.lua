@@ -57,7 +57,7 @@ local deckSight_modegen = function(base_mode, refresh)
     -- blanking came from; that was wrong - it's the line rate (see the
     -- cap-at-85 note above), so adding vertical lines makes touch worse.
     --
-    -- Vertical: 1956 lines in all (1920 + 3 + 14 + 19), the EDID's own frame length (KDE uses
+    -- Vertical: 1956 lines in all (1920 + 3 + 14 + 19), the EDID's own frame length (r04's EDID uses
     -- 8, 2, 26). The panel's low-brightness PWM pattern is built for a 1956-line frame: the old
     -- 3, 14, 61 (1998 lines) left ~10 bands across a white screen below about 40% brightness
     -- (tested 2026-12-16: gone with 3, 14, 19 and with 8, 2, 26). Front porch and the 14-line
@@ -70,8 +70,11 @@ local deckSight_modegen = function(base_mode, refresh)
         gamescope.modegen.set_v_timings(mode, 3, 14, 19)
     end
 
-    -- Recalculate pixel clock and vrefresh based on new timing and refresh
-    mode.clock = gamescope.modegen.calc_max_clock(mode, refresh)
+    -- Recalculate pixel clock and vrefresh based on new timing and refresh.
+    -- The clock is rounded UP to 10 kHz (calc_max_clock rounds up to 1 kHz), the EDID's step:
+    -- the bridge's own EDID (E37 and later) lists these same modes with these same clocks, so
+    -- KDE and Game Mode run identical modes. Up, so calc_vrefresh's floor still gives `refresh`.
+    mode.clock = math.floor( ( ( mode.htotal * mode.vtotal * refresh ) + 9999 ) / 10000 ) * 10
     mode.vrefresh = gamescope.modegen.calc_vrefresh(mode)
 
     return mode

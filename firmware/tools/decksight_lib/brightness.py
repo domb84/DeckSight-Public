@@ -18,7 +18,7 @@ SINK_CAP, LEVEL, CONTROL, ENABLE, WAKE = 0x317, 0x320, 0x32E, 0x32F, 0x332
 OLED_BIT = 0x10
 DPCD_PAGE = 0x13                    # bridge page for DPCD 0x300-0x3FF
 FIX_BUILD = 0xFC                    # Fix v3.3
-V33_BUILDS = (FIX_BUILD, 0xFD, 0xFE, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5)   # Fix v3.3, E29, the withdrawn Fix v3.5, E32-E34, Fix v3.6, E35: same registers
+V33_BUILDS = (FIX_BUILD, 0xFD, 0xFE, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9)   # Fix v3.3, E29, the withdrawn Fix v3.5, E32-E34, Fix v3.6, E35: same registers
 RATES = {0x0A: "2.7", 0x14: "5.4"}
 
 
@@ -111,5 +111,5 @@ def status(aux, mailbox, out=print):
         for item in ("brightness", "max_brightness"):
             with open(os.path.join(path, item)) as f:
                 values.append(f"{item} {f.read().strip()}")
-        out(f"  {os.path.basename(path)}: " + ", ".join(values) + "  (max_brightness 496000 = native brightness)")
+        out(f"  {os.path.basename(path)}: " + ", ".join(values) + "  (max_brightness: 496000 = r04 EDID, 520000 = E38, 488000 = E39)")
     return same

@@ -24,9 +24,18 @@
                                                               on a test pattern, bottom to panel maximum
   sudo python3 firmware/tools/decksight.py test brightness-search  Fix v3.6: find the exact top level with a light meter
   sudo python3 firmware/tools/decksight.py test brightness-floor   every panel level at the bottom, by eye (Fix v3.6/E35)
+  sudo python3 firmware/tools/decksight.py test abm-stats  does the display engine measure each frame's brightness?
+                                                              (reads only; --enable switches its statistics on)
+  sudo python3 firmware/tools/decksight.py test auto-limit  dropped prototype (E38): dims by picture content
+                                                              (--watch only measures, any firmware)
+  sudo python3 firmware/tools/decksight.py test auto-limit-speed  how fast auto-limit reacts, at 85 Hz (FLICKERS)
+  sudo python3 firmware/tools/decksight.py test auto-limit-check  E38/E39: where do rolling bars start? --max finds the highest safe top
+  sudo python3 firmware/tools/decksight.py test bounce           E38/E39: a 26% white box bouncing at full level: how long does it hold?
        python3 firmware/tools/decksight.py test hdr-video    moving HDR10 video vs its SDR twin in KDE (no sudo)
        python3 firmware/tools/decksight.py menu              controller menu of the no-root tests (Game Mode)
        python3 firmware/tools/decksight.py menu --add-to-steam  add that menu to Steam, with an icon (no sudo)
+       python3 firmware/tools/decksight.py light-meter PHOTO...  real nits per level from the menu's
+                                                              Measure brightness photos (no sudo)
   sudo python3 firmware/tools/decksight.py panel-read ...    read the panel's registers (request / results / allowed)
   sudo python3 firmware/tools/decksight.py panel-write ...   Fix v3.6: panel register writes in every wake (incl. oscillator trim)
   sudo python3 firmware/tools/decksight.py touch-chip ...    the touch chip's registers (read / noise-mode / report-rate)
@@ -46,7 +55,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from decksight_lib import bridge  # noqa: E402
 
 TESTS = ("dimming", "wake", "refresh", "adaptive", "adaptive-report", "touch-diag", "touch-timing",
-         "picture", "brightness-power", "brightness-steps", "brightness-search", "brightness-floor", "hdr-video")
+         "picture", "brightness-power", "brightness-steps", "brightness-search", "brightness-floor", "hdr-video",
+         "abm-stats", "auto-limit", "auto-limit-speed",
+         "auto-limit-check", "bounce")
 
 
 def cmd_status(args):
@@ -85,6 +96,21 @@ def cmd_test(args):
     if name == "brightness-steps":
         from decksight_lib import brightness_steps
         return brightness_steps.main(rest)
+    if name == "abm-stats":
+        from decksight_lib import abm_stats
+        return abm_stats.main(rest)
+    if name == "auto-limit":
+        from decksight_lib import auto_limit
+        return auto_limit.main(rest)
+    if name == "bounce":
+        from decksight_lib import bounce_test
+        return bounce_test.main(rest)
+    if name == "auto-limit-check":
+        from decksight_lib import auto_limit_check
+        return auto_limit_check.main(rest)
+    if name == "auto-limit-speed":
+        from decksight_lib import auto_limit_speed
+        return auto_limit_speed.main(rest)
     if name == "brightness-floor":
         from decksight_lib import brightness_floor
         return brightness_floor.main(rest)
@@ -186,11 +212,15 @@ def main(argv=None):
                                        "(--add-to-steam adds it to Steam; no sudo)", add_help=False)
     menu.add_argument("rest", nargs=argparse.REMAINDER)
     menu.set_defaults(func=lambda a: __import__("decksight_lib.menu").menu.main(a.rest))
+    meter = sub.add_parser("light-meter", help="real nits per brightness level from the menu's Measure "
+                                               "brightness photos (RAW; no sudo)", add_help=False)
+    meter.add_argument("rest", nargs=argparse.REMAINDER)
+    meter.set_defaults(func=lambda a: __import__("decksight_lib.light_meter").light_meter.main(a.rest))
 
     # pass-through commands get their options untouched (argparse's REMAINDER drops a leading --option)
     argv = sys.argv[1:] if argv is None else list(argv)
     passthrough = {"panel-read": "panel_read", "panel-write": "panel_write", "panel-test": "panel_test",
-                   "touch-chip": "touch_chip", "menu": "menu"}
+                   "touch-chip": "touch_chip", "menu": "menu", "light-meter": "light_meter"}
     if argv and argv[0] in passthrough:
         module = passthrough[argv[0]]
         return getattr(__import__("decksight_lib." + module), module).main(argv[1:])

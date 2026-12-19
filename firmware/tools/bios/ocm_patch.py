@@ -136,6 +136,15 @@ Experiments (D-PHY settings where r04 differs from the Linux driver):
                       0x0A00: E32-E34 measured the panel flat from there up (its
                       calibrated HBM3 band). Fix v3.6 uses 0x09E8 (E35's pulse
                       test: the panel is no brighter above it).
+  --hbm1              (needs --no-panel-dimming) E38: every start-up and wake
+                      sends 53 E0 (HBM1 area, as AYN's and the Linux drivers)
+                      instead of 53 61, which caps the panel at about 0x0A00.
+                      --brightness-max may then go up to 0x0B80: full-screen
+                      white breaks up above about 0x0BC0 (the supply's limit).
+  --brightness-measured  (needs --native-brightness) E38: the table sends
+                      the panel level that gives the asked-for light, from the
+                      camera measurement (MEASURED_LIGHT), so the driver's
+                      millinits are real millinits. Not with --brightness-gamma.
   --brightness-min DBV  (needs --native-brightness) the bottom panel level,
                       instead of 0x280. At least 0x0001 (0 = off). Fix v3.6
                       uses 0x0005: the panel is no dimmer below it (E35).
@@ -147,6 +156,27 @@ Experiments (D-PHY settings where r04 differs from the Linux driver):
                       test built in beside the reads, dormant: DPCD 0x3BD
                       chooses what the asleep hook runs (0 reads, 1 DSC,
                       2 scaler; 0 at power-up). In Fix v3.6.
+  --own-edid          the bridge serves its own EDID, as Valve's OLED Deck does
+                      (Galileo copies one from its firmware to page 0x03): after
+                      the EC has pushed r04's EDID and its panel table, and
+                      before it releases HPD, video_init's table load (0x2078)
+                      is redirected to copy R04_EDID (with --edid-name's
+                      monitor name) over the EC's. Same EDID otherwise, so the
+                      driver, KDE and Gamescope (DSO 5001) see the same display.
+  --edid-name TEXT    with --own-edid: the EDID's monitor name (max 13
+                      characters; r04: "DeckSight"), to prove whose EDID it is.
+  --edid-modes LIST   with --own-edid: the EDID's refresh rates (e.g. 60,85,75,
+                      72,50,48 = E37; the first is preferred), each with exactly
+                      the timings Gamescope/DeckSight-85hz.lua makes and the
+                      pixel clock rounded up to 10 kHz as the lua does, so KDE
+                      and Game Mode run the same modes. Above 80 Hz needs
+                      --advertise-hbr2.
+  --edid-colour measured
+                      with --own-edid: the EDID's colour data (R, G, B, white)
+                      from the Gamescope script's measured set, as Game Mode.
+  --edid-peak NITS    with --own-edid: the EDID's peak brightness (HDR block,
+                      max CLL and max FALL; r04: 496.7). The driver's brightness
+                      maximum follows max FALL (E38: 419 -> the driver's 416).
   --stop-wait N      PHY_STOP_WAIT_TIME (DSI 0xA4 bits 8-15) = N instead of
                       0 (Linux dw-mipi-dsi: 0x20). The DSI set-up (0x0103)
                       builds 0xA4 from the lane count with the other bytes
@@ -171,6 +201,7 @@ Experiments (D-PHY settings where r04 differs from the Linux driver):
 
 import argparse
 import hashlib
+import math
 import os
 import sys
 
@@ -288,6 +319,19 @@ DISPLAY_ON = (GEN_HDR, 0x29 << 8 | 0x05)   # DCS short write 0x29 (set_display_o
 # 2026-12-07: with 69 a brightness jump fades; with 61 (sent live) it is instant.
 WRCTRL_R04 = (GEN_HDR, 0x69 << 16 | 0x53 << 8 | 0x15)
 WRCTRL_NO_DIMMING = (GEN_HDR, 0x61 << 16 | 0x53 << 8 | 0x15)
+# --hbm1 (E38): 53 E0, what AYN's and the Linux drivers send: bits 7-6 = 3 (HBM1 area), BCTL on,
+# dimming off, HBM_EN off. Measured 2026-12-18 (phone app, 10% white box): 53 61 (HBM3 area)
+# tops out at about 380 whatever 51h says; 53 E0 follows the same curve up to 0x0A00 and keeps
+# rising to about 1000 at 0x1000. Full-screen white breaks up into rolling bars from about
+# 0x0BC0-0x0BE0 (a third of the screen is fine at 0x0FFF): the panel's supply can't feed more
+# (ACL/MCL, the ELVSS offset and AYN's VGL changed nothing). So with --hbm1 the top may go up
+# to DBV_HBM1_SAFE, a margin under that edge.
+WRCTRL_HBM1 = (GEN_HDR, 0xE0 << 16 | 0x53 << 8 | 0x15)
+HBM1 = "hbm1"                     # restart_records' dimming value for 53 E0
+DBV_HBM1_SAFE = 0x0B80            # only the option's limit: 2026-12-19 it did give bars on full white
+# E39's top: no bars on any picture. `test auto-limit-check --max`, 85 Hz: 0x0A87 held three 20 s runs
+# after 22 failures in a row above it (the edge drops as the panel is worked); this is 3% less light.
+DBV_E39_TOP = 0x0A6A
 DISPLAY_ON_DELAY_MS = 40          # ~2 frames of video before display-on
 SETTLE_MS, EC_TIMEOUT_MS, POST_EC_MS, COOLDOWN_MS = 250, 1000, 100, 500
 FIFO_TICKS = 20
@@ -631,6 +675,202 @@ def image_name(data):
         at = data.find(NAME_MARK, at + 1)
     return None
 INIT_CALL, INIT_TARGET = 0x200A, 0x3C99   # video_init, before it waits for the EC (HPD still low)
+# --own-edid: video_init's table load. Before it, video_init has waited for the EC's
+# panel table to finish (0x019E bit 7, written last); the EC wrote the EDID before
+# the table and releases HPD (EC state 09) only after a delay, so the driver can't
+# have read the EDID yet. Galileo copies its EDID to page 0x03 the same way (0x2BDC).
+EDID_CALL = 0x2078                # lcall TABLE_LOAD
+EDID_BUFFER = 0x0300              # page 0x03, SLAVEID_EDIT_BUF: the EDID the bridge serves (256 bytes)
+EDID_NAME_MAX = 13
+# r04's EDID, byte for byte as the r04 BIOS has it (F7A0133_DeckSight_signed_r04.fd, 0xF0A3F and 0x130A3F)
+# and as the driver reads it: DSO 0x5001 "DeckSight", 1080x1920 at 60 Hz (V 8/2/26, 1956
+# lines), CTA block with HDR static metadata (SDR + ST2084, 496.7 nits).
+R04_EDID = bytes.fromhex(
+    "00ffffffffffff00126f01500100000001230104a509107817b974ae503db7230b4f5100000001010101010101010101"
+    "010101010101ee37388c40802470200882005aa00000001e000000fc004465636b53696768740a202020000000000000"
+    "00000000000000000000000000000000000000000000000000000000000001e402030b00e60605016a6a000000000000"
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000002a")
+
+
+def edid_checksum_fix(edid):
+    """Each 128-byte block's last byte makes the block sum to 0 (mod 256)."""
+    out = bytearray(edid)
+    for block in range(0, len(out), 128):
+        out[block + 127] = (-sum(out[block:block + 127])) & 0xFF
+    return bytes(out)
+
+
+def check_edid(edid):
+    """Problems with a 256-byte EDID (empty = fine)."""
+    problems = []
+    if len(edid) != 256:
+        return [f"EDID is {len(edid)} bytes, expected 256"]
+    if edid[:8] != bytes.fromhex("00ffffffffffff00"):
+        problems.append("no EDID header")
+    for block in (0, 128):
+        if sum(edid[block:block + 128]) & 0xFF:
+            problems.append(f"block at {block} has a bad checksum")
+    if edid[8:12] != R04_EDID[8:12]:
+        problems.append("maker/product isn't DSO 0x5001 (the Gamescope script matches it)")
+    return problems
+
+
+# --edid-modes: the timings Gamescope/DeckSight-85hz.lua makes for each rate, so KDE and
+# Game Mode run identical modes. 1080x1920, H 48/32/80 (81-85 Hz: a shorter back porch,
+# the lua's deckSight_h_back_porch), V 3/14/19 = 1956 lines (the panel's PWM frame).
+GAMESCOPE_H_BACK_PORCH = {81: 73, 82: 58, 83: 43, 84: 29, 85: 15}
+EDID_MIN_HZ, EDID_MAX_HZ = 40, 85              # the lua's range (above 85: touch, TOUCH-TIMING-RESULTS.md)
+EDID_MAX_CLOCK_KHZ = 200_000                   # pixel clock rule: under ~200 MHz
+EDID_MAX_LINE_KHZ = 174                        # touch rule: line rate well under ~176 kHz
+EDID_HDR_SLOW_LINK_HZ = 80                     # 81-85 Hz need the 5.4 Gbps link (--advertise-hbr2)
+EDID_MODES_E37 = (60, 85, 75, 72, 50, 48)      # first = preferred (60, as r04: start-up unchanged)
+# Chromaticity (x, y) for R, G, B, white: the "measured" set in Gamescope/DeckSight-85hz.lua
+# (ShadeTechnik, ce54e90), which Game Mode uses. r04's EDID has its own, unmeasured values.
+EDID_COLOUR_MEASURED = ((0.6854, 0.3158), (0.2451, 0.7140), (0.1376, 0.0526), (0.3117, 0.3197))
+
+
+def gamescope_timing(refresh):
+    """(h front porch, sync, back porch, v front porch, sync, back porch) as the lua makes them."""
+    return (48, 32, GAMESCOPE_H_BACK_PORCH.get(refresh, 80), 3, 14, 19)
+
+
+def edid_clock_khz(refresh):
+    """Pixel clock for `refresh`, rounded UP to the EDID's 10 kHz step (the lua rounds the same
+    way, so both make the same mode; up, because Gamescope floors the rate from the clock)."""
+    hfp, hs, hbp, vfp, vs, vbp = gamescope_timing(refresh)
+    pixels = (1080 + hfp + hs + hbp) * (1920 + vfp + vs + vbp) * refresh
+    return -(-pixels // 10_000) * 10
+
+
+def edid_dtd(refresh, size=bytes.fromhex("5aa000"), flags=0x1E):
+    """An 18-byte detailed timing descriptor for `refresh` with Gamescope's timings."""
+    if not isinstance(refresh, int) or not EDID_MIN_HZ <= refresh <= EDID_MAX_HZ:
+        raise PatchError(f"EDID mode {refresh!r}: must be a whole {EDID_MIN_HZ}-{EDID_MAX_HZ} Hz")
+    hfp, hs, hbp, vfp, vs, vbp = gamescope_timing(refresh)
+    ha, va, hb, vb = 1080, 1920, hfp + hs + hbp, vfp + vs + vbp
+    clock = edid_clock_khz(refresh)
+    if clock >= EDID_MAX_CLOCK_KHZ or clock / (ha + hb) >= EDID_MAX_LINE_KHZ:
+        raise PatchError(f"EDID mode {refresh} Hz: pixel clock or line rate too high")
+    return bytes([
+        (clock // 10) & 0xFF, (clock // 10) >> 8,
+        ha & 0xFF, hb & 0xFF, (ha >> 8) << 4 | hb >> 8,
+        va & 0xFF, vb & 0xFF, (va >> 8) << 4 | vb >> 8,
+        hfp & 0xFF, hs & 0xFF, (vfp & 0xF) << 4 | vs & 0xF,
+        (hfp >> 8) << 6 | (hs >> 8) << 4 | (vfp >> 4) << 2 | vs >> 4,
+    ]) + size + b"\0\0" + bytes([flags])
+
+
+def edid_chromaticity(colour):
+    """EDID bytes 25-34 for ((rx, ry), (gx, gy), (bx, by), (wx, wy)): 10-bit fractions of 1024."""
+    values = [round(v * 1024) for xy in colour for v in xy]
+    if len(values) != 8 or not all(0 <= v <= 1023 for v in values):
+        raise PatchError("EDID colour: four (x, y) pairs between 0 and 1")
+    low = [v & 3 for v in values]
+    return bytes([low[0] << 6 | low[1] << 4 | low[2] << 2 | low[3],
+                  low[4] << 6 | low[5] << 4 | low[6] << 2 | low[7]] + [v >> 2 for v in values])
+
+
+# --edid-peak: the CTA HDR static metadata block's luminance bytes code nits as 50 * 2 ** (code / 32).
+# amdgpu takes its brightness maximum from max FALL with a table of 50 * 2 ** (r / 32), rounded
+# (amdgpu_dm.c, pre_computed_values): r04's 106 -> 8 * 62 = 496 nits = max_brightness 496000.
+EDID_HDR_BLOCK = 132              # r04: CTA block's first data block, e6 06 (HDR static metadata)
+AMDGPU_LUMINANCE = (50, 51, 52, 53, 55, 56, 57, 58, 59, 61, 62, 63, 65, 66, 68, 69,
+                    71, 72, 74, 75, 77, 79, 81, 82, 84, 86, 88, 90, 92, 94, 96, 98)
+EDID_PEAK_E38 = 520               # E38 (53 E0, top 0x0B80, about 600 nits): the most the table can index
+                                  # (1024 entries of 512 millinits = 524); the driver's range is stretched
+EDID_PEAK_E39 = 488               # E39 (top 0x0A6A, about 484 nits): the nearest maximum amdgpu can have
+
+
+def edid_peak_code(nits):
+    """The HDR block's luminance byte nearest to `nits` (50-2000)."""
+    if not 50 <= nits <= 2000:
+        raise PatchError("--edid-peak must be 50-2000 nits")
+    return round(32 * math.log2(nits / 50))
+
+
+def driver_max_nits(code):
+    """The brightness maximum amdgpu computes from max FALL = code (its sysfs max is this x 1000)."""
+    return (1 << (code >> 5)) * AMDGPU_LUMINANCE[code % 32]
+
+
+def make_edid(name=None, modes=None, colour=None, peak=None):
+    """R04_EDID with another monitor name (descriptor 0xFC), Gamescope-timed modes and/or other
+    colour data, checksums fixed. With modes: the first is preferred, the DTDs come first (EDID 1.4:
+    base block slots 1-3, the name moves to slot 4, then the CTA block's DTD area) and the
+    "continuous frequencies" flag is cleared (there's no range descriptor: only these modes).
+    With colour: the "default is sRGB" flag is cleared, as the spec asks when it isn't sRGB.
+    With peak (nits): max CLL and max FALL in the HDR block. Both, because the driver takes
+    its brightness maximum from max FALL (full white is dimmer, but that would cap the slider)."""
+    edid = bytearray(R04_EDID)
+    if peak is not None:
+        hdr = EDID_HDR_BLOCK
+        if edid[hdr] != 0xE6 or edid[hdr + 1] != 0x06:
+            raise PatchError("R04_EDID's HDR static metadata block isn't where expected")
+        edid[hdr + 4] = edid[hdr + 5] = edid_peak_code(peak)    # max CLL, max FALL (min stays 0)
+    if name is not None:
+        if not 1 <= len(name) <= EDID_NAME_MAX or not all(0x20 <= ord(c) < 0x7F for c in name):
+            raise PatchError(f"--edid-name must be 1-{EDID_NAME_MAX} printable ASCII characters")
+        for off in (54, 72, 90, 108):
+            if edid[off:off + 3] == b"\0\0\0" and edid[off + 3] == 0xFC:
+                text = name.encode() + (b"\n" + b" " * (EDID_NAME_MAX - len(name) - 1) if len(name) < EDID_NAME_MAX else b"")
+                edid[off + 5:off + 18] = text
+                break
+        else:
+            raise PatchError("R04_EDID has no monitor name descriptor")
+    if colour is not None:
+        edid[25:35] = edid_chromaticity(colour)
+        edid[24] &= ~0x04 & 0xFF                        # feature byte: default colour space isn't sRGB
+    if modes is not None:
+        modes = list(modes)
+        if not modes or len(set(modes)) != len(modes):
+            raise PatchError("--edid-modes: one or more rates, each once")
+        dtds = [edid_dtd(hz) for hz in modes]
+        name_descriptor = bytes(edid[72:90])            # r04: slot 2
+        cta = 128 + edid[130]                           # CTA block: where its DTDs start (after the HDR block)
+        slots = [54, 72, 90] + list(range(cta, 255 - 17, 18))
+        if len(dtds) > len(slots):
+            raise PatchError(f"--edid-modes: at most {len(slots)} modes fit")
+        edid[54:126] = bytes(72)
+        for off, dtd in zip(slots, dtds):
+            edid[off:off + 18] = dtd
+        if len(dtds) < 3:                               # no gaps between DTDs and descriptors
+            edid[54 + 18 * len(dtds):126] = name_descriptor + bytes(18 * (3 - len(dtds)))
+        else:
+            edid[108:126] = name_descriptor
+        edid[24] &= ~0x01 & 0xFF                        # feature byte: not continuous (no range limits)
+    edid = edid_checksum_fix(edid)
+    problems = check_edid(edid)
+    if problems:
+        raise PatchError("EDID: " + "; ".join(problems))
+    return edid
+
+
+def patch_own_edid(image, edid):
+    """Copy `edid` into the EDID buffer at video_init's table load, then load the table."""
+    problems = check_edid(edid)
+    if problems:
+        raise PatchError("EDID: " + "; ".join(problems))
+    data = image.place("edid_data: db " + ", ".join(f"{b:#04x}" for b in edid),
+                       "own EDID: the 256 bytes the bridge serves (page-aligned)", align=256)
+    page = data["edid_data"] >> 8
+    labels = image.place(f"""
+    edid_hook:  mov   dptr, #{EDID_BUFFER:#06x}     ; DPL = index, A and DPTR only (the table load sets both)
+    edid_loop:  mov   dph, #{page:#04x}
+                clr   a
+                movc  a, @a+dptr                    ; edid_data[DPL]
+                mov   dph, #{EDID_BUFFER >> 8:#04x}
+                movx  @dptr, a                      ; page 0x03 [DPL]
+                inc   dptr
+                mov   a, dpl
+                jnz   edid_loop
+                ljmp  {TABLE_LOAD:#06x}
+""", "own EDID: copy it over the EC's, then the stock table load")
+    _redirect(image, EDID_CALL, TABLE_LOAD, labels["edid_hook"], 0x12,
+              "video_init table load -> serve our own EDID first (after the EC's push, before HPD)")
+    return {**data, **labels}
+
 DBV_MIN, DBV_MAX = 0x280, 0x900   # decksight-brightnessctrl's range: the default top level
 # --brightness-max (Fix v3.6): a higher top level. E32-E34 measured the panel flat from 0x0A00 up
 # (the module's calibrated HBM3 band), so 0x0A00 is the most that does anything. About 360 nits full
@@ -647,6 +887,42 @@ DBV_PANEL_FLOOR = 0x0001          # 0 turns the panel off
 RAW_MARK = 0x5A
 MAX_NITS = 496                    # what the driver computes from the r04 EDID (max FALL 106)
 KWIN_ZERO_LIGHT = 0.04            # KWin 6.7.3: light at slider 0, relative to full
+# --brightness-measured (E38): the panel's light (nits, small white square) at Fix v3.6's levels,
+# measured 2026-12-18 with `decksight.py light-meter` (iPhone RAW photos against a Pixel Tablet taken
+# as 500 nits: about +-10% absolute, the ratios between levels better). The panel stops getting dimmer
+# at about 0.9 nits (0x0005-0x002A); 0x000A's reading (0.81) is left out so the curve only rises.
+MEASURED = "measured"             # brightness_table's gamma for this table
+MEASURED_LIGHT = ((0x0005, 0.86), (0x0015, 0.96), (0x002A, 0.98), (0x0051, 1.38), (0x00A0, 1.87),
+                  (0x013F, 3.97), (0x027C, 16.81), (0x04F6, 64.70), (0x09E8, 419.37),
+                  # E38 (53 E0) above the old cap: PROVISIONAL, from the phone app's 10% box readings
+                  # (2026-12-18: 0x0A00 370, 0x0B00 500, 0x0C00 580), scaled by 419/370 to match the camera
+                  # at the old top (the phone and the camera agree on the shape, not the level). Below 0x0A00
+                  # E0 follows the same curve as 61. To be replaced by a camera run on E38.
+                  (0x0B00, 566.0), (0x0C00, 656.0))
+
+
+def measured_light(level, light=MEASURED_LIGHT):
+    """The measured light (nits) at a panel level: the inverse of measured_level."""
+    if level <= light[0][0]:
+        return light[0][1]
+    for (l0, n0), (l1, n1) in zip(light, light[1:]):
+        if level <= l1:
+            t = (math.log(level) - math.log(l0)) / (math.log(l1) - math.log(l0))
+            return math.exp(math.log(n0) + t * (math.log(n1) - math.log(n0)))
+    return light[-1][1]
+
+
+def measured_level(nits, light=MEASURED_LIGHT):
+    """The panel level that gives `nits`: straight lines between the measured points on log-log
+    scales (the light follows a power of the level in between). The first level below the
+    floor, the last above the top."""
+    if nits <= light[0][1]:
+        return light[0][0]
+    for (l0, n0), (l1, n1) in zip(light, light[1:]):
+        if nits <= n1:
+            t = (math.log(nits) - math.log(n0)) / (math.log(n1) - math.log(n0))
+            return round(math.exp(math.log(l0) + t * (math.log(l1) - math.log(l0))))
+    return light[-1][0]
 BL_TABLE_ENTRIES = 1024           # one per 512 millinits (covers 0-524 nits)
 # --brightness-test-levels: the table entries above MAX_NITS (the driver never asks
 # for them: its maximum is 496 nits) send these levels instead of DBV_MAX. Only a
@@ -773,10 +1049,10 @@ def restart_records(fast=False, brightness=False, dimming=True):
     mode, the lit panel shows its internal memory (static) until video
     arrives. DCS in video mode works on the Deck (brightness uses it)."""
     records = proven_records()
-    if not dimming:               # --no-panel-dimming: 53 61, brightness changes take effect at once
-        if records.count(WRCTRL_R04) != 1:
+    if not dimming or dimming == HBM1:   # --no-panel-dimming: 53 61, brightness changes take effect at
+        if records.count(WRCTRL_R04) != 1:   # once; --hbm1: 53 E0 (dimming off too, HBM1 area)
             raise PatchError("expected exactly one 53 69 in the proven sequence")
-        records[records.index(WRCTRL_R04)] = WRCTRL_NO_DIMMING
+        records[records.index(WRCTRL_R04)] = WRCTRL_HBM1 if dimming == HBM1 else WRCTRL_NO_DIMMING
     if records.count(DISPLAY_ON) != 1:
         raise PatchError("expected exactly one display-on in the proven sequence")
     records.remove(DISPLAY_ON)
@@ -815,9 +1091,15 @@ def brightness_table(gamma=None, test_levels=False, top=DBV_MAX, bottom=DBV_MIN)
     gamma G: assumes the panel's light follows level ** G (NOT measured) and
     makes it follow what KWin's EDR assumes, (0.04 + b) / 1.04 of full light at
     slider position b. Then KWin's dimming cancels the rise in panel light and
-    normal white stays steady. Valve's bridge uses the same kind of curve (2.2)."""
-    if not DBV_MAX <= top <= DBV_PANEL_CAP:
-        raise PatchError(f"--brightness-max must be {DBV_MAX:#06x}-{DBV_PANEL_CAP:#06x}")
+    normal white stays steady. Valve's bridge uses the same kind of curve (2.2).
+    gamma MEASURED (E38): each entry sends the level whose measured light is the
+    entry's millinits (its middle), so the driver's millinits are real ones;
+    kept within bottom..top. gamma (MEASURED, N): the driver's maximum is N
+    nits and its range is stretched to the light at `top`, still a straight
+    line (for a top brighter than the table's 524 nits)."""
+    if not DBV_MAX <= top <= DBV_HBM1_SAFE:
+        raise PatchError(f"--brightness-max must be {DBV_MAX:#06x}-{DBV_PANEL_CAP:#06x} "
+                         f"(up to {DBV_HBM1_SAFE:#06x} with --hbm1)")
     if not DBV_PANEL_FLOOR <= bottom <= DBV_MIN:
         raise PatchError(f"--brightness-min must be {DBV_PANEL_FLOOR:#06x}-{DBV_MIN:#06x}")
     low, high = 1000, MAX_NITS * 1000
@@ -826,7 +1108,12 @@ def brightness_table(gamma=None, test_levels=False, top=DBV_MAX, bottom=DBV_MIN)
         # highest level this entry stands for, so full brightness reaches DBV_MAX
         level = min(max(i * 512 + 511, low), high)
         fraction = (level - low) / (high - low)
-        if gamma is None:
+        if gamma == MEASURED or (isinstance(gamma, tuple) and gamma[0] == MEASURED):
+            # (MEASURED, driver maximum in nits): the driver's range maps onto 0..the light at `top`, a
+            # straight line (E38: the top gives more light than the table's 524 nits can name)
+            scale = measured_light(top) / gamma[1] if isinstance(gamma, tuple) else 1.0
+            table.append(min(top, max(bottom, measured_level((i * 512 + 256) / 1000 * scale))))
+        elif gamma is None:
             table.append(bottom + round(fraction * (top - bottom)))
         else:
             light = (KWIN_ZERO_LIGHT + fraction) / (1 + KWIN_ZERO_LIGHT)
@@ -3161,7 +3448,9 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
           valve_only=False, bridge_start=False, advertise_hbr2=False, panel_probe=False,
           panel_scaler=False, panel_dsc=False, panel_reads=False, panel_dimming=True, name=None,
           panel_writes=False, panel_osc=None, brightness_test_levels=False, panel_diag=False,
-          brightness_max=None, brightness_raw=False, panel_tests=False, brightness_min=None) -> Image:
+          brightness_max=None, brightness_raw=False, panel_tests=False, brightness_min=None,
+          own_edid=False, edid_name=None, edid_modes=None, edid_colour=None,
+          brightness_measured=False, edid_peak=None, hbm1=False) -> Image:
     if panel_scaler and panel_dsc:
         raise PatchError("--panel-dsc replaces --panel-scaler's test: use one")
     if panel_reads and (panel_scaler or panel_dsc):
@@ -3210,11 +3499,30 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
         raise PatchError("--brightness-raw needs --native-brightness")
     if brightness_min is not None and not native_brightness:
         raise PatchError("--brightness-min needs --native-brightness")
+    if hbm1:
+        if panel_dimming:
+            raise PatchError("--hbm1 replaces the wake's 53 69/61: it needs --no-panel-dimming (53 E0 has dimming off)")
+        if not native_brightness:
+            raise PatchError("--hbm1 needs --native-brightness")
+    if brightness_max is not None and brightness_max > DBV_PANEL_CAP and not hbm1:
+        raise PatchError(f"--brightness-max above {DBV_PANEL_CAP:#06x} needs --hbm1 (53 61 caps the panel there)")
     if brightness_max is not None or brightness_min is not None:
         brightness_table(top=DBV_MAX if brightness_max is None else brightness_max,
                          bottom=DBV_MIN if brightness_min is None else brightness_min)   # checks the ranges
     if brightness_gamma is not None and not 1.0 <= brightness_gamma <= 3.0:
         raise PatchError("--brightness-gamma must be 1.0-3.0")
+    if brightness_measured:
+        if not native_brightness:
+            raise PatchError("--brightness-measured needs --native-brightness")
+        if brightness_gamma is not None:
+            raise PatchError("--brightness-measured replaces --brightness-gamma: use one")
+        brightness_gamma = MEASURED
+        if edid_peak is not None:     # the driver's maximum follows the EDID's peak
+            peak = driver_max_nits(edid_peak_code(edid_peak))
+            if peak * 1000 >= BL_TABLE_ENTRIES * 512:
+                raise PatchError(f"--edid-peak {edid_peak:g} gives the driver {peak} nits: the table covers "
+                                 f"{BL_TABLE_ENTRIES * 512 // 1000}")
+            brightness_gamma = (MEASURED, peak)
     if follow_panel_enable and not advertise_oled:
         raise PatchError("--follow-panel-enable needs --advertise-oled (the driver must send the signal)")
     if native_brightness and not panel_restart:
@@ -3236,6 +3544,16 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
         name_bytes(name)          # checked before anything is built
         if not native_brightness:
             raise PatchError("--name is served from the brightness start-up: needs --native-brightness")
+    if edid_name is not None and not own_edid:
+        raise PatchError("--edid-name needs --own-edid")
+    if (edid_modes is not None or edid_colour is not None or edid_peak is not None) and not own_edid:
+        raise PatchError("--edid-modes, --edid-colour and --edid-peak need --own-edid")
+    if edid_modes is not None and max(edid_modes, default=0) > EDID_HDR_SLOW_LINK_HZ and not advertise_hbr2:
+        raise PatchError(f"--edid-modes above {EDID_HDR_SLOW_LINK_HZ} Hz need the 5.4 Gbps link (--advertise-hbr2)")
+    if edid_colour not in (None, "measured"):
+        raise PatchError("--edid-colour must be 'measured'")
+    edid = (make_edid(edid_name, edid_modes, EDID_COLOUR_MEASURED if edid_colour else None, edid_peak)
+            if own_edid else None)                          # checked before anything is built
     check_base(base, allow_other_base)
     image = Image(base)
     if version_build is not None:
@@ -3247,7 +3565,7 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
                                              wake_after_sleep, linux, valve_wake, valve_only,
                                              bridge_start, advertise_hbr2, panel_probe,
                                              panel_scaler, panel_dsc, panel_reads,
-                                             dimming=panel_dimming, writes=panel_writes,
+                                             dimming=HBM1 if hbm1 else panel_dimming, writes=panel_writes,
                                              osc=panel_osc,
                                              test_levels=brightness_test_levels,
                                              diag=panel_diag,
@@ -3271,6 +3589,8 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
         if restart_labels is None:
             raise PatchError("--clean-reset needs --panel-restart (it uses the tick wait)")
         patch_clean_reset(image, restart_labels["wait_tick"])
+    if edid is not None:
+        patch_own_edid(image, edid)
     image.finish()
     return image
 
@@ -3360,11 +3680,31 @@ def main(argv=None):
     parser.add_argument("--brightness-min", type=lambda t: int(t, 0), metavar="DBV",
                         help=f"bottom panel level instead of {DBV_MIN:#06x} (at least {DBV_PANEL_FLOOR:#06x}; "
                              "Fix v3.6 uses 0x0005, where the panel stops getting dimmer)")
+    parser.add_argument("--hbm1", action="store_true",
+                        help=f"E38: every start-up and wake sends 53 E0 (HBM1 area, as AYN/Linux) instead of 53 61, "
+                             f"so the panel gets brighter above 0x0A00; --brightness-max up to {DBV_HBM1_SAFE:#06x}")
+    parser.add_argument("--brightness-measured", action="store_true",
+                        help="E38: the table sends the level that gives the asked-for light (camera-measured), "
+                             "so the driver's millinits are real")
     parser.add_argument("--brightness-raw", action="store_true",
                         help=f"test (E35): DPCD 0x320 = 0x{RAW_MARK:02X}00hhll sends panel level hhll as-is "
                              "(test brightness-search)")
     parser.add_argument("--brightness-test-levels", action="store_true",
                         help="test: levels above 0x0900 for DPCD 0x320 values over 496 nits (test brightness-power)")
+    parser.add_argument("--own-edid", action="store_true",
+                        help="the bridge serves its own EDID (r04's, see --edid-name) instead of the one the "
+                             "EC pushes from the BIOS")
+    parser.add_argument("--edid-name", metavar="TEXT",
+                        help=f"with --own-edid: the EDID's monitor name (max {EDID_NAME_MAX} characters)")
+    parser.add_argument("--edid-modes", metavar="HZ,HZ,...",
+                        type=lambda t: [int(hz) for hz in t.split(",")],
+                        help="with --own-edid: the EDID's modes, with Gamescope's timings (first = preferred; "
+                             "E37: " + ",".join(map(str, EDID_MODES_E37)) + ")")
+    parser.add_argument("--edid-colour", choices=("measured",),
+                        help="with --own-edid: the EDID's colour data from the Gamescope script's measured set")
+    parser.add_argument("--edid-peak", type=float, metavar="NITS",
+                        help=f"with --own-edid: the EDID's peak brightness (r04: 496.7; E38: {EDID_PEAK_E38}); "
+                             "the driver's brightness maximum follows it")
     parser.add_argument("--stop-wait", type=lambda t: int(t, 0), help="experiment: PHY_STOP_WAIT_TIME")
     parser.add_argument("--clock-noncontinuous", action="store_true", help="experiment: LPCLK_CTRL = 3")
     parser.add_argument("--burst", action="store_true", help="experiment: DSI burst video mode")
@@ -3392,7 +3732,11 @@ def main(argv=None):
                       brightness_test_levels=args.brightness_test_levels,
                       panel_osc=args.panel_osc, panel_diag=args.panel_diag,
                       brightness_max=args.brightness_max, brightness_raw=args.brightness_raw,
-                      panel_tests=args.panel_tests, brightness_min=args.brightness_min)
+                      panel_tests=args.panel_tests, brightness_min=args.brightness_min,
+                      own_edid=args.own_edid, edid_name=args.edid_name,
+                      edid_modes=args.edid_modes, edid_colour=args.edid_colour,
+                      brightness_measured=args.brightness_measured, edid_peak=args.edid_peak,
+                      hbm1=args.hbm1)
     except PatchError as error:
         sys.exit(f"error: {error}")
     data = bytes(image.data)

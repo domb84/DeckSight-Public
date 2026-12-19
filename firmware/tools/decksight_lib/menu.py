@@ -61,7 +61,10 @@ class Backlight:
         return int(open(self.path + "brightness").read())
 
     def set_fraction(self, fraction):
-        value = max(1, min(self.maximum, round(self.maximum * fraction)))
+        return self.set_value(round(self.maximum * fraction))
+
+    def set_value(self, value):
+        value = max(1, min(self.maximum, value))
         with open(self.path + "brightness", "w") as f:
             f.write(str(value))
         return value
@@ -463,6 +466,10 @@ def menu_columns():
             Item("power", "Battery power per level", "2 min",
                  "Measures the Deck's battery draw on white at five brightness levels. Unplug the charger first.",
                  make=lambda app: PowerTest(app)),
+            Item("light", "Measure brightness", "5 min",
+                 "Real nits at 10 brightness levels: 14 RAW phone photos of the Deck next to a Pixel Tablet "
+                 "(about 500 nits). The light-meter command reads the photos afterwards.",
+                 make=lambda app: LightMeterTest(app)),
         ]),
         ("TOUCH", [
             Item("touch", "Touch log", "until B",
@@ -758,6 +765,42 @@ class Test(Screen):
 
     def leave(self):
         self.hw.restore()
+
+
+def kde_display_settings():
+    """`kscreen-doctor -o` (KDE's display settings), or None outside KDE / if it fails."""
+    import subprocess
+    try:
+        out = subprocess.run(["kscreen-doctor", "-o"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return re.sub(r"\x1b\[[0-9;]*m", "", out)
+
+
+def kde_display_problems(text):
+    """What in KDE's settings for the built-in screen (eDP) would change the brightness or white."""
+    if not text:
+        return []
+    block = re.search(r"Output: \d+ eDP\S*(.*?)(?=\nOutput: |\Z)", text, re.S)
+    if not block:
+        return []
+    block, problems = block.group(1), []
+    if re.search(r"Automatic brightness: supported, enabled", block):
+        problems.append("turn off Automatic brightness.")
+    m = re.search(r"Allow EDR: (\w+)", block)
+    if m and m.group(1) not in ("never", "unsupported"):
+        problems.append(f"set Allow EDR to Never (it's {m.group(1)}).")
+    m = re.search(r"Color profile source: (\w+)", block)
+    if m and m.group(1) != "sRGB":
+        problems.append(f"set Color profile to None (it's {'Built-in' if m.group(1) == 'EDID' else m.group(1)}; "
+                        "or: kscreen-doctor output.eDP-1.colorProfileSource.sRGB).")
+    m = re.search(r"HDR: enabled", block)
+    if m:
+        problems.append("turn off HDR.")
+    m = re.search(r"dimming to (\d+)%", block)
+    if m and m.group(1) != "100":
+        problems.append(f"KDE is dimming the screen to {m.group(1)}% (move the mouse or touch to stop it).")
+    return problems
 
 
 def save_result(key, lines):
@@ -1742,7 +1785,150 @@ class VideoWait(Screen):
         p.text(40, 400, "If you can see this: Y brings the video back, B stops the test.", 22, MUTED)
 
 
-TEST_CLASSES = (WakeTest, RefreshTest, AdaptiveTest, BarsTest, HdrVideoTest, StepsTest, PowerTest, TouchTest)
+class LightMeterTest(Test):
+    """Shows a white square (and full white) at fixed brightness levels for RAW photos; the
+    photos are read by `decksight.py light-meter` (decksight_lib/light_meter.py)."""
+    key, section, title = "light", "BRIGHTNESS", "Measure brightness (camera)"
+    intro = ("Measures the real nits at 10 brightness levels with a phone camera, against a Pixel Tablet "
+             "(about 500 nits) in the same photo. 14 RAW photos; the light-meter command reads them afterwards.")
+    steps = ("Dark room. Deck and tablet flat, side by side; nothing reflected in either screen.",
+             "Tablet: a plain white picture, full screen, slider all the way up, auto-brightness off.",
+             "iPhone Camera: RAW on; Live Photo, night mode and flash off; 1x lens. On a stand, both screens "
+             "in the photo. Plain photos: no lock, no exposure changes.",
+             "A after each photo; X goes back if a photo failed (delete it). Don't move anything.")
+    keys = (("A", "Next shot (after the photo)"), ("X", "Back one shot"), ("Y", "Finish after set 1"),
+            ("B", "Stop"))
+    duration = "5 min"
+    where = "Game Mode or Desktop Mode. Then copy the photos to the Deck and run the light-meter command."
+    uses_backlight = True
+    SQUARE = 300                     # design units: 450 x 450 pixels on the panel, about 10% of the screen
+
+    def __init__(self, app):
+        super().__init__(app)
+        from . import light_meter
+        self.lm = light_meter
+        self.shots = light_meter.plan()
+        self.index, self.phase, self.sets_done = 0, "setup", 0
+
+    def check(self):
+        problem = super().check()
+        if problem:
+            return problem
+        if self.app.session == "Game Mode":
+            if self.app.adaptive_setting() is True:
+                return ("Adaptive Brightness is on: it would change the brightness between photos. "
+                        "Turn it off (Steam › Settings › Display), then start again.")
+            return None
+        problems = kde_display_problems(self.app.display_settings())
+        if problems:
+            return ("KDE would change the brightness or the white. In System Settings › Display & Monitor, "
+                    "for the built-in screen: " + " ".join(problems) + " Then start again.")
+        return None
+
+    def start(self):
+        super().start()
+        self.set_value(self.lm.driver_value(1.0))
+        self.note("setup: top level, white square")
+
+    @property
+    def shot(self):
+        return self.shots[self.index]
+
+    def set_value(self, value):
+        self.wanted = self.hw.backlight.set_value(value)
+        self.next_check = self.app.clock() + 1.0
+        return self.wanted
+
+    def show(self):
+        shot = self.shot
+        self.phase = "shot"
+        self.set_value(shot.value)
+        self.note(f"photo {shot.number}: set {shot.set}, {shot.label()}, sysfs {shot.value}, "
+                  f"panel level {shot.level:#06x}")
+
+    def on_button(self, b):
+        if b == "B":
+            self.done("stopped with B")
+        elif self.phase == "setup" and b == "A":
+            self.show()
+        elif self.phase == "set" and b == "A":
+            self.show()
+        elif self.phase == "set" and b == "Y" and self.shot.set == len(self.lm.SETS):
+            self.done(None)
+        elif self.phase == "shot" and b == "A":
+            self.sets_done = max(self.sets_done, self.shot.set)
+            if self.index + 1 >= len(self.shots):
+                self.done(None)
+                return
+            self.index += 1
+            if self.shot.set != self.shots[self.index - 1].set:
+                self.phase = "set"
+                self.note(f"set {self.shot.set} instructions")
+            else:
+                self.show()
+        elif self.phase == "shot" and b == "X" and self.index > 0:
+            self.index -= 1
+            self.show()
+
+    def done(self, stopped):
+        shown = self.index + (1 if self.phase == "shot" and stopped is None else 0)
+        sets = self.sets_done
+        complete = stopped is None and len(self.lm.plan(sets)) == shown
+        if complete:
+            headline = f"Done: {shown} photos ({sets} set{'s' if sets > 1 else ''})"
+        else:
+            headline = f"Stopped after {shown} of {len(self.shots)} shots"
+        summary = [f"shots shown: {shown}, sets: {sets}",
+                   f"photos to read: {shown}" if complete else
+                   "incomplete: run the test again for a full set of photos",
+                   "", "Next: copy the DNGs to the Deck (same order), then in Konsole:",
+                   "  python3 firmware/tools/decksight.py light-meter PHOTO...",
+                   f"  (the tablet at full counts as {self.lm.REFERENCE_NITS} nits; --reference-nits to change)"]
+        if stopped:
+            summary.insert(0, stopped)
+        self.finish(headline, summary)
+
+    def draw(self, p):
+        if self.phase == "set":
+            p.fill_screen(BG)
+            p.design()
+            p.crumbs([self.section, self.title, f"Set {self.shot.set} of {len(self.lm.SETS)}"])
+            slider = self.lm.SETS[self.shot.set - 1][0]
+            p.text(40, 110, f"Set {self.shot.set} of {len(self.lm.SETS)}: tablet slider {slider}",
+                   30, TEXT, bold=True)
+            body = (f"On the tablet, move the brightness slider {slider}, close the panel so the screen is all "
+                    "white again, and don't move the tablet. Its exact brightness doesn't matter: the first "
+                    "shots repeat levels from set 1, and they measure it. Then press A.")
+            if self.shot.set == len(self.lm.SETS):
+                body += " This set is for the dim levels; Y skips it and finishes."
+            p.text(40, 170, body, 18, SUB, width=1100)
+            items = [("A", f"Start set {self.shot.set}")]
+            if self.shot.set == len(self.lm.SETS):
+                items.append(("Y", "Skip it and finish"))
+            p.footer(items + [("B", "Stop")])
+            return
+        shot = self.shot if self.phase == "shot" else None
+        full = shot is not None and shot.patch == "full"
+        p.fill_screen((1, 1, 1) if full else (0, 0, 0))
+        p.design()
+        if not full:
+            half = self.SQUARE / 2
+            p.rect(DESIGN_W / 2 - half, DESIGN_H / 2 - half, self.SQUARE, self.SQUARE, (1, 1, 1))
+        dim = "#8C8C8C" if full else "#404040"
+        if shot is None:
+            p.text(24, 18, "SETUP · top brightness", 13, dim, mono=True)
+            p.overlay(["Set up: the tablet (all white, slider all the way up) next to the Deck,",
+                       ("both screens in the iPhone's picture. A starts photo 1.", 13)],
+                      (("A", "Start"), ("B", "Stop")), dark=True)
+            return
+        p.text(24, 18, f"PHOTO {shot.number} OF {len(self.shots)} · SET {shot.set} · {shot.label().upper()}",
+               13, dim, mono=True)
+        p.text(24, 38, f"panel level {shot.level:#06x} · brightness {shot.value}", 11, dim, mono=True)
+        p.text(24, DESIGN_H - 30, "A next · X back · B stop", 11, dim, mono=True)
+        self.override_banner(p)
+
+
+TEST_CLASSES = (WakeTest, RefreshTest, AdaptiveTest, BarsTest, HdrVideoTest, StepsTest, PowerTest, LightMeterTest, TouchTest)
 
 
 # --- the app ---------------------------------------------------------------------
@@ -1763,6 +1949,7 @@ class App:
         self.drain_input = lambda: None       # the window sets this: drop presses meant for a child window
         self.window_active = lambda: False    # the window sets this: is the menu the window in front?
         self.adaptive_setting = steam_adaptive_setting   # Steam's Adaptive Brightness switch (True/False/None)
+        self.display_settings = kde_display_settings     # KDE's display settings (Desktop Mode), or None
 
     @property
     def top(self):
@@ -1909,7 +2096,10 @@ class FakeBacklight:
         return self.value
 
     def set_fraction(self, f):
-        self.value = max(1, round(self.maximum * f))
+        return self.set_value(round(self.maximum * f))
+
+    def set_value(self, value):
+        self.value = max(1, min(self.maximum, value))
         return self.value
 
     def restore(self):
@@ -1990,6 +2180,13 @@ def snapshot(folder, w=1920, h=1080):
     power = PowerTest(app)
     power.index, power.level_start, power.samples = 2, now[0], [7.1]
     shots.append(("power-running", power))
+    light = LightMeterTest(app)
+    light.start()
+    shots.append(("light-setup", light))
+    for name, index, phase in (("light-square", 3, "shot"), ("light-full", 5, "shot"), ("light-set", 6, "set")):
+        screen = LightMeterTest(app)
+        screen.index, screen.phase = index, phase
+        shots.append((name, screen))
     wake = WakeTest(app)
     wake.start()
     wake.waiting, wake.asleep = True, 4
