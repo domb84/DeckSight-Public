@@ -87,6 +87,19 @@ class Tests(unittest.TestCase):
         bridge.read8 = lambda page, register: 0x0A if (page, register) == (0x10, 0x01) else read8(page, register)
         self.assertFalse(tool.status(bridge, bridge, quiet))
 
+    def test_sleep_counters(self):
+        self.assertEqual(0x1000 + tool.SLEEPS, ocm_patch.SLEEP_COUNT)
+        self.assertEqual(0x1000 + tool.SLEEPS + 1, ocm_patch.SLEEP_RESULT)
+        for count, result, text in ((0, 0, "0 sent since the bridge powered up; last try 0x00 = none tried yet"),
+                                    (3, 1, "3 sent since the bridge powered up; last try 0x01 = sent"),
+                                    (2, 0x83, "last try 0x83 = skipped: no stable video")):
+            with self.subTest(result=result):
+                bridge, lines = self.fix33(), []
+                bridge.mem[0x330], bridge.mem[0x331] = count, result
+                self.assertTrue(tool.status(bridge, bridge, lines.append))
+                self.assertIn(text, "\n".join(lines))
+        self.assertEqual(set(tool.SLEEP_RESULTS) - {0, 1}, {0x81, 0x82, 0x83, 0x84, 0x85})
+
     def test_status_on_stock_only_names_it(self):
         bridge, lines = Bridge(0x04), []
         self.assertTrue(tool.status(bridge, bridge, lines.append))

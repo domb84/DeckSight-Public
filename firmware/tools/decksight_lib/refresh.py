@@ -40,6 +40,7 @@ import argparse
 import ctypes
 import datetime
 import fcntl
+import glob
 import json
 import math
 import mmap
@@ -721,6 +722,34 @@ class Inputs:
         self.mc = mc
         self.fds = mc.open_inputs()
         self.last = {}
+        self.nodes, self.next_look = self._nodes(), 0.0
+
+    @staticmethod
+    def _nodes():
+        """The input devices there are now. A device that comes back has a new inode, even under its old name."""
+        out = set()
+        for path in glob.glob("/dev/input/event*"):
+            try:
+                out.add((path, os.stat(path).st_ino))
+            except OSError:
+                pass
+        return out
+
+    def _look_again(self):
+        """Open keyboards and pads that (re)appeared, e.g. a Bluetooth keyboard that slept. Once a second."""
+        now = time.monotonic()
+        if now < self.next_look:
+            return
+        self.next_look, nodes = now + 1.0, self._nodes()
+        if nodes == self.nodes:
+            return
+        self.nodes, known = nodes, {os.fstat(fd).st_ino for fd in self.fds}
+        for fd, name in self.mc.open_inputs().items():
+            if os.fstat(fd).st_ino in known:
+                os.close(fd)
+            else:
+                self.fds[fd] = name
+                print(f"   input device back: {name}")
 
     def flush(self):
         for fd in list(self.fds):
@@ -755,6 +784,7 @@ class Inputs:
         return labels
 
     def watch(self):
+        self._look_again()
         return list(self.fds) + ([sys.stdin.fileno()] if sys.stdin.isatty() else [])
 
 

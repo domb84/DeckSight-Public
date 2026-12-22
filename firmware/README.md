@@ -1,15 +1,30 @@
-# DeckSight bridge fix (Fix v3.7)
+# DeckSight bridge fix (Fix v3.8)
 
-Fix v3.7 is new firmware for the display bridge chip in your Steam Deck (the
+Fix v3.8 is new firmware for the display bridge chip in your Steam Deck (the
 chip between the processor and the DeckSight OLED), plus an updated Game Mode
-script. It:
+script.
+
+## What's new in Fix v3.8
+
+- **Brighter:** up to about 520 nits (Fix v3.7: about 484).
+- **Less power:** the panel runs one of its voltages a little lower, using about 0.7 W less on a full
+  white screen at the same brightness.
+- **Sleep and wake bugs fixed:** the panel is now always put to sleep cleanly when the screen turns off,
+  even during quick mode changes, so the green cast can't come back that way.
+- **Link speed fixed:** the faster 5.4 Gbps link to the bridge is now set before the system reads it,
+  every time.
+- **Safer flashing:** a shutdown or sleep from the menus now waits for a flash to finish.
+
+## What it does
+
+It:
 
 - **fixes the green/colour cast and static.** The bridge restarts the panel
   cleanly at every refresh change, sleep and wake, and Game Mode/Desktop switch.
 - **gives native brightness control.** The driver sends brightness straight to
   the bridge, so DeckSight Brightness Control isn't needed (and must not run).
   Changes are instant, and KDE's HDR highlights and Steam's adaptive brightness work.
-- **goes brighter and dimmer.** About 484 nits at most (r04: about 324, Fix v3.6:
+- **goes brighter and dimmer.** About 520 nits at most (r04: about 324, Fix v3.6:
   about 420) and under 1 nit at the bottom. The light rises evenly with the
   backlight level, so the middle of the slider is much brighter than on Fix v3.6.
 - **adds refresh rates and accurate colours to Desktop Mode (KDE).** The EDID, the
@@ -38,13 +53,11 @@ tested on one Deck.
 - **85 Hz is the limit.** Above about 89 Hz the touchscreen gets phantom
   touches, and no display setting fixes it
   ([TOUCH-TIMING-RESULTS.md](TOUCH-TIMING-RESULTS.md)).
-- **Maximum brightness is about 484 nits** (an estimate, good to about 10%).
-  Above about 500 nits a sudden white screen breaks into rolling bars, most likely
+- **Maximum brightness is about 520 nits** (an estimate, good to about 10%).
+  A little above that, a sudden white screen breaks into rolling bars, most likely
   because the panel's power supply runs out
-  ([BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md)). The limit leaves a small
-  margin, tested for minutes at a time on one Deck, not in long, hot gaming sessions.
-  If you see rolling bars, lower the brightness a little, or go back to Fix v3.6 (below).
-- **Fewer very dark steps than Fix v3.6.** 1% backlight is about 5 nits (was 1).
+  ([BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md)).
+  If you see rolling bars, lower the brightness a little.
 - **8-bit colour to the panel.** The link from the bridge to the panel carries 8
   bits per colour; 10-bit would need DSC (below).
 - **No DSC, so no 120 Hz.** The bridge's compression engine faulted in every
@@ -67,14 +80,14 @@ It asks a few questions, shows what it will do and asks you to type `FLASH`. The
 1. removes the old brightness and panel services, if installed;
 2. saves a backup of the bridge firmware in `~/decksight-bridge/` (you can skip
    this). The first one is your **stock backup**: copy it somewhere safe;
-3. flashes `firmware/decksight-fix-v3.7.bin` (about 8 minutes);
+3. flashes `firmware/decksight-fix-v3.8.bin` (about 6 minutes);
 4. installs the 40-85 Hz Game Mode script, keeping your old one as
    `DeckSight.lua.before-fix-v3`;
 5. adds the DeckSight Tests menu to Steam (you can skip this);
 6. turns on KDE's HDR mode, if you choose it (experimental, off by default).
 
 A progress bar shows the time left while it reads, writes and checks the firmware.
-**Don't turn the Deck off or let it sleep until you see `Done`.** If the write
+**Don't hold the power button until you see `Done`** (a shutdown or sleep from the menus waits for it). If the write
 fails, **don't reboot**: run the same command again. Then shut down fully
 (`sudo systemctl poweroff`; a restart isn't enough) and turn the Deck on.
 
@@ -92,9 +105,9 @@ sudo python3 firmware/tools/decksight.py status
 
 You should see:
 
-- `bridge firmware: DeckSight Fix v3.7 (build 0xca)`
+- `bridge firmware: DeckSight Fix v3.8 (build 0xce)`
 - `link caps ... advertised 2 lanes x 5.4 Gbps; in use 2 x 5.4`
-- `max_brightness 488000` (65535 means native brightness isn't working)
+- `max_brightness 520000` (65535 means native brightness isn't working)
 - `AUX and the bridge agree.` at the end
 
 Then check by eye: the brightness slider works in both modes, Game Mode goes to
@@ -116,16 +129,11 @@ in Settings > Display.
   and writes nothing if none does. Afterwards, reinstall DeckSight Brightness
   Control and run `sudo systemctl poweroff`.
 
-- **Fix v3.6** (darker, with more very dark steps), then power off fully:
-
-  ```sh
-  sudo python3 firmware/tools/decksight.py write firmware/decksight-fix-v3.6.bin
-  ```
-
 - **If a write fails part-way:** don't reboot; run the same command again.
 
-- **If the screen stays dark after a reboot:** from SSH or an external display, run
-  `sudo python3 firmware/tools/decksight.py restore --recovery`. Last resort:
+- **If the screen stays dark after a reboot** (for example, power was lost during a write): from
+  SSH or an external display, run `sudo python3 firmware/tools/decksight.py restore --recovery`
+  (or `write --recovery FILE`). Tested for real on 2026-12-22. Last resort:
   `sudo python3 firmware/tools/decksight.py bios-restore-request` and reboot,
   and the BIOS re-flashes the stock firmware itself.
 
@@ -143,5 +151,5 @@ installed it, run `sudo python3 firmware/tools/decksight.py install` and power o
 
 - `firmware/tools/decksight.py`: the command above; code in `firmware/tools/decksight_lib/`.
 - `firmware/tools/bios/ocm_patch.py`: builds bridge firmware images (`--help` lists the patches).
-- Unit tests: `python3 -m unittest discover -s firmware/tools/tests` (the firmware
-  tests take about 45 minutes; the EC-recovery test needs the r04 `.fd` in `bios/`).
+- Unit tests: `python3 firmware/tools/tests/run_all.py` runs them all in parallel (add a module or
+  `module.Class` to run fewer). The EC-recovery test needs the r04 `.fd` in `bios/`.

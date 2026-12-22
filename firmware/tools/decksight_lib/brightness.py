@@ -18,7 +18,7 @@ SINK_CAP, LEVEL, CONTROL, ENABLE, WAKE = 0x317, 0x320, 0x32E, 0x32F, 0x332
 OLED_BIT = 0x10
 DPCD_PAGE = 0x13                    # bridge page for DPCD 0x300-0x3FF
 FIX_BUILD = 0xFC                    # Fix v3.3
-V33_BUILDS = (FIX_BUILD, 0xFD, 0xFE, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA)   # Fix v3.3, E29, the withdrawn Fix v3.5, E32-E34, Fix v3.6, E35: same registers
+V33_BUILDS = (FIX_BUILD, 0xFD, 0xFE, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xCB, 0xCC, 0xCD, 0xCE)   # Fix v3.3, E29, the withdrawn Fix v3.5, E32-E34, Fix v3.6, E35: same registers
 RATES = {0x0A: "2.7", 0x14: "5.4"}
 
 
@@ -70,6 +70,17 @@ def wake_note(a):
     return f"bridge start-ups {a[9]}, release {release}; wakes {a[2]}, EC start-ups {a[7]}"
 
 
+SLEEPS = 0x330                    # DPCD 0x330: early sleeps sent since the bridge powered up; 0x331: the last try
+SLEEP_RESULTS = {0x00: "none tried yet", 0x01: "sent", 0x81: "skipped: command mode (someone else busy)",
+                 0x82: "skipped: DSI host in reset", 0x83: "skipped: no stable video",
+                 0x84: "skipped: packet queue never emptied", 0x85: "skipped: queue stuck after display off"}
+
+
+def sleep_note(a):
+    """The early-sleep counters at 0x330-0x331 (Fix v3.3 and later; E42 retries a skip)."""
+    return f"{a[0]} sent since the bridge powered up; last try {a[1]:#04x} = {SLEEP_RESULTS.get(a[1], 'unknown')}"
+
+
 def status(aux, mailbox, out=print):
     """Print the status; True if AUX and the bridge agree on every register."""
     build, name = decksight_version.read_live(mailbox)
@@ -98,6 +109,7 @@ def status(aux, mailbox, out=print):
     row("new level", CONTROL, 1, lambda a: "  (waiting to be applied)" if a[0] & 1 else "")
     row("panel enable", ENABLE, 1)
     if build in V33_BUILDS:
+        row("sleeps", SLEEPS, 2, lambda a: "  (" + sleep_note(a) + ")")
         row("wake counters", WAKE, 11, lambda a: "  (" + wake_note(a) + ")")
         caps, link = aux.read(0x001, 2), aux.read(0x100, 2)
         bridge = bytes(mailbox.read8(0x10, r) for r in (0x01, 0x02))
@@ -111,5 +123,5 @@ def status(aux, mailbox, out=print):
         for item in ("brightness", "max_brightness"):
             with open(os.path.join(path, item)) as f:
                 values.append(f"{item} {f.read().strip()}")
-        out(f"  {os.path.basename(path)}: " + ", ".join(values) + "  (max_brightness: 496000 = r04 EDID, 520000 = E38, 488000 = E39)")
+        out(f"  {os.path.basename(path)}: " + ", ".join(values) + "  (max_brightness: 496000 = r04 EDID, 520000 = E38, E40-E42, Fix v3.8, 488000 = E39)")
     return same

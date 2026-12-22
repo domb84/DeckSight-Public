@@ -5,7 +5,7 @@ Two ways to run them:
 - **Game Mode menu** ("DeckSight Tests" in Steam): the tests that need no root.
 - **Konsole in Desktop Mode** (`firmware/tools/decksight.py`): everything else.
 
-Fix v3.7 runs every test. Fix v3.6 runs all but `auto-limit-check`, `bounce` and `auto-limit`. Results go to `~/decksight-suite/`. B (or Esc / Q)
+Fix v3.7 and v3.8 run every test. Fix v3.6 runs all but `auto-limit-check`, `bounce`, `elvss` and `auto-limit`. Results go to `~/decksight-suite/`. B (or Esc / Q)
 stops any test and puts the screen and brightness back.
 
 ## Game Mode menu
@@ -149,6 +149,22 @@ black and white. Without an option it runs `--find` and `--check`.
 ```sh
 sudo python3 firmware/tools/decksight.py test auto-limit-check --max
 sudo python3 firmware/tools/decksight.py test auto-limit-check --max --down-from 0x0A9D
+```
+
+**elvss**: does a smaller ELVSS (the pixels' negative supply) give the same light for less load? It
+compares no offset with `84` and `88` in three parts: light (needs a light meter app, with the phone kept
+still), colours by eye, and where the bars start. Very bright, and part 3 flashes black and white.
+`--light`, `--colours` and `--edge` run one part. `--gain` decides whether the saving is real: it compares the
+light of no offset and `88`, each just below its own bar edge. `--power` compares battery power at the same light instead, with the
+charger unplugged. `--sizes` tries a smaller (`86`) and a bigger (`8A`) offset against `88`;
+`--sizes-light` does only its light readings. `--limit` goes on from `8A` one step at a time, at fixed levels,
+until something looks wrong. `--power-all` compares the battery power of
+`8A`, `8B` and `8C`. `--manual` hands you the controls: brightness,
+offset (`8A` to `8E`) and picture. `--high` checks `8C`, `8D` and `8E` on dim pictures, then how far up full white holds. A full shutdown always clears the setting.
+
+```sh
+sudo python3 firmware/tools/decksight.py test elvss
+sudo python3 firmware/tools/decksight.py test elvss --power
 ```
 
 **bounce**: a white box moving round the screen at a fixed level, to see how long it holds.

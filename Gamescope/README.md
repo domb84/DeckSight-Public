@@ -19,7 +19,7 @@ registers the display.
   including stock. The installer's default.
 - `DeckSight-85hz.lua` (40-85 Hz): needs the bridge fix, Fix v3 or later
   ([firmware/README.md](../firmware/README.md)), for its faster eDP link
-  (2 x 5.4 Gbps); Fix v3.7 is the current one. `decksight.py install` installs
+  (2 x 5.4 Gbps); Fix v3.8 is the current one. `decksight.py install` installs
   this script. It also uses the panel's own 1956-line frame, which removes the
   faint bars on white screens at low brightness.
 

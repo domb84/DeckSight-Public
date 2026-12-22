@@ -40,9 +40,13 @@ place, with how each one is known.
 
 ## 2. Connectors and pins
 
+![Display wiring, mainboard to OLED](display-pinout.svg)
+
+Green is known, orange dashed is a best guess, red dotted is unknown. Nothing in it was measured on this Deck.
+
 ### 2.1 The Deck's LCD connector (stock BOE TV070WXM-TV1 panel)
 
-Hirose FH26W-39S-0.3HSW(60), 39 pins. Pins 1-25 from page 11 of the BOE
+Hirose FH26W-39S-0.3SHW(60), 39 pins. Pins 1-25 from page 11 of the BOE
 specification (photo `MIPI pinout.webp`, not in the repo); pins 26-39 were not
 on that page.
 
@@ -68,10 +72,18 @@ on that page.
 | 21, 22 | DSI_D0_N/P | MIPI data lane 0 | in |
 | 23 | GND | | P |
 | 24, 25 | DSI_CLK_N/P | MIPI clock | in |
-| 26-39 | not seen | lanes 1 and 2, the rest | |
+| 26 | GND | | P |
+| 27, 28 | DSI_D1_N/P | MIPI data lane 1 | in |
+| 29 | GND | | P |
+| 30, 31 | DSI_D2_N/P | MIPI data lane 2 | in |
+| 32 | GND | | P |
+| 33, 37 | NC | | - |
+| 34, 35, 36 | FB1-FB3 | backlight LED returns (current sinks: never connect) | - |
+| 38, 39 | VLED | backlight supply, 8.7 V measured with it lit (never connect) | - |
 
-(Direction is from the panel's side. The stock BOE LCD also has a separate
-9-pin touch connector and a 4-pin backlight connector.)
+(Direction is from the panel's side.) Pins 26-39 come from an open-source board that drives this panel (KiCad
+nets, read pin by pin). Voltages measured on a stock Deck support the even ones; 29, 33, 35, 37 and 39 have one
+source. Touch runs through this connector too. Each contact is rated 0.2 A, or 70% of that with all loaded.
 
 Pin 4: BOE's sheet marks TP_INT as an input (I), but in the same column TE
 and LCD_PWM are outputs and LCM_RST is an input, i.e. the panel's side, so
@@ -80,9 +92,7 @@ an input would mean the host drives the touch interrupt. On the Deck (checked
 `i2c-1`, ACPI `\_SB_.I2CB.TPNL`, USB-style ID `2808:1015`), and its interrupt
 arrives at the APU on AMD GPIO 68 (`/proc/interrupts`: `amd_gpio 68
 FTS3528:00`, 2280 interrupts since boot). So the touch chip drives the line
-and "out" is right; the sheet's "I" is most likely an error. Not checked:
-whether the Deck routes TP_INT through this connector at all, since the
-stock panel also has a 9-pin touch connector.
+and "out" is right; the sheet's "I" is most likely an error.
 
 ### 2.2 The OLED module's connector
 
@@ -128,18 +138,22 @@ Logic levels: high >= 0.8 x VDDI, low <= 0.2 x VDDI (DS).
 Not documented publicly. Shade Technik describes the kit as the panel plus a
 custom FPC cable "more like the stock FPC". The two pinouts above differ
 completely, and the OLED needs VBAT (3.8-4.8 V, up to about 1.4 A at HBM),
-which the LCD connector doesn't carry, so the cable must remap every signal
-and probably carries a supply converter (INF). VCI and VDDI match the Deck's
+which the LCD connector doesn't carry, so the cable must remap every signal.
+Best guess: it feeds 3.3 V straight in, with no step-up converter. The likely
+power chip (SGM3838) accepts 2.5-4.8 V and makes the higher pixel voltages itself,
+and no converter is visible or mentioned anywhere. Not proven (INF). The DSI pairs are N/P
+on the Deck and P/N on the module, so the cable crosses them or the bridge swaps them. VCI and VDDI match the Deck's
 3.3 V and 1.8 V panel rails (INF).
 
 What we can say about the control lines:
 
 | Signal | What we know |
 |---|---|
-| Reset (Deck pin 10 → OLED pin 28?) | Unknown whether it's connected. No driver of LCM_RST found in the bridge firmware or the EC's display code. r04 never pulses a reset; every reference driver does (Linux: 20 ms high, 20 ms low, 20 ms high) |
+| Reset (Deck pin 10 → OLED pin 28?) | Unknown whether it's connected. Pin 10 is most likely driven by EC pin GPA5: Valve's OLED Deck EC names that pin `LCD_RST` (FW; function INF). The EC raises it about 57 ms after 3.3 V and drops it in suspend and shutdown. r04 doesn't pulse it at a normal start; every reference driver does (Linux: 20 ms high, 20 ms low, 20 ms high) |
 | TE (OLED pin 31 → Deck pin 1?) | Unknown. Nothing on the Deck uses TE (the bridge firmware doesn't read one) |
 | Backlight PWM (Deck pin 11) | Not used: brightness is DCS `51` |
-| Touch | Not investigated |
+| Touch | The six signals match one for one, and touch works, so a path exists (INF). Reset is probably APU GPIO 69 |
+| 3.3 V supply (Deck pins 15-16) | Probably switched by EC pin GPH6 (`LCDVCC_ON` on the OLED Deck): on while only the screen is off, dropped in suspend and shutdown (FW; function INF) |
 
 ## 3. Supplies and power sequence
 

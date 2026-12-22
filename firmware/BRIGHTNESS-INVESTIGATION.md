@@ -105,7 +105,7 @@ power-off), through `test brightness-steps` and the bridge's test list (HW).
 | `55h` ACL (automatic current limit): rates 1-3, values 0-1023, in the normal, HBM2 and HBM1 ranges, with and without `HBM_EN`, with AYN's `B3` | No change at all: same readings, bars at the same level (rounds 5, 11, 12) |
 | `5Dh` MCL (max current limit): 1-1023; other encodings `5D 80 40`, `C0 40`, `10 00`, `FF FF`, a single byte; with AYN's `B3`; with ACL on | No change at all. MCL 1 still read 470. The datasheet (DS p.189) draws MCL as a fixed curve that squashes the brightest greys, so it would cap small highlights too, even if it worked |
 | `71h` temperature from the host, `00`-`FF` | No change |
-| `51h` fifth byte, ELVSS offset (`C4`, `84`, `C8`, `88`) | Bars moved up to `0x0C00`-`0x0D00` in level, **but at the same light** (440-470). The limit is current, not a level or a voltage |
+| `51h` fifth byte, ELVSS offset (`C4`, `84`, `C8`, `88`) | Corrected 2026-12-19: `84` and `88` moved the bars up to `0x0C00`-`0x0D00`; `C4` moved them **down**. The light read 440-470, too noisy to say whether it stayed the same. Test: `test elvss` ([POWER-REFERENCE.md](POWER-REFERENCE.md)) |
 | Group 2 `B8`, AYN's VGL -7.9 V | Bars at `0x0BE0` instead of `0x0BC0`; within the usual spread |
 | `57 08` HDR mode | Dark, unless group 5 `B3` holds AYN's "BC Control 2" bytes. With them: about 15% dimmer **everywhere** (full white 340-350 vs 420; a 10% box 390-400 vs 440-480). A global dimmer, not a content limit |
 | `57 04` sunlight readable + group 14 `B7` | No change |
@@ -166,8 +166,8 @@ What follows from it:
 - **The whole OLED runs from the 3.3 V LCD-VDD line.** On the stock LCD that line fed only
   the panel's electronics (72 mA). The 22 V backlight supply is unused.
 - **The OLED module needs VBAT of 3.8-4.8 V** (module spec, see
-  [PANEL-REFERENCE.md](PANEL-REFERENCE.md) §3), so the cable must step 3.3 V
-  up to VBAT (INF).
+  [PANEL-REFERENCE.md](PANEL-REFERENCE.md) §3), but the cable most likely feeds it
+  3.3 V directly, with no step-up: the likely power chip accepts 2.5-4.8 V (INF).
 - **The 230 mA was measured before brightness went up.** It was a prototype on
   full white while the BIOS still limited brightness (the developer: "the max
   brightness is limited in the BIOS for the time being"; r03 later raised it "to
@@ -182,8 +182,9 @@ What follows from it:
   stock r04 firmware, so the limit varies from unit to unit (SRC).
 
 **The likely mechanism (INF):** as current rises, the voltage reaching the
-cable's converter drops, and the converter draws even more current to hold
-VBAT. A dip during row programming leaves a band of wrongly charged rows, and
+OLED's power chip drops, and that chip draws even more current to hold its
+outputs. (If the cable feeds 3.3 V directly, the display chip's own supply, VCI,
+probably shares that line and dips too.) A dip during row programming leaves a band of wrongly charged rows, and
 the band moves because the dips aren't tied to the frame. The few-second delay
 fits capacitors draining or a switch warming up.
 
@@ -192,7 +193,7 @@ Chipone's bench script names an SGM3838. It is rated 700 mA on ELVDD and ELVSS
 with fixed current limits of 1.65 A or more, and at the bars edge it runs at
 roughly a third of that. When it does trip, it shuts down and stays off (a black
 screen until the next wake), which isn't what we see. The multimeter test in §6
-can still confirm it: if the 3.3 V input and VBAT stay steady while the bars
+can still confirm it: if the 3.3 V input (and VBAT, if separate) stays steady while the bars
 appear, the limit is inside the module.
 
 ## 6. A possible fix: more power
@@ -241,7 +242,7 @@ matching a stock Deck's measured voltages):
    not the battery itself.
 3. **A buck from the battery rail straight to VBAT (4.0-4.2 V, 1.5 A), switched
    on by LCD-VDD**, like the phones and handhelds do. The most efficient, and it
-   bypasses the cable's step-up, but it needs the cable board's VBAT point.
+   bypasses the 3.3 V path, but it needs the cable's VBAT point, cut off from 3.3 V.
 4. **A cable redesign that uses VLED (pins 38-39)** with an on-cable buck rated
    for at least 45 V input: no new wires. Only for the cable's maker, and only if
    the measurement shows VLED sitting steady at battery level.

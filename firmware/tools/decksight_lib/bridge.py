@@ -96,7 +96,7 @@ CRC_OFFSET = OCM_SIZE - 4
 VERSION_OFFSET = 0x100
 SERVICES = ("decksight-brightnessctrl.service", "decksight-panel.service")
 NATIVE_BRIGHTNESS_BUILDS = decksight_version.NATIVE_BRIGHTNESS_BUILDS
-FIX_BUILD = 0xCA                    # Fix v3.7 (Fix v3.5, 0xFE, is withdrawn: see FIX_V3_IMAGE)
+FIX_BUILD = 0xCE                    # Fix v3.8 (Fix v3.5, 0xFE, is withdrawn: see V36_OPTIONS)
 STOCK_SHA256 = "ee18a7cee281ffc31587f989445ad49b16579b64a6519a5c625a39b293aba9cf"   # stock OCM v1.06.04
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -113,14 +113,38 @@ V36_OPTIONS = dict(version_build=0xC4, brightness_max=0x09E8, brightness_min=0x0
                    advertise_oled=True, follow_panel_enable=True, bridge_start=True, advertise_hbr2=True,
                    panel_dimming=False, panel_writes=True, panel_diag=True, brightness_raw=True, panel_tests=True,
                    name="DeckSight Fix v3.6")
-# decksight.py install: Fix v3.7 (2026-12-19) = Fix v3.6 + the bridge's own EDID (the Game Mode script's modes,
-# the measured colours, peak 488), the HBM1 range (53 E0) with the top just under where a sudden white screen
-# gives rolling bars, and a measured brightness curve. Tested as E39 (0xC9); only the names and build differ.
-FIX_V3_IMAGE = os.path.join(FIRMWARE, "decksight-fix-v3.7.bin")
-FIX_V3_SHA256 = "edfa7c50aabf92ff10622c78f8a8553ca70d172ad6c55db2082572b143a87b4f"
-FIX_V3_OPTIONS = dict(V36_OPTIONS, version_build=FIX_BUILD, name="DeckSight Fix v3.7", brightness_max=0x0A6A, hbm1=True,
-                      brightness_measured=True, own_edid=True, edid_modes=[60, 85, 75, 72, 50, 48],
-                      edid_colour="measured", edid_peak=488)
+# Fix v3.7 (2026-12-19) = Fix v3.6 + the bridge's own EDID (the Game Mode script's modes, the measured
+# colours, peak 488), the HBM1 range (53 E0) with the top just under where a sudden white screen gives
+# rolling bars, and a measured brightness curve. Tested as E39 (0xC9); only the names and build differ.
+# Kept so it still rebuilds byte for byte (firmware/decksight-fix-v3.7.bin); E40-E42 are built on it.
+V37_IMAGE = os.path.join(FIRMWARE, "decksight-fix-v3.7.bin")
+V37_SHA256 = "edfa7c50aabf92ff10622c78f8a8553ca70d172ad6c55db2082572b143a87b4f"
+V37_OPTIONS = dict(V36_OPTIONS, version_build=0xCA, name="DeckSight Fix v3.7", brightness_max=0x0A6A, hbm1=True,
+                   brightness_measured=True, own_edid=True, edid_modes=[60, 85, 75, 72, 50, 48],
+                   edid_colour="measured", edid_peak=488)
+# Test build E40 (2026-12-21, not installed by anything): Fix v3.7 + ELVSS offset 8B in every wake's 51
+# (test elvss: 8A/8B full white clean to 0x0BA0, bars at 0x0BC0; 8B 0.18 W under 8A), top 0x0B6B = 3% of light
+# under that edge, as E39's. About 546 nits (603 measured without the offset, about 9.5% less with 8B: INF), so
+# the EDID says 520, the most the brightness table can index; the measured curve is stretched to the top.
+E40_IMAGE = os.path.expanduser("~/decksight-bridge/ocm-v1.06.CB-E40-elvss-8b.bin")
+E40_OPTIONS = dict(V37_OPTIONS, version_build=0xCB, name="DeckSight E40", brightness_max=0x0B6B, edid_peak=520,
+                   elvss_offset=0x8B)
+# Test build E41 (2026-12-22, not installed by anything): E40 + --hardening, the 2026-12-22 code review's
+# low-risk fixes (writes/reads lengths checked again, brightness 0 = the bottom, link caps also before HPD).
+# Nothing in the wake order changes, so it should run exactly like E40.
+E41_IMAGE = os.path.expanduser("~/decksight-bridge/ocm-v1.06.CC-E41-hardening.bin")
+E41_OPTIONS = dict(E40_OPTIONS, version_build=0xCC, name="DeckSight E41", hardening=True)
+# Test build E42 (2026-12-22, not installed by anything): E41 + --wake-fixes, the review's sleep/wake fixes
+# (sleep on a screen-off in A1, A5 retries a skipped sleep, backup wakes only with stable video).
+E42_IMAGE = os.path.expanduser("~/decksight-bridge/ocm-v1.06.CD-E42-wake-fixes.bin")
+E42_OPTIONS = dict(E41_OPTIONS, version_build=0xCD, name="DeckSight E42", wake_fixes=True)
+# decksight.py install: Fix v3.8 (2026-12-22) = E42 under its release name: brighter (top 0x0B6B, EDID 520),
+# ELVSS offset 8B (less power for the same light), the review's hardening and sleep/wake fixes, and the link
+# caps written before HPD. Only the name and build differ from E42.
+FIX_V3_IMAGE = os.path.join(FIRMWARE, "decksight-fix-v3.8.bin")
+FIX_V3_SHA256 = "5fbcab5ad624db373b8400623fb41ec1dfdf8f289d706b97236b6ae8a32aa0cf"
+FIX_V3_OPTIONS = dict(E42_OPTIONS, version_build=FIX_BUILD, name="DeckSight Fix v3.8")
+FIX_NAME = "Fix v3.8"
 FIX_V3_LUA = os.path.join(REPO, "Gamescope", "DeckSight-85hz.lua")   # installed as DeckSight.lua
 LUA_KEEP_SUFFIX = ".before-fix-v3"
 # decksight.py install: KDE HDR (optional)
@@ -739,17 +763,126 @@ def cmd_dump(args):
     return 0
 
 
+GUARD_ENV = "DECKSIGHT_BRIDGE_GUARDED"
+# A transient scope that shutdown must wait for: SteamOS powers off with a root `poweroff`
+# (no terminal, so inhibitor locks are skipped) and gives programs only 10 s
+# (DefaultTimeoutStopSec) before killing them; a flash takes minutes. Stopping this
+# scope sends SIGCONT (harmless) and waits with no limit and no SIGKILL, so a shutdown
+# waits until the write is verified; poweroff.target still forces off after 30 min.
+GUARD_SCOPE = ["systemd-run", "--scope", "--quiet", "--collect", "--description=DeckSight bridge flash",
+               "-p", "TimeoutStopSec=infinity", "-p", "KillSignal=SIGCONT", "-p", "SendSIGKILL=no",
+               "-p", "SendSIGHUP=no", "--"]
+GUARD_INHIBIT = ["systemd-inhibit", "--what=sleep:idle:shutdown:handle-power-key:handle-suspend-key:"
+                 "handle-hibernate-key:handle-lid-switch", "--who=decksight-bridge-flash",
+                 "--why=Writing the display bridge firmware", "--mode=block"]
+
+
+def guard_command(argv, have=None):
+    """The command line that re-runs `argv` guarded: in the scope (if systemd-run is
+    there) and under the inhibitor lock (if systemd-inhibit is), or None."""
+    have = have or shutil.which
+    command = list(argv)
+    if have("systemd-inhibit"):
+        command = GUARD_INHIBIT + command
+    if have("systemd-run"):
+        command = GUARD_SCOPE + command
+    return None if command == list(argv) else command
+
+
 def inhibit_sleep():
-    """Re-run this command under systemd-inhibit (once), so nothing suspends or
-    powers off the Deck while the bridge flash is being written."""
-    if os.environ.get("DECKSIGHT_BRIDGE_INHIBITED") == "1":
+    """Re-run this command (once) so nothing suspends or powers off the Deck while the
+    bridge flash is written: a lock against suspend, the lid and the power keys, and a
+    scope that makes a shutdown (even Steam's) wait for the write."""
+    if os.environ.get(GUARD_ENV) == "1":
         return
-    env = dict(os.environ, DECKSIGHT_BRIDGE_INHIBITED="1")
-    command = ["systemd-inhibit", "--what=sleep:idle:shutdown:handle-power-key:handle-suspend-key:"
-               "handle-hibernate-key:handle-lid-switch", "--who=decksight-bridge-flash",
-               "--why=Writing the display bridge firmware", "--mode=block",
-               sys.executable] + sys.argv
-    os.execvpe("systemd-inhibit", command, env)
+    command = guard_command([sys.executable] + sys.argv)
+    if command:
+        os.execvpe(command[0], command, dict(os.environ, **{GUARD_ENV: "1"}))
+
+
+BATTERY_MIN = 20                  # percent, unless the charger is in
+
+
+def power_problem(root="/sys/class/power_supply"):
+    """A reason not to start a flash now, or None: battery below BATTERY_MIN and no charger."""
+    try:
+        supplies = os.listdir(root)
+    except OSError:
+        return None
+
+    def read(name, key):
+        try:
+            with open(os.path.join(root, name, key)) as f:
+                return f.read().strip()
+        except OSError:
+            return None
+    mains = [n for n in supplies if read(n, "type") == "Mains"]
+    if any(read(n, "online") == "1" for n in mains):
+        return None
+    levels = [int(v) for n in supplies if read(n, "type") == "Battery" and (v := read(n, "capacity")) and v.isdigit()]
+    if levels and min(levels) < BATTERY_MIN:
+        return (f"The battery is at {min(levels)}% and the charger isn't plugged in. Plug it in "
+                f"(or charge above {BATTERY_MIN}%) first: running out half-way would leave the screen dark.")
+    return None
+
+
+class FlashGuard:
+    """While the flash is erased and written: a shutdown signal (SIGTERM), a closed
+    terminal (SIGHUP) or Ctrl-C waits until the write is finished and verified,
+    then the command stops. If the terminal went away, the rest of the output goes
+    to a log file in ~/decksight-bridge."""
+
+    SIGNALS = ("SIGTERM", "SIGHUP", "SIGINT")
+
+    def __init__(self, log_name=None):
+        self.log_name = log_name or f"bridge-flash-{timestamp()}.log"
+        self.pending, self.saved, self.log = [], {}, None
+
+    def _note(self, signum, frame):
+        import signal
+        self.pending.append(signum)
+        if signum == signal.SIGHUP and self.log is None:
+            try:
+                self.log = open(save(b"", self.log_name), "w", buffering=1)
+                sys.stdout = sys.stderr = self.log
+            except OSError:
+                devnull = open(os.devnull, "w")
+                sys.stdout = sys.stderr = devnull
+        try:
+            print(f"\n  {signal.Signals(signum).name}: finishing the write first, then stopping."
+                  " Don't hold the power button.")
+        except Exception:
+            pass
+
+    def __enter__(self):
+        import signal
+        for name in self.SIGNALS:
+            sig = getattr(signal, name)
+            self.saved[sig] = signal.signal(sig, self._note)
+        return self
+
+    def __exit__(self, *exc):
+        import signal
+        for sig, handler in self.saved.items():
+            signal.signal(sig, handler)
+        return False
+
+    def stop_if_asked(self):
+        """After the write: a signal that came during it stops the command now."""
+        if self.pending:
+            import signal
+            raise SystemExit(f"stopped by {signal.Signals(self.pending[0]).name} after the write finished")
+
+
+FLASH_WARNING = ("Don't suspend, shut down or hold the power button until it finishes. A shutdown or\n"
+                 "sleep from the menus waits for the write (the Deck may look frozen for a few minutes);\n"
+                 "only holding the power button can still cut it off.")
+
+
+def flash_minutes(image):
+    """'about N minutes' for writing `image`, from the measured mailbox speed."""
+    ops = sum(n for _, plan in write_plan(image) for n in plan)
+    return f"about {max(1, round(ops * SECONDS_PER_OP / 60))} minutes"
 
 
 def run_write(image, simulate_from=None, recovery=False, save_backup=True, confirmed=False, notes=True):
@@ -799,18 +932,23 @@ def run_write(image, simulate_from=None, recovery=False, save_backup=True, confi
         if current == image:
             print("\nThe bridge already has this firmware: nothing to write.")
             return 0
+        problem = power_problem()
+        if problem:
+            sys.exit(problem + "\nNothing was written.")
         if not confirmed:
-            confirm("\nThis erases and rewrites the bridge firmware (flash 0x1000-0x8FFF).\n"
+            confirm(f"\nThis erases and rewrites the bridge firmware (flash 0x1000-0x8FFF), {flash_minutes(image)}.\n"
                     "The internal display may freeze or go dark until you power-cycle the Deck.\n"
-                    "Do not suspend, shut down or touch the power button until it finishes.")
-        try:
-            writer.write_image(image, progress=Progress(write_plan(image)))
-        except (FlashError, PermissionError, TimeoutError) as error:
-            print(f"\n\nWRITE FAILED: {error}")
-            print("DO NOT REBOOT. The previous firmware is still running from the bridge's RAM.")
-            print("Run the same command again. Your backup is", path)
-            return 2
-        print("\n  written and verified")
+                    + FLASH_WARNING)
+        with FlashGuard() as guard:
+            try:
+                writer.write_image(image, progress=Progress(write_plan(image)))
+            except (FlashError, PermissionError, TimeoutError) as error:
+                print(f"\n\nWRITE FAILED: {error}")
+                print("DO NOT REBOOT. The previous firmware is still running from the bridge's RAM.")
+                print("Run the same command again. Your backup is", path)
+                return 2
+            print("\n  written and verified")
+        guard.stop_if_asked()
     finally:
         mailbox.close()
     if notes:
@@ -898,7 +1036,7 @@ def sha256(data):
 
 
 def fix_v3_image(build=False):
-    """The Fix v3.7 image: the copy in the repository, or (build=True) built here
+    """The release image (FIX_NAME): the copy in the repository, or (build=True) built here
     from the stock image with ocm_patch.py. Either way it must match FIX_V3_SHA256."""
     if not build:
         if not os.path.exists(FIX_V3_IMAGE):
@@ -914,10 +1052,10 @@ def fix_v3_image(build=False):
         try:
             image = ocm_patch.build(read_file(base), **FIX_V3_OPTIONS).finish()
         except ocm_patch.PatchError as error:
-            sys.exit(f"Building Fix v3.7 from {base} failed: {error}")
+            sys.exit(f"Building {FIX_NAME} from {base} failed: {error}")
         source = f"built from {base}"
     if sha256(image) != FIX_V3_SHA256:
-        sys.exit(f"Refusing: the Fix v3.7 image ({source}) has SHA-256 {sha256(image)}, expected {FIX_V3_SHA256}.")
+        sys.exit(f"Refusing: the {FIX_NAME} image ({source}) has SHA-256 {sha256(image)}, expected {FIX_V3_SHA256}.")
     problems = check_image(image)
     if problems:
         sys.exit("Refusing: " + "; ".join(problems))
@@ -1068,7 +1206,7 @@ def cmd_install_v3(args):
     if not os.path.exists(FIX_V3_LUA):
         sys.exit(f"{FIX_V3_LUA} is missing: update the repository.")
     if args.simulate:
-        print(f"Fix v3.7 image: {source}\n  {describe_image(image)}; SHA-256 matches")
+        print(f"{FIX_NAME} image: {source}\n  {describe_image(image)}; SHA-256 matches")
         print("Simulating the write only; no service, file or bridge is touched.")
         start = bytes(random.Random(3).randrange(256) for _ in range(OCM_SIZE))
         return run_write(image, simulate_from=start)
@@ -1097,10 +1235,10 @@ def cmd_install_v3(args):
     want_hdr = ask_yes_no("Enable KDE's HDR mode (wide colour gamut + the measured ICC profile)? This is "
                           "experimental and trades off against KDE's EDR highlights - you can turn it off "
                           "again later.", False)
-    print("\nFix v3.7 install. This will:")
+    print(f"\n{FIX_NAME} install. This will:")
     print("  1. remove " + (", ".join(what for _, what in found) if found
                             else "the old brightness/panel services (none found: nothing to remove)"))
-    print(f"  2. flash Fix v3.7 ({source}), about 8 minutes;"
+    print(f"  2. flash {FIX_NAME} ({source}), {flash_minutes(image)};"
           + (" the current firmware is saved to ~/decksight-bridge first" if not args.no_backup
              else " the current firmware is NOT saved (backup skipped)"))
     if want_lua:
@@ -1111,16 +1249,19 @@ def cmd_install_v3(args):
         print("  5. enable KDE's HDR mode (wide colour gamut + the measured ICC profile) next time you log in")
     if args.no_backup:
         warn_no_stock_backup()
-    confirm("\nThe internal display may freeze or go dark while the bridge is written.\n"
-            "Do not suspend, shut down or touch the power button until it says Done.")
+    problem = power_problem()
+    if problem:
+        sys.exit(problem + "\nNothing was changed.")
+    confirm(f"\nThe internal display may freeze or go dark while the bridge is written ({flash_minutes(image)}).\n"
+            + FLASH_WARNING)
     print("\n1. Removing the old services")
     remove_old_services(found, uid, home)
     if not found:
         print("  nothing to remove")
-    print("\n2. Flashing Fix v3.7")
+    print(f"\n2. Flashing {FIX_NAME}")
     rc = run_write(image, recovery=args.recovery, save_backup=not args.no_backup, confirmed=True, notes=False)
     if rc:
-        print("\nThe old services are removed, but Fix v3.7 isn't written. Run the same command again "
+        print(f"\nThe old services are removed, but {FIX_NAME} isn't written. Run the same command again "
               "(DO NOT REBOOT first).")
         return rc
     if want_lua:

@@ -31,10 +31,10 @@ import sys
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD = 0xF8
-BUILDS = (0xF8, 0xF9, 0xFA, 0xFC, 0xFD, 0xFE, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA) # Fix v3.1 (E24); Fix v3.2 (E25), E26, Fix v3.3 and E29 have the same reader
-GROUP_BUILDS = (0xFD, 0xFE, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA)                # E29: the reads' group (9F n) is DPCD 0x37D
+BUILDS = (0xF8, 0xF9, 0xFA, 0xFC, 0xFD, 0xFE, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xCB, 0xCC, 0xCD, 0xCE) # Fix v3.1 (E24); Fix v3.2 (E25), E26, Fix v3.3 and E29 have the same reader
+GROUP_BUILDS = (0xFD, 0xFE, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xCB, 0xCC, 0xCD, 0xCE)                # E29: the reads' group (9F n) is DPCD 0x37D
 GROUP = 0x37D
-DIAG_BUILDS = (0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA)                   # E34: --skip (DPCD 0x37E): every read but the first asks for skip +
+DIAG_BUILDS = (0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xCB, 0xCC, 0xCD, 0xCE)                   # E34: --skip (DPCD 0x37E): every read but the first asks for skip +
 SKIP = 0x37E                            # length bytes and keeps the last length (past 32 bytes, e.g. A2's 128)
 MAX_SKIP_TOTAL = 255                    # skip + length: one byte (the maximum return size the reader asks for)
 REQUEST, STATUS = 0x33E, 0x33F          # DPCD (zone 3, AUX)
@@ -71,6 +71,8 @@ ALLOWED = {
 }
 # --group n: manufacturer registers, (group, command): (length, name). Only those AYN's
 # Odin 2 Portal writes per refresh rate (and r04's own B4).
+# Not group 4 (the panel's supplies): `test elvss --limit` asked for its CC and C9 on 2026-12-19, the panel gave no
+# answer and stayed black.
 MANUFACTURER = {
     (1, 0xB3): (6, "Timing Control1 (AYN: per rate)"), (1, 0xB4): (5, "r04 writes 10 00 00 03 10"),
     (7, 0xB2): (7, "PWM Control 1 (AYN: per rate)"), (7, 0xD3): (15, "PWM HMD WD1 MODE0 (AYN: per rate)"),

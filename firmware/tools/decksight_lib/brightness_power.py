@@ -47,7 +47,7 @@ WRCTRL_TEST_NAME = "DeckSight E33 brightness 53"     # E33: E32 + panel writes (
 DIAG_TEST_NAME = "DeckSight E34 diagnostics"       # E34: E33 + write slots and reader skip
 WRCTRL_NAMES = (WRCTRL_TEST_NAME, DIAG_TEST_NAME)
 RAW_NAMES = ("DeckSight Fix v3.6", "DeckSight E35 raw brightness", "DeckSight E36 own EDID", "DeckSight E37 EDID modes", "DeckSight E38 brightness", "DeckSight E39 brightness",
-             "DeckSight Fix v3.7")   # any panel level, sent as-is (--brightness-raw)
+             "DeckSight Fix v3.7", "DeckSight E40", "DeckSight E41", "DeckSight E42", "DeckSight Fix v3.8")   # any panel level, sent as-is (--brightness-raw)
 WRCTRL_NAMES = WRCTRL_NAMES + RAW_NAMES                 # these have panel writes and write slots too
 TEST_NAMES = (TEST_NAME, WRCTRL_TEST_NAME, DIAG_TEST_NAME) + RAW_NAMES
 raw = False                                             # set by check_firmware

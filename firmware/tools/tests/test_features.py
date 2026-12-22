@@ -179,7 +179,7 @@ class Names(unittest.TestCase):
 
     def test_every_tool_build_has_a_name(self):
         from decksight_lib import bridge
-        self.assertEqual(dv.BUILDS[bridge.FIX_BUILD], "Fix v3.7")
+        self.assertEqual(dv.BUILDS[bridge.FIX_BUILD], "Fix v3.8")
         for build in bridge.NATIVE_BRIGHTNESS_BUILDS:
             self.assertNotIn(dv.build_name(build), ("unknown build", ""))
 

@@ -409,6 +409,8 @@ class PanelRestart(unittest.TestCase):
 @unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
 class FastPanelRestart(PanelRestart):
     """Every --panel-restart test again with --fast-restart (fix4)."""
+
+    OWN_ONLY = True    # its own tests only: the inherited ones run in the classes that ship
     FAST = True
     SETTLE_MS = ocm_patch.FAST_SETTLE_MS
 
@@ -446,6 +448,8 @@ class FastPanelRestart(PanelRestart):
 @unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
 class NativeBrightness(PanelRestart):
     """Every --panel-restart test again with brightness built in, plus its own."""
+
+    OWN_ONLY = True    # its own tests only: the inherited ones run in the classes that ship
     FAST = True
     SETTLE_MS = ocm_patch.FAST_SETTLE_MS
 
@@ -725,6 +729,8 @@ class FollowPanelEnable(NativeBrightness):
     """Every earlier test again with --follow-panel-enable, plus replays of
     the Deck's own timing (watch-20261129-220211.log)."""
 
+    OWN_ONLY = True    # its own tests only: the inherited ones run in the classes that ship
+
     RESTART_TICKS = 252
 
     @classmethod
@@ -760,6 +766,8 @@ class FollowPanelEnable(NativeBrightness):
                     ms, kind = queue.pop(0)
                     if kind == "stable":
                         stable.append(ms)
+                    elif kind in ("video-stop", "video-start"):    # the stock "stream stable" flag
+                        cpu.iram[ocm_patch.STREAM_STABLE] = int(kind == "video-start")
                     else:
                         address, value = {"on": (ocm_patch.PANEL_ENABLE, 1), "off": (ocm_patch.PANEL_ENABLE, 0),
                                           "ec-start": (0xC034, 1), "ec-end": (0xC034, 0)}[kind]
@@ -1065,8 +1073,43 @@ class GammaBrightnessImage(unittest.TestCase):
 
 
 @unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
+class ElvssOffset(unittest.TestCase):
+    """--elvss-offset (E40): the wake's 51 09 00 00 00 00 carries the offset as its fifth byte, nothing else changes."""
+
+    def setUp(self):
+        with open(STOCK, "rb") as f:
+            self.stock = f.read()
+
+    def test_the_wake_51_carries_it(self):
+        plain = ocm_patch.restart_records(True, True, ocm_patch.HBM1)
+        records = ocm_patch.restart_records(True, True, ocm_patch.HBM1, 0x8B)
+        at = plain.index(ocm_patch.WAKE_51[0])
+        self.assertEqual(records[at + 1], (ocm_patch.GEN_PLD_DATA, 0x8B00))
+        self.assertEqual([i for i, (a, b) in enumerate(zip(plain, records)) if a != b], [at + 1])
+        self.assertIn((ocm_patch.GEN_PLD_DATA, 0x8B00), ocm_patch.wake_records(True, True, True, True, ocm_patch.HBM1, 0x8B))
+
+    def test_only_the_small_offsets(self):
+        for bad in (0x83, 0x8D, 0x8F, 0xC4, 0xC8, 0x00):
+            with self.assertRaises(ocm_patch.PatchError):
+                ocm_patch.restart_records(True, True, ocm_patch.HBM1, bad)
+        with self.assertRaisesRegex(ocm_patch.PatchError, "needs --hbm1"):
+            ocm_patch.build(self.stock, **dict(bridge.V36_OPTIONS, elvss_offset=0x8B))
+
+    def test_e40_is_fix_v37_plus_the_offset(self):
+        v37 = ocm_patch.build(self.stock, **bridge.V37_OPTIONS).finish()
+        same = ocm_patch.build(self.stock, **dict(bridge.V37_OPTIONS, elvss_offset=0x8B)).finish()
+        changed = [i for i in range(len(v37)) if v37[i] != same[i] and i < ocm_patch.CRC_OFFSET]
+        self.assertEqual(len(changed), 3)                    # one byte in each of the three wake tables
+        self.assertTrue(all(same[i] == 0x8B and v37[i] == 0 for i in changed))
+        e40 = ocm_patch.build(self.stock, **bridge.E40_OPTIONS).finish()
+        self.assertEqual(e40.count(bytes([0x70, 0x51, 0x09, 0, 0, 0x70, 0, 0x8B, 0, 0])), 3)
+        self.assertEqual(bridge.check_image(e40), [])
+
+
 class SleepOnPanelOff(FollowPanelEnable):
     """Every --follow-panel-enable test again with early sleep, plus its own."""
+
+    OWN_ONLY = True    # its own tests only: the inherited ones run in the classes that ship
 
     @classmethod
     def setUpClass(cls):
@@ -1206,6 +1249,8 @@ class SleepOnPanelOff(FollowPanelEnable):
 class WakeAfterSleep(SleepOnPanelOff):
     """Every early-sleep test again with --wake-after-sleep, plus its own: after
     our own sleep the restart only wakes the panel (order A or B)."""
+
+    OWN_ONLY = True    # its own tests only: the inherited ones run in the classes that ship
 
     @classmethod
     def setUpClass(cls):
@@ -1365,6 +1410,8 @@ class ProperWake(WakeAfterSleep):
     """--proper-wake: every earlier test again, plus order B from start-up,
     Linux's waits and the safety net that never leaves the panel asleep."""
 
+    OWN_ONLY = True    # its own tests only: the inherited ones run in the classes that ship
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -1470,6 +1517,8 @@ class ValveWake(ProperWake):
     command mode while asleep, a PWR_UP-only reset at video start while
     asleep, and a wake with no extra reset."""
 
+    OWN_ONLY = True    # its own tests only: the inherited ones run in the classes that ship
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -1560,6 +1609,8 @@ class ValveOnly(ValveWake):
     """--valve-only (E9): every earlier test that still applies, plus: the
     light reset at every video start, and none of v2's restarts."""
 
+    OWN_ONLY = True    # its own tests only: the inherited ones run in the classes that ship
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -1647,9 +1698,94 @@ class ValveOnly(ValveWake):
                             advertise_oled=True, follow_panel_enable=True, valve_only=True, valve_wake=True)
 
 
+class WakeFixes(ValveOnly):
+    """--wake-fixes (E42): every E9 test, plus the review's sleep/wake fixes."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        image = ocm_patch.Image(cls.stock)
+        cls.labels = ocm_patch.patch_panel_restart(image, True, True, True, None, True, True, True, True, True,
+                                                   wake_fixes=True)
+        cls.data = image.finish()
+
+    def test_never_while_the_ec_may_be_busy(self):
+        # E42: A1 now sleeps (below); an off during the EC's init (A2) or its pause (A3)
+        # sleeps the panel only once the EC is done and the pause is over
+        pause_end = 220 + ocm_patch.POST_EC_MS * 1.13
+        for events in ([(100, "stable"), (130, "ec-start"), (180, "off"), (220, "ec-end")],
+                       [(100, "stable"), (130, "ec-start"), (220, "ec-end"), (250, "off")]):
+            with self.subTest(events=events):
+                self.replay(events, 3000)
+                sent = self.commands()
+                self.assertEqual([c for _, c in sent], [0x28, 0x10])
+                self.assertGreaterEqual(sent[0][0] * 1.13, pause_end - 5)
+
+    def test_off_in_the_settle_window_sleeps_and_the_next_video_wakes(self):
+        """The review's S1: off 60 ms after "video stable", video stops, on, video back."""
+        events = [(100, "stable"), (160, "off"), (400, "video-stop"), (1000, "on"),
+                  (1300, "video-start"), (1300, "stable")]
+        restarts, asleep = self.restarts_seen(events, 4000)
+        self.assertEqual([c for _, c in self.commands()], [0x28, 0x10])
+        t_off = self.commands()[0][0] * 1.13
+        self.assertTrue(160 <= t_off < 160 + 20)                 # straight away, video still running
+        self.assertEqual((self.cpu.xdata[ocm_patch.SLEEP_COUNT], self.cpu.xdata[ocm_patch.SLEEP_RESULT]), (1, 1))
+        self.assertEqual(asleep, [1])                            # one restart: a real wake, after video
+        self.assertGreater(restarts[0][0], 1300)
+
+    def test_a_skipped_sleep_is_retried_while_off(self):
+        """A sleep skipped at the off (FIFO busy, result 0x84) is sent once the FIFO empties."""
+        cpu, _ = self.machine()
+        cpu.on_instruction = None
+        cpu.hooks[ocm_patch.MAIN_LOOP_TARGET] = lambda c: None
+        cpu.hooks[self.labels["wait_tick"]] = lambda c: None
+        cpu.xdata[ocm_patch.PANEL_ENABLE] = 0
+        cpu.xdata[0xC074] = 0x01                                   # FIFO busy: the first try skips
+        cpu.call(self.labels["loop_hook"], 2_000_000)
+        self.assertEqual(cpu.xdata[ocm_patch.SLEEP_RESULT], 0x84)
+        self.assertEqual(cpu.xdata[ocm_patch.STATE], 0xA5)
+        self.assertEqual(cpu.xdata[ocm_patch.ASLEEP], 0)
+        cpu.xdata[0xC074] = 0x05
+        cpu.call(self.labels["loop_hook"], 2_000_000)              # A5: tried again
+        self.assertEqual((cpu.xdata[ocm_patch.SLEEP_RESULT], cpu.xdata[ocm_patch.ASLEEP]), (1, 1))
+        self.assertEqual(cpu.xdata[ocm_patch.SLEEP_COUNT], 1)
+        cpu.xdata.log.clear()
+        cpu.call(self.labels["loop_hook"], 2_000_000)              # asleep: nothing more
+        self.assertEqual(self.dsi_writes(cpu), [])
+
+    def test_no_backup_wake_without_video(self):
+        """The review's S2: off, sleep, video stops, on, video only 1.4 s later."""
+        events = [(100, "off"), (300, "video-stop"), (600, "on"), (2000, "video-start"), (2000, "stable")]
+        restarts, asleep = self.restarts_seen(events, 5000)
+        self.assertEqual([c for _, c in self.commands()], [0x28, 0x10])
+        self.assertEqual(len(restarts), 1)
+        self.assertGreater(restarts[0][0], 2000)                 # the video's own wake, not a backup one
+        self.assertEqual(asleep, [1])
+
+    def test_backup_wakes_still_come_with_video(self):
+        """Video stable but its event missed: the A6 safety net (or A5's fallback) still wakes the panel."""
+        events = [(100, "off"), (600, "on")]                     # video never stops, no new event
+        restarts, asleep = self.restarts_seen(events, 4000)
+        self.assertEqual(asleep, [1])
+        self.assertIn(restarts[0][2], (3, 4))
+
+    def test_needs_the_valve_only_design(self):
+        with self.assertRaisesRegex(ocm_patch.PatchError, "--wake-fixes"):
+            ocm_patch.build(self.stock, panel_restart=True, fast_restart=True, native_brightness=True,
+                            advertise_oled=True, follow_panel_enable=True, wake_fixes=True)
+
+    def test_e42_is_e41_plus_the_wake_fixes(self):
+        e42 = ocm_patch.build(self.stock, **bridge.E42_OPTIONS).finish()
+        self.assertEqual(bridge.check_image(e42), [])
+        self.assertEqual(e42[0x102], 0xCD)
+        self.assertEqual(e42.count(bytes([0x70, 0x51, 0x09, 0, 0, 0x70, 0, 0x8B, 0, 0])), 3)
+
+
 class AdvertiseHbr2(ValveOnly):
     """--valve-only --advertise-hbr2 (E11): every E9 test, plus the eDP link
     capability put back to 2 x 5.4 Gbps after the EC writes 2 x 2.7."""
+
+    OWN_ONLY = True    # its own tests only: the inherited ones run in the classes that ship
 
     @classmethod
     def setUpClass(cls):
@@ -1718,6 +1854,8 @@ class AdvertiseHbr2(ValveOnly):
 class BridgeStart(ValveOnly):
     """--bridge-start (E10): every E9 test (nothing is held unless armed at
     power-up), plus the bridge owning the panel start-up."""
+
+    OWN_ONLY = True    # its own tests only: the inherited ones run in the classes that ship
 
     HOLD = 0
     WRCTRL = ocm_patch.WRCTRL_R04[1]                # 53 69, as r04 sends it
@@ -1910,6 +2048,8 @@ class _PanelXdata(_LoggedXdata):
 class PanelProbe(AdvertiseHbr2):
     """--panel-probe (E12, reads fixed in E13): every E11 test (nothing happens without a request),
     plus the on-request panel reads and the DSC output switch."""
+
+    OWN_ONLY = True    # its own tests only: the inherited ones run in the classes that ship
 
     REPLIES = {0x04: b"\x12\x34\x56", 0xDA: b"\x41", 0xDB: b"\x42", 0xDC: b"\x43",
                0xA1: bytes(range(0x81, 0x89)), 0x0A: b"\x08", 0x0B: b"\x00", 0x0C: b"\x77",
@@ -2112,6 +2252,8 @@ class PanelScaler(AdvertiseHbr2):
     """--panel-scaler (E14): every E11 test (nothing happens without a request), plus the
     720x1280 output switch in the asleep-A1 hook, and the test commands and reads inside
     the wake, right after its own 48 03."""
+
+    OWN_ONLY = True    # its own tests only: the inherited ones run in the classes that ship
 
     REPLIES = {0x43: b"\x12", 0x49: b"\x02", 0x0A: b"\x9c", 0x0B: b"\x00", 0x0C: b"\x77", 0x0D: b"\x00",
                0x0E: b"\x00", 0x0F: b"\xc0", 0x05: b"\x00", 0x54: b"\x2c", 0x56: b"\x00\x00",
@@ -2393,6 +2535,8 @@ class PanelDsc(AdvertiseHbr2):
     """--panel-dsc (E16): every E11 test (nothing happens without a request), plus
     the bridge's DSC encoder switched in the asleep-A1 hook, and the panel told
     inside the wake (C6, the PPS in C7-C9, compression on), then the reads."""
+
+    OWN_ONLY = True    # its own tests only: the inherited ones run in the classes that ship
 
     REPLIES = {0x03: b"\x01", 0x49: b"\x03", 0x0A: b"\x9c", 0x0B: b"\x00", 0x0C: b"\x77", 0x0D: b"\x00",
                0x0E: b"\x00", 0x0F: b"\xc0", 0x05: b"\x00", 0x54: b"\x2c", 0x52: b"\x0f\xff",
@@ -2897,6 +3041,8 @@ class PanelReads(AdvertiseHbr2):
     asleep-A1 hook (before the wake). The wake itself is E11's, request or not.
     E23 read inside the wake and brought the cross-feed fault back."""
 
+    OWN_ONLY = True    # its own tests only: the inherited ones run in the classes that ship
+
     REPLIES = {0xDA: b"\x41", 0xDB: b"\x42\x43\x44\x45", 0xDC: b"\x46", 0x0A: b"\x08", 0x0E: b"\x00",
                0x0F: b"\xc0", 0x05: b"\x00", 0x54: b"\x2c", 0xA0: bytes(range(0x35, 0x35 + 27))}
 
@@ -3036,6 +3182,8 @@ class FixV32Start(BridgeStart, AdvertiseHbr2):
     power-up (a wake from sleep, boot, a Game/Desktop switch) works with HBR2 and
     the panel reader built in."""
 
+    OWN_ONLY = True    # its own tests only: the inherited ones run in the classes that ship
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -3048,6 +3196,8 @@ class FixV32Start(BridgeStart, AdvertiseHbr2):
 class FixV32Reads(PanelReads):
     """E25: every E24 reader test on the combined image (nothing is held: the
     reader only runs asleep after our own sleep, the hold only at power-up)."""
+
+    OWN_ONLY = True    # its own tests only: the inherited ones run in the classes that ship
 
     @classmethod
     def setUpClass(cls):
@@ -3188,6 +3338,8 @@ class PanelWrites(FixV32Reads):
     selection adds 9F group + DCS long write per entry, then 9F 01, right after
     the wake's own B4 write (unlocked, page 1, before video mode)."""
 
+    OWN_ONLY = True    # its own tests only: the inherited ones run in the classes that ship
+
     # AYN's dtsi, verbatim (timing@3 = 90 Hz, timing@4 = 60 Hz)
     AYN = {90: ("9F 01", "B3 00 E0 40 10 A8 00", "9F 07", "B2 04 10 08 0C 04 00 C4",
                 "D3 55 80 80 55 80 B0 00 9C 00 00 00 00 00 00 00", "CB 01 01 01 01 04 06 1C"),
@@ -3322,6 +3474,8 @@ class PanelDiag(PanelWrites):
     out; 2: the same just after display on; anything else: nothing) and the
     reader skip in DPCD 0x37E (asks for skip + length, keeps the last length)."""
 
+    OWN_ONLY = True    # its own tests only: the inherited ones run in the classes that ship
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -3413,9 +3567,149 @@ class PanelDiag(PanelWrites):
             ocm_patch.build(self.stock, panel_diag=True, **options)
 
 
+class Hardening(PanelDiag):
+    """--hardening (E41): the 2026-12-22 review's fixes. Only its own tests and the
+    writes' plain-wake and list tests run (the rest are switched off below)."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        image = ocm_patch.Image(cls.stock)
+        cls.labels = ocm_patch.patch_panel_restart(image, True, True, True, None, True, True, True, True, True,
+                                                   True, True, True, reads=True, writes=True, diag=True,
+                                                   raw=True, harden=True)
+        cls.data = image.finish()
+
+    @staticmethod
+    def _rewrite_on(x, address, nth, value):
+        """From the nth read of `address` on, the host has rewritten it to `value`."""
+        base = type(x)
+
+        class Rewritten(base):
+            seen = 0
+
+            def __getitem__(self, a):
+                if a == address:
+                    Rewritten.seen += 1
+                    if Rewritten.seen == nth:
+                        bytearray.__setitem__(self, a, value)
+                return base.__getitem__(self, a)
+        x.__class__ = Rewritten
+
+    def test_a_list_rewritten_mid_entry_sends_no_long_write(self):
+        listing = ocm_patch.encode_writes(((7, 0xB2, (1, 2, 3)),), 29)
+        for new in (0, 1, 0x20, 0xFF):
+            with self.subTest(length=new):
+                cpu, st = self.machine(instructions_per_tick=400)
+                x = _PanelXdata(0x10000, lambda: st["ticks"], self.REPLIES)
+                x[:] = cpu.xdata
+                cpu.xdata = x
+                x[ocm_patch.ASLEEP], x[0xC034] = 1, 1
+                x[ocm_patch.WRITES_SELECT] = 0xFF
+                x[ocm_patch.WRITES_LIST:ocm_patch.WRITES_LIST + 29] = bytes(listing).ljust(29, b"\xee")
+                x[ocm_patch.WRITES_SENT] = 7
+                self._rewrite_on(x, ocm_patch.WRITES_LIST, 2, new)   # after the check, before the packet
+                x.log.clear()
+                cpu.call(self.labels["restart"], 80_000_000)
+                e11 = self.e11_wake()
+                b4 = next(i for i in range(e11.index((0x6C, 0x019F15)) + 1, len(e11)) if e11[i][0] == 0x6C) + 1
+                group_then_back = [(0x6C, 7 << 16 | 0x9F15), (0x6C, ocm_patch.PAGE_1[1])]
+                self.assertEqual(self.dsi_writes(cpu), e11[:b4] + group_then_back + e11[b4:])
+                self.assertEqual(st["max_sp"] <= 0xEF + 8, True)
+
+    def test_a_list_rewritten_to_a_valid_length_still_sends_it(self):
+        listing = ocm_patch.encode_writes(((7, 0xB2, (1, 2, 0)),), 29)   # its last byte doubles as the end
+        cpu, st = self.machine(instructions_per_tick=400)
+        x = _PanelXdata(0x10000, lambda: st["ticks"], self.REPLIES)
+        x[:] = cpu.xdata
+        cpu.xdata = x
+        x[ocm_patch.ASLEEP], x[0xC034] = 1, 1
+        x[ocm_patch.WRITES_SELECT] = 0xFF
+        x[ocm_patch.WRITES_LIST:ocm_patch.WRITES_LIST + 29] = bytes(listing).ljust(29, b"\xee")
+        self._rewrite_on(x, ocm_patch.WRITES_LIST, 2, 4)          # 5 -> 4: B2 1 2, checked again, then the end
+        x.log.clear()
+        cpu.call(self.labels["restart"], 80_000_000)
+        e11 = self.e11_wake()
+        b4 = next(i for i in range(e11.index((0x6C, 0x019F15)) + 1, len(e11)) if e11[i][0] == 0x6C) + 1
+        self.assertEqual(self.dsi_writes(cpu), e11[:b4] + self.packets(((7, 0xB2, (1, 2)),)) + e11[b4:])
+
+    def test_a_read_length_grown_mid_read_stays_in_the_reply_area(self):
+        replies = dict(self.REPLIES)
+        replies[0xA2] = bytes(range(0x10, 0x10 + 0xF0))
+        cpu, _ = self.asleep(reads=((0xA2, 8),), replies=replies)
+        x = cpu.xdata
+        before = bytes(x[0x1300:0x1330]) + bytes(x[ocm_patch.READS_LIST:ocm_patch.READS_LIST + 2])
+        self._rewrite_on(x, ocm_patch.READS_LIST + 1, 2, 0xF0)    # rt_next checked 8; pr_read reads 0xF0
+        self.probe_pass(cpu)
+        self.assertEqual(bytes(x[ocm_patch.READS_DATA:ocm_patch.READS_DATA_END]), replies[0xA2][:32])
+        after = bytes(x[0x1300:0x1330]) + bytes(x[ocm_patch.READS_LIST:ocm_patch.READS_LIST + 1])
+        self.assertEqual(after, before[:-1])   # the wrap would hit 0x1300-0x132F (brightness, zones) and the list
+        self.assertEqual(x[ocm_patch.STATE], 0xA1)
+
+    # the brightness poll, as NativeBrightness runs it
+    ready, request, run_pass, levels = (NativeBrightness.ready, staticmethod(NativeBrightness.request),
+                                        NativeBrightness.run_pass, NativeBrightness.levels)
+
+    def test_a_driver_level_of_zero_sends_the_bottom(self):
+        cpu, _ = self.ready()
+        self.request(cpu, 0)
+        self.assertEqual(self.run_pass(cpu), [ocm_patch.brightness_table()[0]])
+        self.assertEqual(self.run_pass(cpu), [])
+
+    def test_raw_zero_sends_the_bottom_and_raw_still_works(self):
+        for raw, expected in ((0, ocm_patch.brightness_table()[0]), (0x0001, 0x0001), (0x0A00, 0x0A00),
+                              (0x1FFF, 0x1FFF), (0xE000, ocm_patch.brightness_table()[0])):
+            with self.subTest(raw=hex(raw)):
+                cpu, _ = self.ready()
+                self.request(cpu, ocm_patch.RAW_MARK << 24 | raw)
+                self.assertEqual(self.run_pass(cpu), [expected])
+
+    def test_driver_levels_unchanged(self):
+        table = ocm_patch.brightness_table()
+        for millinits in (1, 1000, 150_000, 496_000, 0xFFFFFFFF):
+            with self.subTest(millinits=millinits):
+                cpu, _ = self.ready()
+                self.request(cpu, millinits)
+                self.assertEqual(self.run_pass(cpu), [table[min(millinits >> 9, len(table) - 1)]])
+
+    def test_needs_fix_v37s_options(self):
+        with self.assertRaisesRegex(ocm_patch.PatchError, "--hardening"):
+            ocm_patch.build(self.stock, hardening=True, **self.OPTIONS)
+
+    def test_e41_is_e40_plus_hardening(self):
+        e41 = ocm_patch.build(self.stock, **bridge.E41_OPTIONS).finish()
+        e40 = ocm_patch.build(self.stock, **bridge.E40_OPTIONS).finish()
+        self.assertEqual(bridge.check_image(e41), [])
+        caps = bytes([0x90, 0x10, 0x01, 0x74, 0x14, 0xF0, 0xA3, 0x74, 0xC2, 0xF0])   # 14 c2 before HPD
+        self.assertEqual((e41.count(caps), e40.count(caps)), (1, 0))
+        self.assertEqual(e41.count(bytes([0x70, 0x51, 0x09, 0, 0, 0x70, 0, 0x8B, 0, 0])), 3)
+        self.assertEqual(e41[0x102], 0xCC)
+
+    def test_caps_written_before_the_edid_copy(self):
+        e41 = ocm_patch.build(self.stock, **bridge.E41_OPTIONS)
+        data = e41.finish()
+        cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = bytearray(0x10000)
+        cpu.xdata[ocm_patch.LINK_CAPS:ocm_patch.LINK_CAPS + 2] = b"\x0a\x82"   # the EC's
+        cpu.hooks[ocm_patch.TABLE_LOAD] = lambda c: None
+        hook = data[ocm_patch.EDID_CALL + 1] << 8 | data[ocm_patch.EDID_CALL + 2]
+        cpu.call(hook, 100_000)
+        self.assertEqual(bytes(cpu.xdata[ocm_patch.LINK_CAPS:ocm_patch.LINK_CAPS + 2]), bytes(ocm_patch.HBR2_CAPS))
+        self.assertNotEqual(bytes(cpu.xdata[ocm_patch.EDID_BUFFER:ocm_patch.EDID_BUFFER + 8]), bytes(8))
+
+
+for _name in dir(PanelDiag):
+    if _name.startswith("test") and _name not in Hardening.__dict__ and _name not in (
+            "test_nothing_selected_wakes_exactly_as_before", "test_host_list", "test_slot_0_is_e29s_place"):
+        setattr(Hardening, _name, None)
+
+
 class PanelOsc(PanelWrites):
     """E31 (--panel-osc 06): E29 plus 9F 0F, CE 06, 9F 01 in every wake, at E29's
     place and before the selected writes (so a test list can still override it)."""
+
+    OWN_ONLY = True    # its own tests only: the inherited ones run in the classes that ship
 
     OSC = [(0x6C, 0x0F9F15), (0x6C, 0x06CE15), (0x6C, 0x019F15)]
 
@@ -3756,9 +4050,6 @@ class PanelTestsScaler(_InMode, PanelScaler):
         cls.labels, cls.data = _tests_image(cls.stock)
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
-
 
 @unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
 class OwnEdid(unittest.TestCase):
@@ -3976,3 +4267,77 @@ class EdidModes(unittest.TestCase):
             ocm_patch.build(stock, own_edid=True, edid_modes=[60, 85])     # 85 needs --advertise-hbr2
         with self.assertRaises(ocm_patch.PatchError):
             ocm_patch.build(stock, own_edid=True, edid_colour="spec")
+
+
+@unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
+class FixV38(WakeFixes, NoDimmingStart):
+    """The release itself: the sleep/wake (E42) and bridge start-up suites, every inherited
+    test, on the exact Fix v3.8 image (bridge.FIX_V3_OPTIONS). Brightness tests check the
+    release's own table, read out of the image. The few tests below whose premise the
+    release changes on purpose are left to the classes that test that change."""
+
+    CHANGED = {
+        "test_level_zero_never_changes_the_panel": "--hardening sends the bottom for 0 (Hardening tests it)",
+        "test_table_is_bounded_and_rises": "about the default 0x280-0x900 table (MeasuredBrightness covers the release's)",
+        "test_levels_reach_the_panel_and_are_limited": "checks the default table's 0x280-0x900 bounds; "
+                                                       "test_release_levels_reach_the_panel does it here",
+        "test_release_is_command_mode_then_host_then_the_proven_start":
+            "compares with the plain v2 start; the release adds HBM1, the ELVSS byte and the writes slots",
+        "test_start_up_clears_the_counters_and_v2_is_unchanged":
+            "rebuilds Fix v2 byte for byte, which the release's table swapped in here would change",
+        "test_start_up_clears_everything_and_older_builds_are_unchanged":
+            "rebuilds E5 byte for byte, which the release's table swapped in here would change",
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        image = ocm_patch.build(cls.stock, **bridge.FIX_V3_OPTIONS)
+        cls.labels = image.labels
+        cls.data = image.finish()
+        at = cls.labels["bl_table"]
+        cls.table = [cls.data[at + 2 * i] << 8 | cls.data[at + 2 * i + 1] for i in range(ocm_patch.BL_TABLE_ENTRIES)]
+
+    def setUp(self):
+        original = ocm_patch.brightness_table
+        ocm_patch.brightness_table = lambda *a, **k: list(self.table)      # the release's own curve
+        self.addCleanup(setattr, ocm_patch, "brightness_table", original)
+
+    def test_is_the_release_image(self):
+        self.assertEqual(hashlib.sha256(self.data).hexdigest(), bridge.FIX_V3_SHA256)
+
+    def test_release_table(self):
+        self.assertEqual((self.table[0], self.table[-1]), (0x0005, 0x0B6B))
+        self.assertEqual(self.table, sorted(self.table))
+
+    def test_release_levels_reach_the_panel(self):
+        for millinits in (1, 1000, 150_000, 300_000, 520_000, 524_287, 0xFFFFFF, 0xFFFFFFFF):
+            with self.subTest(millinits=millinits):
+                cpu, _ = self.ready()
+                self.request(cpu, millinits)
+                self.assertEqual(self.run_pass(cpu), [self.table[min(millinits >> 9, len(self.table) - 1)]])
+                self.assertEqual(self.run_pass(cpu), [])
+
+
+for _name, _why in FixV38.CHANGED.items():
+    setattr(FixV38, _name, None)
+
+def wanted(case):
+    """False for a test a class only inherits when it is marked OWN_ONLY (a build that
+    doesn't ship: its own tests still run; the inherited ones run in the classes that do)."""
+    cls = type(case)
+    return not (cls.__dict__.get("OWN_ONLY") and case._testMethodName not in cls.__dict__)
+
+
+def load_tests(loader, standard_tests, pattern):
+    def cases(suite):
+        for item in suite:
+            if isinstance(item, unittest.TestSuite):
+                yield from cases(item)
+            else:
+                yield item
+    return unittest.TestSuite(c for c in cases(standard_tests) if wanted(c))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

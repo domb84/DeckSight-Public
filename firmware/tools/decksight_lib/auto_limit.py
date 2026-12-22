@@ -41,7 +41,7 @@ from . import abm_stats, brightness, brightness_power as bp, features, refresh a
 from .brightness_power import ocm_patch
 
 E38_NAME = "DeckSight E38 brightness"
-HBM1_NAMES = (E38_NAME, "DeckSight E39 brightness", "DeckSight Fix v3.7")     # 53 E0 and raw levels: the bar tests run on these
+HBM1_NAMES = (E38_NAME, "DeckSight E39 brightness", "DeckSight Fix v3.7", "DeckSight E40", "DeckSight E41", "DeckSight E42", "DeckSight Fix v3.8")     # 53 E0 and raw levels: the bar tests run on these
 DRIVER_TOP = ocm_patch.DBV_HBM1_SAFE     # what E38 sends at 100% on the slider
 TOP = 0x0FFF                    # the light is flat above about 0x1000
 # Light at each level: MEASURED_LIGHT, then the phone's 10% box readings (2026-12-18) x 419/370,

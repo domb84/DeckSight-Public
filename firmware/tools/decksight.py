@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """DeckSight bridge fix: install it, check it, test it, or go back to stock.
 
-  sudo python3 firmware/tools/decksight.py install           flash Fix v3.7 and the 40-85 Hz Game Mode script
+  sudo python3 firmware/tools/decksight.py install           flash Fix v3.8 and the 40-85 Hz Game Mode script
   sudo python3 firmware/tools/decksight.py status            which bridge firmware runs, and whether it works
   sudo python3 firmware/tools/decksight.py backup            save the bridge firmware to ~/decksight-bridge
   sudo python3 firmware/tools/decksight.py restore           put the stock bridge firmware back
@@ -29,8 +29,10 @@
   sudo python3 firmware/tools/decksight.py test auto-limit  dropped prototype (E38): dims by picture content
                                                               (--watch only measures, any firmware)
   sudo python3 firmware/tools/decksight.py test auto-limit-speed  how fast auto-limit reacts, at 85 Hz (FLICKERS)
-  sudo python3 firmware/tools/decksight.py test auto-limit-check  E38/E39/Fix v3.7: where do rolling bars start? --max finds the highest safe top
-  sudo python3 firmware/tools/decksight.py test bounce           E38/E39/Fix v3.7: a 26% white box bouncing at full level: how long does it hold?
+  sudo python3 firmware/tools/decksight.py test auto-limit-check  E38/E39/Fix v3.7+: where do rolling bars start? --max finds the highest safe top
+  sudo python3 firmware/tools/decksight.py test bounce           E38/E39/Fix v3.7+: a 26% white box bouncing at full level: how long does it hold?
+  sudo python3 firmware/tools/decksight.py test elvss            E38/E39/Fix v3.7+: same light for less load with a smaller ELVSS?
+                                                              (--power: on battery)
        python3 firmware/tools/decksight.py test hdr-video    moving HDR10 video vs its SDR twin in KDE (no sudo)
        python3 firmware/tools/decksight.py menu              controller menu of the no-root tests (Game Mode)
        python3 firmware/tools/decksight.py menu --add-to-steam  add that menu to Steam, with an icon (no sudo)
@@ -57,7 +59,7 @@ from decksight_lib import bridge  # noqa: E402
 TESTS = ("dimming", "wake", "refresh", "adaptive", "adaptive-report", "touch-diag", "touch-timing",
          "picture", "brightness-power", "brightness-steps", "brightness-search", "brightness-floor", "hdr-video",
          "abm-stats", "auto-limit", "auto-limit-speed",
-         "auto-limit-check", "bounce")
+         "auto-limit-check", "bounce", "elvss")
 
 
 def cmd_status(args):
@@ -102,6 +104,9 @@ def cmd_test(args):
     if name == "auto-limit":
         from decksight_lib import auto_limit
         return auto_limit.main(rest)
+    if name == "elvss":
+        from decksight_lib import elvss_test
+        return elvss_test.main(rest)
     if name == "bounce":
         from decksight_lib import bounce_test
         return bounce_test.main(rest)
@@ -146,7 +151,7 @@ def main(argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
-    install = sub.add_parser("install", help="flash Fix v3.7, remove the old services, install the Game Mode script")
+    install = sub.add_parser("install", help="flash Fix v3.8, remove the old services, install the Game Mode script")
     install.add_argument("--build", action="store_true",
                          help="build the image here from your stock backup instead of using firmware/ "
                               "(the SHA-256 must match either way)")

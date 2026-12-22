@@ -399,7 +399,7 @@ KEYS = {103: "up", 544: "up", 106: "up", 547: "up", 13: "up", 78: "up",         
         **{code: f"d{(i + 1) % 10}" for i, code in enumerate(range(2, 12))},
         **{code: f"d{n}" for code, n in ((82, 0), (79, 1), (80, 2), (81, 3), (75, 4), (76, 5), (77, 6),
                                          (71, 7), (72, 8), (73, 9))},
-        14: "back", 28: "enter", 96: "enter"}
+        14: "back", 28: "enter", 96: "enter", 304: "enter"}      # 304 = the gamepad's A
 HAT = {(rs.ABS_HAT0Y, -1): "up", (rs.ABS_HAT0X, 1): "up", (rs.ABS_HAT0Y, 1): "down", (rs.ABS_HAT0X, -1): "down"}
 STDIN_KEYS = {"+": "up", "": "up", "-": "down", "x": "compare", "y": "wrctrl", "q": "quit"}
 

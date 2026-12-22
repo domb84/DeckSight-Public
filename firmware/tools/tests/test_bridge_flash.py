@@ -518,5 +518,81 @@ class ProgressBar(unittest.TestCase):
         self.assertIn("done in 1:18", out.text)
 
 
+class ShutdownGuard(unittest.TestCase):
+    """A shutdown, sleep or closed terminal must not cut a flash off half-way (2026-12-22:
+    a shutdown from the Steam menu did: root `poweroff` skips inhibitor locks and
+    SteamOS kills programs after 10 s)."""
+
+    def test_command_runs_in_a_scope_shutdown_waits_for(self):
+        argv = ["/usr/bin/python3", "decksight.py", "write", "x.bin"]
+        command = tool.guard_command(argv, have=lambda name: True)
+        self.assertEqual(command[:2], ["systemd-run", "--scope"])
+        for setting in ("TimeoutStopSec=infinity", "KillSignal=SIGCONT", "SendSIGKILL=no", "SendSIGHUP=no"):
+            self.assertIn(setting, command)
+        at = command.index("systemd-inhibit")
+        self.assertTrue(any("shutdown" in a and "sleep" in a and "handle-power-key" in a for a in command[at:]))
+        self.assertIn("--mode=block", command[at:])
+        self.assertEqual(command[-len(argv):], argv)
+
+    def test_without_systemd_tools_it_runs_as_it_is(self):
+        argv = ["python3", "decksight.py", "write"]
+        self.assertIsNone(tool.guard_command(argv, have=lambda name: False))
+        only_lock = tool.guard_command(argv, have=lambda name: name == "systemd-inhibit")
+        self.assertEqual(only_lock[0], "systemd-inhibit")
+
+    def test_runs_guarded_only_once(self):
+        with unittest.mock.patch.dict(os.environ, {tool.GUARD_ENV: "1"}), \
+                unittest.mock.patch("os.execvpe") as execvpe:
+            tool.inhibit_sleep()
+        execvpe.assert_not_called()
+        with unittest.mock.patch.dict(os.environ, {tool.GUARD_ENV: ""}), \
+                unittest.mock.patch("os.execvpe") as execvpe, \
+                unittest.mock.patch.object(tool.shutil, "which", lambda name: "/usr/bin/" + name):
+            tool.inhibit_sleep()
+        self.assertEqual(execvpe.call_args[0][0], "systemd-run")
+        self.assertEqual(execvpe.call_args[0][2][tool.GUARD_ENV], "1")
+
+    def supplies(self, **entries):
+        import tempfile
+        root = tempfile.mkdtemp()
+        for name, values in entries.items():
+            os.makedirs(os.path.join(root, name))
+            for key, value in values.items():
+                with open(os.path.join(root, name, key), "w") as f:
+                    f.write(value + "\n")
+        return root
+
+    def test_low_battery_without_the_charger_refuses(self):
+        low = self.supplies(ACAD={"type": "Mains", "online": "0"}, BAT1={"type": "Battery", "capacity": "12"})
+        self.assertIn("12%", tool.power_problem(low))
+        charging = self.supplies(ACAD={"type": "Mains", "online": "1"}, BAT1={"type": "Battery", "capacity": "5"})
+        self.assertIsNone(tool.power_problem(charging))
+        fine = self.supplies(ACAD={"type": "Mains", "online": "0"}, BAT1={"type": "Battery", "capacity": "20"})
+        self.assertIsNone(tool.power_problem(fine))
+        self.assertIsNone(tool.power_problem(os.path.join(fine, "missing")))
+
+    def test_signals_during_the_write_wait_for_it(self):
+        import signal
+        before = signal.getsignal(signal.SIGTERM)
+        finished = []
+        with tool.FlashGuard() as guard:
+            os.kill(os.getpid(), signal.SIGTERM)
+            os.kill(os.getpid(), signal.SIGINT)
+            finished.append("write")                    # still running after both signals
+        self.assertEqual(finished, ["write"])
+        self.assertEqual(guard.pending, [signal.SIGTERM, signal.SIGINT])
+        self.assertIs(signal.getsignal(signal.SIGTERM), before)
+        with self.assertRaisesRegex(SystemExit, "SIGTERM after the write"):
+            guard.stop_if_asked()
+        with tool.FlashGuard() as quiet:
+            pass
+        quiet.stop_if_asked()                            # nothing came: carry on
+
+    def test_warning_names_the_time_and_the_power_button(self):
+        image = bytes(tool.OCM_SIZE)
+        self.assertRegex(tool.flash_minutes(image), r"^about \d+ minutes?$")
+        self.assertIn("hold the power button", tool.FLASH_WARNING)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

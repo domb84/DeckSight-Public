@@ -141,6 +141,26 @@ Experiments (D-PHY settings where r04 differs from the Linux driver):
                       instead of 53 61, which caps the panel at about 0x0A00.
                       --brightness-max may then go up to 0x0B80: full-screen
                       white breaks up above about 0x0BC0 (the supply's limit).
+  --elvss-offset HEX  (needs --hbm1) E40: every wake's own 51 09 00 00 00 00
+                      carries this ELVSS offset as its fifth byte (datasheet:
+                      bit 7 on, bit 6 sign, bits 5-0 size): a smaller ELVSS,
+                      less pixel power. 84-8C only (2026-12-19: 8D and up wrong
+                      when dim, C4/C8 add load). The bridge's 3-byte level writes
+                      leave it alone. The EC's boot start-up doesn't carry it.
+  --hardening         E41: fixes from the 2026-12-22 code review, on Fix
+                      v3.7's options; none changes when or how the panel
+                      wakes. The writes list's length is checked again after
+                      it is re-read; a read reply can't run past 0x135F; raw
+                      brightness 0 and a driver level of 0 send the table's
+                      bottom (at a wake, 0 still means never set); with
+                      --own-edid and --advertise-hbr2, the link caps are also
+                      written before HPD.
+  --wake-fixes        E42: the 2026-12-22 review's sleep/wake fixes, on the
+                      --valve-only design: a screen-off during A1 sleeps an
+                      awake panel; A5 retries a skipped sleep while the panel
+                      is awake and the video still runs; the A5 fallback and
+                      the A6 safety net wake our sleeping panel only with
+                      stable video.
   --brightness-measured  (needs --native-brightness) E38: the table sends
                       the panel level that gives the asked-for light, from the
                       camera measurement (MEASURED_LIGHT), so the driver's
@@ -232,6 +252,7 @@ class Image:
             raise PatchError(f"base is {len(base):#x} bytes, expected {OCM_SIZE:#x}")
         self.data = bytearray(base)
         self.changes = []            # (address, old bytes, new bytes, why)
+        self.labels = {}             # every label placed so far (the emulator tests use them)
         self.free = FREE_START
 
     def put(self, address, old: bytes, new: bytes, why):
@@ -254,6 +275,7 @@ class Image:
             raise PatchError(f"{why}: out of free space")
         self.put(start, b"\xff" * len(code), code, why)
         self.free = start + len(code)
+        self.labels.update(labels)
         return labels
 
     def finish(self) -> bytes:
@@ -329,6 +351,11 @@ WRCTRL_NO_DIMMING = (GEN_HDR, 0x61 << 16 | 0x53 << 8 | 0x15)
 WRCTRL_HBM1 = (GEN_HDR, 0xE0 << 16 | 0x53 << 8 | 0x15)
 HBM1 = "hbm1"                     # restart_records' dimming value for 53 E0
 DBV_HBM1_SAFE = 0x0B80            # only the option's limit: 2026-12-19 it did give bars on full white
+# --elvss-offset (E40): 51h's fifth byte (datasheet p.169). The wake's 51 09 00 00 00 00 is a long write: payload
+# word 51 09 00 00, then 00 00 (the fifth parameter is the second word's byte 1), then the header (6 bytes, 39).
+# test elvss, 2026-12-19/20: 84-8C fine, 8D/8E wrong when dim, 8F bars; C4/C8 (sign bit) add load. 8A/8B: full
+# white clean to 0x0BA0, bars at 0x0BC0; 8B -0.18 W against 8A, very slight purple in very dim greys.
+ELVSS_OFFSETS = range(0x84, 0x8D)
 # E39's top: no bars on any picture. `test auto-limit-check --max`, 85 Hz: 0x0A87 held three 20 s runs
 # after 22 failures in a row above it (the edge drops as the panel is worked); this is 3% less light.
 DBV_E39_TOP = 0x0A6A
@@ -421,6 +448,7 @@ READ_TICKS = 34                   # Galileo 0x41B3: up to 0x22 polls, one per ms
                                   # word anyway. E12 skipped the read on a timeout and got nothing:
                                   # on the Deck the "read FIFO empty" bit stayed set (E13 reads anyway)
 GEN_PLD_DATA = 0x70               # generic payload FIFO (read side), one 32-bit word per pop
+WAKE_51 = ((GEN_PLD_DATA, 0x00000951), (GEN_PLD_DATA, 0x00000000), (GEN_HDR, 0x639))   # --elvss-offset
 PLD_R_EMPTY = 4                   # CMD_PKT_STATUS bit: read payload FIFO empty
 EC_INFO1, DSC_FLAG = 0x01B1, 0x02  # EC panel table byte 0xB1, bit 1 = DSC
 # E20: 0xB1 bits 3-2 = the DSI transmit mode (Analogix's REG_PANEL_TRANS_MODE: 0 non-burst
@@ -847,16 +875,26 @@ def make_edid(name=None, modes=None, colour=None, peak=None):
     return edid
 
 
-def patch_own_edid(image, edid):
-    """Copy `edid` into the EDID buffer at video_init's table load, then load the table."""
+def patch_own_edid(image, edid, caps=None):
+    """Copy `edid` into the EDID buffer at video_init's table load, then load the table.
+    caps (--hardening, E41): also write the link caps there, after the EC's DPCD table
+    and before HPD, so the driver can't read the EC's 2 x 2.7 before the main loop puts
+    2 x 5.4 back (it still does, and still counts)."""
     problems = check_edid(edid)
     if problems:
         raise PatchError("EDID: " + "; ".join(problems))
     data = image.place("edid_data: db " + ", ".join(f"{b:#04x}" for b in edid),
                        "own EDID: the 256 bytes the bridge serves (page-aligned)", align=256)
     page = data["edid_data"] >> 8
+    caps_asm = f"""mov   dptr, #{LINK_CAPS:#06x}       ; E41: 2 x 5.4 Gbps before HPD
+                mov   a, #{caps[0]:#04x}
+                movx  @dptr, a
+                inc   dptr
+                mov   a, #{caps[1]:#04x}
+                movx  @dptr, a
+                """ if caps else ""
     labels = image.place(f"""
-    edid_hook:  mov   dptr, #{EDID_BUFFER:#06x}     ; DPL = index, A and DPTR only (the table load sets both)
+    edid_hook:  {caps_asm}mov   dptr, #{EDID_BUFFER:#06x}     ; DPL = index, A and DPTR only (the table load sets both)
     edid_loop:  mov   dph, #{page:#04x}
                 clr   a
                 movc  a, @a+dptr                    ; edid_data[DPL]
@@ -1042,7 +1080,7 @@ def proven_records():
     return records
 
 
-def restart_records(fast=False, brightness=False, dimming=True):
+def restart_records(fast=False, brightness=False, dimming=True, elvss=None):
     """The proven sequence with one change, as Valve's Galileo firmware does it:
     display-on (DCS 0x29) is sent after video has started (plus ~2 frames),
     not at the end of the init while still in command mode. Sent in command
@@ -1053,6 +1091,13 @@ def restart_records(fast=False, brightness=False, dimming=True):
         if records.count(WRCTRL_R04) != 1:   # once; --hbm1: 53 E0 (dimming off too, HBM1 area)
             raise PatchError("expected exactly one 53 69 in the proven sequence")
         records[records.index(WRCTRL_R04)] = WRCTRL_HBM1 if dimming == HBM1 else WRCTRL_NO_DIMMING
+    if elvss is not None:         # --elvss-offset: the wake's 51 carries it as its fifth byte
+        if elvss not in ELVSS_OFFSETS:
+            raise PatchError(f"--elvss-offset must be 0x84-0x8C, not {elvss:#04x}")
+        at = [i for i in range(len(records) - 2) if tuple(records[i:i + 3]) == WAKE_51]
+        if len(at) != 1:
+            raise PatchError("expected exactly one 51 09 00 00 00 00 in the proven sequence")
+        records[at[0] + 1] = (GEN_PLD_DATA, elvss << 8)
     if records.count(DISPLAY_ON) != 1:
         raise PatchError("expected exactly one display-on in the proven sequence")
     records.remove(DISPLAY_ON)
@@ -1672,12 +1717,12 @@ def _dsc_record_at(records):
     return after
 
 
-def wake_records(fast=False, brightness=False, link_reset=True, linux=False, dimming=True):
+def wake_records(fast=False, brightness=False, link_reset=True, linux=False, dimming=True, elvss=None):
     """The restart without its first part (display off, sleep in, wait): it
     starts at the switch to command mode. Order B keeps the link reset as
     video starts (PWR_UP 0, 5 ms, video mode, PWR_UP 1); order A drops the
     PWR_UP writes and that wait. Nothing else changes."""
-    records = restart_records(fast, brightness, dimming)
+    records = restart_records(fast, brightness, dimming, elvss)
     start = records.index((MODE_CFG, 1))
     wake = records[start:]
     if linux:                     # Linux's wait after sleep out
@@ -2886,11 +2931,143 @@ dsc_one:
 """
 
 
+def _replace_once(source, old, new, what):
+    if source.count(old) != 1:
+        raise PatchError(f"--hardening: {what} not found")
+    return source.replace(old, new)
+
+
+def _harden(source, list_max):
+    """--hardening (E41): fixes from the 2026-12-22 code review, none of which
+    changes when or how the panel wakes.
+    - writes: the entry's length is read again after the 9F group's wait; check
+      that copy too, so a host rewriting DPCD 0x3A1+ mid-wake can't send an
+      over-long packet. A bad entry ends the list (9F 01 is still sent).
+    - reads: never store a reply byte past the reply area (0x1340-0x135F), even
+      if the host grows a length between the check and the read.
+    - brightness: raw 0x5A000000 sends the table's bottom, not 51 00 00 (off);
+      a level of 0 from the driver sends the bottom instead of being ignored.
+      At a wake, 0 still means "never set" and the wake's own level stays."""
+    source = _replace_once(source, """                lcall rt_wait                       ; 9F group
+                mov   a, r2
+                lcall pw_get
+                dec   a""", f"""                lcall rt_wait                       ; 9F group
+                mov   r7, #{list_max}                ; E41: the length again, checked again
+                cjne  r3, #0xff, pw_lim2_rom
+                sjmp  pw_lim2
+    pw_lim2_rom: mov  r7, #{PRESET_SIZE - 1}
+    pw_lim2:    mov   a, r2
+                lcall pw_get
+                mov   r6, a
+                clr   c
+                subb  a, #2
+                jc    pw_bad
+                mov   a, r6
+                add   a, r2
+                jc    pw_bad
+                inc   a
+                jz    pw_bad
+                setb  c
+                subb  a, r7
+                jnc   pw_bad
+                mov   a, r6
+                dec   a""", "the writes' length re-read")
+    source = _replace_once(source, """                lcall rt_wait                       ; DCS long write
+                ljmp  pw_entry""", """                lcall rt_wait                       ; DCS long write
+                ljmp  pw_entry
+    pw_bad:     mov   r2, #1                        ; E41: a group was selected: 9F 01 back
+                ljmp  pw_done""", "the writes' entry loop")
+    source = _replace_once(source, f"""                jc    pr_count
+                mov   dph, #{PROBE_DATA >> 8:#04x}""", f"""                jc    pr_count
+                cjne  r5, #{READS_DATA_END & 0xFF:#04x}, pr_room   ; E41: C = room left
+    pr_room:    jnc   pr_count
+                mov   dph, #{PROBE_DATA >> 8:#04x}""", "the reads' store")
+    source = _replace_once(source, """                mov   r6, a
+                sjmp  bl_out
+    bl_table_level:""", """                mov   r6, a
+                orl   a, r7
+                jnz   bl_out
+                mov   r3, a                         ; E41: raw 0 would switch the panel off: the bottom
+                sjmp  bl_lookup
+    bl_table_level:""", "raw brightness")
+    source = _replace_once(source, """                jz    bl_ret                        ; 0 = never set: keep the panel's own level""",
+                           """                jnz   bl_have
+                mov   a, r1                         ; E41: 0 from the driver = the bottom (R1 = 1);
+                jz    bl_ret                        ; at a wake (R1 = 0), 0 = never set: keep the wake's level
+    bl_have:""", "the brightness zero check")
+    source = _replace_once(source, """                lcall bl_send
+    bl_exit:""", """                mov   r1, #1                        ; E41: a level the driver sent
+                lcall bl_send
+    bl_exit:""", "the brightness poll")
+    source = _replace_once(source, """    rs_bl:      lcall bl_send""", """    rs_bl:      mov   r1, #0                        ; E41: at a wake
+                lcall bl_send""", "the wake's brightness record")
+    return source
+
+
+def _wake_fixes(source):
+    """--wake-fixes (E42): the 2026-12-22 review's sleep/wake fixes.
+    - A screen-off during A1 (the settle after "video stable") with the panel
+      awake sleeps it, as idle and cooldown do. Before, A1 went to A5 without
+      sleeping, so the next video start reset the DSI host under an awake panel.
+      panel_sleep still checks video mode, host running (so never while the
+      start-up hold keeps it in reset), stable video and empty FIFOs. In A3
+      (the pause after the EC's own init) the pause is waited out first.
+    - A5 (waiting while off) retries panel_sleep on every pass while the panel
+      is still awake: a sleep that A1, A4 or idle had to skip (results 0x81-0x84)
+      is sent as soon as the checks pass, while the video still runs.
+    - The A5 fallback (reason 3) and the A6 safety net wake a panel WE put to
+      sleep only once video is stable: a wake without video lit the panel, and
+      the real video start then reset the host under it. The video event's own
+      restart wakes it as before. Awake (or start-up hold) restarts: unchanged."""
+    def rep(old, new, what):
+        nonlocal source
+        if source.count(old) != 1:
+            raise PatchError(f"--wake-fixes: {what} not found")
+        source = source.replace(old, new)
+    rep("ljmp  sm_off\n    sm_a1_on:", "ljmp  sm_off_try\n    sm_a1_on:", "A1's off gate")
+    rep("ljmp  sm_off\n    sm_a3_on:", "ljmp  sm_a3_off\n    sm_a3_on:", "A3's off gate")
+    rep("ljmp  sm_off\n    sm_a5_on:", "ljmp  sm_off_try\n    sm_a5_on:", "A5's off gate")
+    rep("""sm_a5_on:    lcall expired   ; on: count down (restarted while off)
+                jb    acc.7, sm_a5_done
+""", f"""sm_a5_on:    lcall expired   ; on: count down (restarted while off)
+                jb    acc.7, sm_a5_done
+                mov   dptr, #{ASLEEP:#06x}           ; E42: our sleep: wake only with video
+                movx  a, @dptr
+                jz    sm_a5_go
+                mov   a, {STREAM_STABLE:#04x}
+                cjne  a, #0x01, sm_a5_done
+    sm_a5_go:
+""", "A5's fallback")
+    rep("""sm_a6_on:    lcall expired
+                jb    acc.7, sm_a5_done
+""", f"""sm_a6_on:    lcall expired
+                jb    acc.7, sm_a5_done
+                mov   a, {STREAM_STABLE:#04x}         ; E42: wake only with video
+                cjne  a, #0x01, sm_a5_done
+""", "A6's safety net")
+    return source + f"""
+    ; E42: off in A1 or A5: sleep the panel if it is still awake, then A5
+    sm_off_try: mov   dptr, #{ASLEEP:#06x}
+                movx  a, @dptr
+                jz    sm_off_wake
+                ljmp  sm_off
+    sm_off_wake: ljmp sm_off_sleep
+    sm_a3_off:  lcall expired                     ; E42: off after the EC's init: its pause first
+                jb    acc.7, sm_a3_wait
+                ljmp  sm_off_try
+    sm_a3_wait: ljmp  sm_done
+"""
+
+
 def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False, gamma=None, sleep=False,
                         wake=False, linux=False, valve=False, only=False, start=False, hbr2=False,
                         probe=False, scaler=False, dsc=False, reads=False, dimming=True, writes=False,
                         osc=None, test_levels=False, diag=False, top=DBV_MAX, raw=False, tests=False,
-                        bottom=DBV_MIN):
+                        bottom=DBV_MIN, elvss=None, harden=False, wake_fixes=False):
+    if wake_fixes and not (follow and sleep and wake and linux and valve and only):
+        raise PatchError("--wake-fixes is built on the --valve-only design with sleep and the safety net (Fix v3.7)")
+    if harden and not (brightness and raw and writes and reads and diag):
+        raise PatchError("--hardening is built on Fix v3.7's options (native brightness, raw, writes, reads, diag)")
     if tests and not writes:
         raise PatchError("--panel-tests is built on --panel-writes (its mode byte is the writes list's last)")
     if tests and (scaler or dsc):
@@ -3183,7 +3360,7 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
     vs_done:    ret
     """
     def wake_table(link_reset, label):
-        records = wake_records(fast, brightness, link_reset, linux, dimming)
+        records = wake_records(fast, brightness, link_reset, linux, dimming, elvss)
         if scaler or tests:       # the test commands and reads, right after the wake's own 48 03
             if records.count(TEST_AFTER) != 1:
                 raise PatchError("the wake's 48 03 not found")
@@ -3206,7 +3383,7 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
                 records.insert(records.index(DISPLAY_ON) + 1, (WRITES_RECORD, WHEN_AFTER_DISPLAY_ON))
                 records.insert(records.index(SLEEP_OUT), (WRITES_RECORD, WHEN_BEFORE_SLEEP_OUT))
         return records
-    source = _counters_asm(state_machine) + "\n" + follow_rest + routines + "\n" + _table_asm(with_writes(restart_records(fast, brightness, dimming))) + (
+    source = _counters_asm(state_machine) + "\n" + follow_rest + routines + "\n" + _table_asm(with_writes(restart_records(fast, brightness, dimming, elvss))) + (
         wake_table(False, "wake_a_table") + wake_table(True, "wake_b_table") if wake else "")
     if wake:          # the EC's own init (A2) wakes the panel itself
         source = source.replace("mov   r7, #0xa2", f"""mov   dptr, #{ASLEEP:#06x}
@@ -3336,6 +3513,10 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
         if not (valve and only and linux):
             raise PatchError("--bridge-start needs the --valve-only design")
         source = _bridge_start(source, settle, ec_timeout)
+    if harden:
+        source = _harden(source, TESTS_LIST_MAX if tests else WRITES_LIST_MAX)
+    if wake_fixes:
+        source = _wake_fixes(source)
     labels = image.place(source, "panel restart: counters, state machine, restart routine and table")
     if valve:
         for site in VIDEO_EVENT_RESETS:
@@ -3450,7 +3631,8 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
           panel_writes=False, panel_osc=None, brightness_test_levels=False, panel_diag=False,
           brightness_max=None, brightness_raw=False, panel_tests=False, brightness_min=None,
           own_edid=False, edid_name=None, edid_modes=None, edid_colour=None,
-          brightness_measured=False, edid_peak=None, hbm1=False) -> Image:
+          brightness_measured=False, edid_peak=None, hbm1=False, elvss_offset=None,
+          hardening=False, wake_fixes=False) -> Image:
     if panel_scaler and panel_dsc:
         raise PatchError("--panel-dsc replaces --panel-scaler's test: use one")
     if panel_reads and (panel_scaler or panel_dsc):
@@ -3504,6 +3686,11 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
             raise PatchError("--hbm1 replaces the wake's 53 69/61: it needs --no-panel-dimming (53 E0 has dimming off)")
         if not native_brightness:
             raise PatchError("--hbm1 needs --native-brightness")
+    if elvss_offset is not None:
+        if not hbm1:
+            raise PatchError("--elvss-offset needs --hbm1 (tested only with 53 E0)")
+        if elvss_offset not in ELVSS_OFFSETS:
+            raise PatchError(f"--elvss-offset must be 0x84-0x8C, not {elvss_offset:#04x}")
     if brightness_max is not None and brightness_max > DBV_PANEL_CAP and not hbm1:
         raise PatchError(f"--brightness-max above {DBV_PANEL_CAP:#06x} needs --hbm1 (53 61 caps the panel there)")
     if brightness_max is not None or brightness_min is not None:
@@ -3571,7 +3758,9 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
                                              diag=panel_diag,
                                              top=DBV_MAX if brightness_max is None else brightness_max,
                                              raw=brightness_raw, tests=panel_tests,
-                                             bottom=DBV_MIN if brightness_min is None else brightness_min)   # + counters
+                                             bottom=DBV_MIN if brightness_min is None else brightness_min,
+                                             elvss=elvss_offset, harden=hardening,
+                                             wake_fixes=wake_fixes)   # + counters
     elif probe_counters:
         patch_probe_counters(image)
     if native_brightness:
@@ -3590,7 +3779,7 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
             raise PatchError("--clean-reset needs --panel-restart (it uses the tick wait)")
         patch_clean_reset(image, restart_labels["wait_tick"])
     if edid is not None:
-        patch_own_edid(image, edid)
+        patch_own_edid(image, edid, caps=HBR2_CAPS if hardening and advertise_hbr2 else None)
     image.finish()
     return image
 
@@ -3705,6 +3894,12 @@ def main(argv=None):
     parser.add_argument("--edid-peak", type=float, metavar="NITS",
                         help=f"with --own-edid: the EDID's peak brightness (r04: 496.7; E38: {EDID_PEAK_E38}); "
                              "the driver's brightness maximum follows it")
+    parser.add_argument("--elvss-offset", type=lambda t: int(t, 16), metavar="HEX",
+                        help="with --hbm1: every wake's 51 carries this ELVSS offset (84-8C; E40: 8B)")
+    parser.add_argument("--wake-fixes", action="store_true",
+                        help="E42: sleep in A1, retry skipped sleeps in A5, backup wakes only with video")
+    parser.add_argument("--hardening", action="store_true",
+                        help="E41: the 2026-12-22 code review's fixes (writes/reads lengths, brightness 0, caps before HPD)")
     parser.add_argument("--stop-wait", type=lambda t: int(t, 0), help="experiment: PHY_STOP_WAIT_TIME")
     parser.add_argument("--clock-noncontinuous", action="store_true", help="experiment: LPCLK_CTRL = 3")
     parser.add_argument("--burst", action="store_true", help="experiment: DSI burst video mode")
@@ -3736,7 +3931,8 @@ def main(argv=None):
                       own_edid=args.own_edid, edid_name=args.edid_name,
                       edid_modes=args.edid_modes, edid_colour=args.edid_colour,
                       brightness_measured=args.brightness_measured, edid_peak=args.edid_peak,
-                      hbm1=args.hbm1)
+                      hbm1=args.hbm1, elvss_offset=args.elvss_offset,
+                      hardening=args.hardening, wake_fixes=args.wake_fixes)
     except PatchError as error:
         sys.exit(f"error: {error}")
     data = bytes(image.data)
