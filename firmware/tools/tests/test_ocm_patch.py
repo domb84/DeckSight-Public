@@ -4115,10 +4115,10 @@ class OwnEdid(unittest.TestCase):
 
 @unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
 class OwnPanelTable(unittest.TestCase):
-    """--own-panel-table (experimental, emulator-verified): clear 0x01:0x92 (bit 3 breaks
-    dsi_pll_setup 0x13C0 on stock panel_id=2), write r04's 21-byte panel timing table
-    (0x01:0x9D..0xB1, 0x9E last) inside edid_hook before TABLE_LOAD and HPD, and extend
-    state A2's EC-finish timeout to STOCK_EC_TIMEOUT_MS."""
+    """--own-panel-table (experimental; HW-tested on stock F7A0133 panel_id=1, panel_id=2
+    emulated): clear 0x01:0x92 (bit 3 breaks dsi_pll_setup 0x13C0 on stock panel_id=2),
+    write r04's 21-byte panel timing table (0x01:0x9D..0xB1, 0x9E last) inside edid_hook
+    before TABLE_LOAD and HPD, and extend state A2's EC-finish timeout to STOCK_EC_TIMEOUT_MS."""
 
     OPTIONS = dict(bridge.FIX_V3_OPTIONS, own_panel_table=True)
     STOCK_P1_TIMING = bytes.fromhex("20032000140014000005100002001a00")

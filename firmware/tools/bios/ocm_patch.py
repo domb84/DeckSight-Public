@@ -197,9 +197,9 @@ Experiments (D-PHY settings where r04 differs from the Linux driver):
   --edid-peak NITS    with --own-edid: the EDID's peak brightness (HDR block,
                       max CLL and max FALL; r04: 496.7). The driver's brightness
                       maximum follows max FALL (E38: 419 -> the driver's 416).
-  --own-panel-table   EXPERIMENTAL (emulator-verified, not yet hardware-tested
-                      on stock Valve BIOS). Needs --own-edid, --bridge-start,
-                      --advertise-hbr2 and --hardening: clears OCM option bits
+  --own-panel-table   EXPERIMENTAL (hardware-tested on stock Valve F7A0133
+                      panel_id=1; panel_id=2 0x01:0x92 clear emulator-verified).
+                      Needs --own-edid, --bridge-start, --advertise-hbr2 and
                       (0x01:0x92 = 0x00; stock Valve F7A0133 EC panel_id=2 sets
                       bit 3 = 0x08, which alters dsi_pll_setup 0x13C0), writes
                       r04's 21-byte panel timing table (0x01:0x9D-0xB1, with
@@ -3959,9 +3959,10 @@ def main(argv=None):
                         help="the bridge serves its own EDID (r04's, see --edid-name) instead of the one the "
                              "EC pushes from the BIOS")
     parser.add_argument("--own-panel-table", action="store_true",
-                        help="experimental (emulator-verified): with --own-edid, --bridge-start, --advertise-hbr2 "
-                             "and --hardening, clear 0x01:0x92, write r04's panel timing table (0x01:0x9D-0xB1, "
-                             f"0x9E last) before TABLE_LOAD and HPD, and extend A2's EC wait to {STOCK_EC_TIMEOUT_MS} ticks")
+                        help="experimental (HW-tested on stock F7A0133 panel_id=1; panel_id=2 emulated): with "
+                             "--own-edid, --bridge-start, --advertise-hbr2 and --hardening, clear 0x01:0x92, write "
+                             "r04's panel timing table (0x01:0x9D-0xB1, 0x9E last) before TABLE_LOAD and HPD, and "
+                             f"extend A2's EC wait to {STOCK_EC_TIMEOUT_MS} ticks")
     parser.add_argument("--edid-name", metavar="TEXT",
                         help=f"with --own-edid: the EDID's monitor name (max {EDID_NAME_MAX} characters)")
     parser.add_argument("--edid-modes", metavar="HZ,HZ,...",
