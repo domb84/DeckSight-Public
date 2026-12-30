@@ -197,6 +197,19 @@ Experiments (D-PHY settings where r04 differs from the Linux driver):
   --edid-peak NITS    with --own-edid: the EDID's peak brightness (HDR block,
                       max CLL and max FALL; r04: 496.7). The driver's brightness
                       maximum follows max FALL (E38: 419 -> the driver's 416).
+  --own-panel-table   EXPERIMENTAL (hardware-tested on stock Valve F7A0133
+                      panel_id=1; panel_id=2 0x01:0x92 clear emulator-verified).
+                      Needs --own-edid, --bridge-start, --advertise-hbr2 and
+                      --hardening: clears OCM option bits (0x01:0x92 = 0x00;
+                      stock Valve F7A0133 EC panel_id=2 sets bit 3 = 0x08,
+                      which alters dsi_pll_setup 0x13C0), writes r04's 21-byte
+                      panel timing table (0x01:0x9D-0xB1, with notify byte
+                      0x01:0x9E written last) inside video_init's table-load
+                      hook (0x2078, before TABLE_LOAD and HPD; requires EC
+                      0x01:0x9E bit 6 set as on F7A0133), and extends state
+                      A2's EC-finish timeout from EC_TIMEOUT_MS (1000 ticks)
+                      to STOCK_EC_TIMEOUT_MS (2000 ticks) for stock EC's
+                      167-204 DCS blocks in state 0x13.
   --stop-wait N      PHY_STOP_WAIT_TIME (DSI 0xA4 bits 8-15) = N instead of
                       0 (Linux dw-mipi-dsi: 0x20). The DSI set-up (0x0103)
                       builds 0xA4 from the lane count with the other bytes
@@ -361,6 +374,7 @@ ELVSS_OFFSETS = range(0x84, 0x8D)
 DBV_E39_TOP = 0x0A6A
 DISPLAY_ON_DELAY_MS = 40          # ~2 frames of video before display-on
 SETTLE_MS, EC_TIMEOUT_MS, POST_EC_MS, COOLDOWN_MS = 250, 1000, 100, 500
+STOCK_EC_TIMEOUT_MS = 2000        # --own-panel-table: stock Valve EC sends 167-204 DCS blocks in state 0x13
 FIFO_TICKS = 20
 
 # --fast-restart (fix4, released as Fix v1). Wait values are ticks (1.13 ms each).
@@ -721,6 +735,32 @@ R04_EDID = bytes.fromhex(
     "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
     "0000000000000000000000000000002a")
 
+OCM_OPTS = 0x0192                 # OCM option bits (stock panel_id=2 sets bit 3 = 0x08, read by dsi_pll_setup 0x13C0)
+PANEL_TABLE_BASE = 0x019D         # contiguous panel table 0x019D..0x01B1 (21 bytes)
+PANEL_TABLE_SIZE = 0x01B1 - PANEL_TABLE_BASE + 1
+# r04's 21-byte ANX OCM panel table (0x01:0x9D..0xB1), matching decksight_panel.OcmConfig():
+# 80 Hz, notify 0xC0/0x7B, 1080x1920 (H 136/1/24, V 20/1/15), 4 lanes, non-burst sync events.
+R04_PANEL_TABLE = bytes.fromhex("50c07b38048800010018008007140001000f000c44")
+
+
+def panel_table_bytes(config=None) -> bytes:
+    """Contiguous 21-byte ANX OCM panel table (0x01:0x9D..0xB1) from decksight_panel.OcmConfig."""
+    import decksight_panel as panel
+    raw = panel.ocm_table(panel.OcmConfig() if config is None else config)
+    entries = {}
+    for i in range(0, len(raw), 2):
+        reg, val = raw[i], raw[i + 1]
+        if (reg, val) == (0xFF, 0xFF):
+            break
+        addr = 0x0100 | reg
+        if addr in entries:
+            raise PatchError(f"duplicate panel table register {addr:#06x}")
+        entries[addr] = val
+    expected = set(range(PANEL_TABLE_BASE, PANEL_TABLE_BASE + PANEL_TABLE_SIZE))
+    if set(entries) != expected:
+        raise PatchError(f"panel table registers mismatch: got {sorted(hex(r) for r in entries)}")
+    return bytes(entries[r] for r in range(PANEL_TABLE_BASE, PANEL_TABLE_BASE + PANEL_TABLE_SIZE))
+
 
 def edid_checksum_fix(edid):
     """Each 128-byte block's last byte makes the block sum to 0 (mod 256)."""
@@ -875,17 +915,46 @@ def make_edid(name=None, modes=None, colour=None, peak=None):
     return edid
 
 
-def patch_own_edid(image, edid, caps=None):
+def patch_own_edid(image, edid, caps=None, panel_table=None):
     """Copy `edid` into the EDID buffer at video_init's table load, then load the table.
     caps (--hardening, E41): also write the link caps there, after the EC's DPCD table
     and before HPD, so the driver can't read the EC's 2 x 2.7 before the main loop puts
-    2 x 5.4 back (it still does, and still counts)."""
+    2 x 5.4 back (it still does, and still counts).
+    panel_table (--own-panel-table): also clear OCM_OPTS (0x01:0x92) and write the
+    21-byte panel timing table (0x01:0x9D..0xB1) before TABLE_LOAD and HPD."""
     problems = check_edid(edid)
     if problems:
         raise PatchError("EDID: " + "; ".join(problems))
+    if panel_table is not None and len(panel_table) != PANEL_TABLE_SIZE:
+        raise PatchError(f"panel table is {len(panel_table)} bytes, expected {PANEL_TABLE_SIZE}")
+    if panel_table is not None and (panel_table[1] & 0xC0) != 0xC0:
+        raise PatchError(f"panel table 0x01:0x9E ({panel_table[1]:#04x}) must keep bits 7:6 (0xC0) set")
     data = image.place("edid_data: db " + ", ".join(f"{b:#04x}" for b in edid),
                        "own EDID: the 256 bytes the bridge serves (page-aligned)", align=256)
     page = data["edid_data"] >> 8
+    panel_asm = ""
+    if panel_table is not None:
+        # Write 0x01:0x9E (MISC_NOTIFY_OCM0) last, matching decksight_panel.ocm_table order.
+        lines = [
+            f"mov   dptr, #{OCM_OPTS:#06x}        ; clear OCM option bits (stock panel_id=2 sets bit 3 = 0x08)",
+            "clr   a",
+            "movx  @dptr, a",
+            f"mov   dptr, #{PANEL_TABLE_BASE:#06x}        ; own panel table (0x01:0x9D, then 0x9F..0xB1, 0x9E last)",
+            "clr   a" if panel_table[0] == 0 else f"mov   a, #{panel_table[0]:#04x}",
+            "movx  @dptr, a",
+            f"mov   dptr, #{PANEL_TABLE_BASE + 2:#06x}",
+        ]
+        for i, b in enumerate(panel_table[2:]):
+            lines.append("clr   a" if b == 0 else f"mov   a, #{b:#04x}")
+            lines.append("movx  @dptr, a")
+            if i + 1 < len(panel_table) - 2:
+                lines.append("inc   dptr")
+        lines += [
+            f"mov   dptr, #{PANEL_TABLE_BASE + 1:#06x}        ; MISC_NOTIFY_OCM0 last",
+            "clr   a" if panel_table[1] == 0 else f"mov   a, #{panel_table[1]:#04x}",
+            "movx  @dptr, a",
+        ]
+        panel_asm = "\n                ".join(lines) + "\n                "
     caps_asm = f"""mov   dptr, #{LINK_CAPS:#06x}       ; E41: 2 x 5.4 Gbps before HPD
                 mov   a, #{caps[0]:#04x}
                 movx  @dptr, a
@@ -893,8 +962,11 @@ def patch_own_edid(image, edid, caps=None):
                 mov   a, #{caps[1]:#04x}
                 movx  @dptr, a
                 """ if caps else ""
+    why = ("own EDID + panel table: write our panel table and copy our EDID over the EC's, then the stock table load"
+           if panel_table is not None else
+           "own EDID: copy it over the EC's, then the stock table load")
     labels = image.place(f"""
-    edid_hook:  {caps_asm}mov   dptr, #{EDID_BUFFER:#06x}     ; DPL = index, A and DPTR only (the table load sets both)
+    edid_hook:  {panel_asm}{caps_asm}mov   dptr, #{EDID_BUFFER:#06x}     ; DPL = index, A and DPTR only (the table load sets both)
     edid_loop:  mov   dph, #{page:#04x}
                 clr   a
                 movc  a, @a+dptr                    ; edid_data[DPL]
@@ -904,9 +976,11 @@ def patch_own_edid(image, edid, caps=None):
                 mov   a, dpl
                 jnz   edid_loop
                 ljmp  {TABLE_LOAD:#06x}
-""", "own EDID: copy it over the EC's, then the stock table load")
-    _redirect(image, EDID_CALL, TABLE_LOAD, labels["edid_hook"], 0x12,
-              "video_init table load -> serve our own EDID first (after the EC's push, before HPD)")
+""", why)
+    redirect_why = ("video_init table load -> write our panel table and serve our own EDID first (after the EC's push, before HPD)"
+                    if panel_table is not None else
+                    "video_init table load -> serve our own EDID first (after the EC's push, before HPD)")
+    _redirect(image, EDID_CALL, TABLE_LOAD, labels["edid_hook"], 0x12, redirect_why)
     return {**data, **labels}
 
 DBV_MIN, DBV_MAX = 0x280, 0x900   # decksight-brightnessctrl's range: the default top level
@@ -1400,7 +1474,7 @@ def patch_brightness_init(image: Image, advertise: bool, follow=False, sleep=Fal
     return labels
 
 
-def _follow_asm(sleep=False, wake=False, linux=False, valve=False):
+def _follow_asm(sleep=False, wake=False, linux=False, valve=False, ec_timeout_ms=EC_TIMEOUT_MS):
     """--follow-panel-enable: (gate, rest). The gate goes in front of every
     decision in A1, A3 and A4: if the driver has switched the panel off, the
     current video is going away, so wait in A5 for the next "video stable"
@@ -1408,7 +1482,7 @@ def _follow_asm(sleep=False, wake=False, linux=False, valve=False):
     off period (about 0.5 s or more) outlasts a restart, so an off period that
     starts during a restart is still seen afterwards. Nothing the restart does
     changes the signal, so it can't trigger itself."""
-    follow, ec_timeout = _ticks(FOLLOW_MS), _ticks(EC_TIMEOUT_MS)
+    follow, ec_timeout = _ticks(FOLLOW_MS), _ticks(ec_timeout_ms)
 
     def gate(label, off="sm_off"):
         return f"""mov   dptr, #{PANEL_ENABLE:#06x}
@@ -3063,7 +3137,8 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
                         wake=False, linux=False, valve=False, only=False, start=False, hbr2=False,
                         probe=False, scaler=False, dsc=False, reads=False, dimming=True, writes=False,
                         osc=None, test_levels=False, diag=False, top=DBV_MAX, raw=False, tests=False,
-                        bottom=DBV_MIN, elvss=None, harden=False, wake_fixes=False):
+                        bottom=DBV_MIN, elvss=None, harden=False, wake_fixes=False,
+                        ec_timeout_ms=EC_TIMEOUT_MS):
     if wake_fixes and not (follow and sleep and wake and linux and valve and only):
         raise PatchError("--wake-fixes is built on the --valve-only design with sleep and the safety net (Fix v3.7)")
     if harden and not (brightness and raw and writes and reads and diag):
@@ -3082,7 +3157,7 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
         raise PatchError("--panel-scaler and --panel-dsc are built on --panel-probe (E13)")
     if scaler and dsc:
         raise PatchError("--panel-dsc replaces --panel-scaler's test: use one")
-    gate, follow_rest = _follow_asm(sleep, wake, linux, valve) if follow else ((lambda label, off=None: ""), "")
+    gate, follow_rest = _follow_asm(sleep, wake, linux, valve, ec_timeout_ms) if follow else ((lambda label, off=None: ""), "")
     rs_go = f"""rs_go:      mov   dptr, #{ASLEEP:#06x}       ; asleep since the driver's "off": just wake it
                 movx  a, @dptr
                 jz    rs_full
@@ -3133,7 +3208,7 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
                 ljmp  rs_dsc
     rs_notdsc:  """
     settle_ms = FAST_SETTLE_MS if fast else SETTLE_MS
-    settle, ec_timeout, post_ec, cooldown = (_ticks(m) for m in (settle_ms, EC_TIMEOUT_MS, POST_EC_MS, COOLDOWN_MS))
+    settle, ec_timeout, post_ec, cooldown = (_ticks(m) for m in (settle_ms, ec_timeout_ms, POST_EC_MS, COOLDOWN_MS))
     state_machine = f"""
     sm:         mov   dptr, #{STATE:#06x}
                 movx  a, @dptr
@@ -3512,7 +3587,8 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
     if start:
         if not (valve and only and linux):
             raise PatchError("--bridge-start needs the --valve-only design")
-        source = _bridge_start(source, settle, ec_timeout)
+        # vs_long (waiting for EC to start state 0x11) keeps EC_TIMEOUT_MS; A2 uses ec_timeout_ms
+        source = _bridge_start(source, settle, _ticks(EC_TIMEOUT_MS))
     if harden:
         source = _harden(source, TESTS_LIST_MAX if tests else WRITES_LIST_MAX)
     if wake_fixes:
@@ -3632,7 +3708,10 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
           brightness_max=None, brightness_raw=False, panel_tests=False, brightness_min=None,
           own_edid=False, edid_name=None, edid_modes=None, edid_colour=None,
           brightness_measured=False, edid_peak=None, hbm1=False, elvss_offset=None,
-          hardening=False, wake_fixes=False) -> Image:
+          hardening=False, wake_fixes=False, own_panel_table=False) -> Image:
+    if own_panel_table and not (own_edid and bridge_start and advertise_hbr2 and hardening):
+        raise PatchError("--own-panel-table needs --own-edid, --bridge-start, --advertise-hbr2 and --hardening "
+                         "(stock BIOS also sends LCD EDID, 1.62 Gbps caps and LCD DCS init)")
     if panel_scaler and panel_dsc:
         raise PatchError("--panel-dsc replaces --panel-scaler's test: use one")
     if panel_reads and (panel_scaler or panel_dsc):
@@ -3760,7 +3839,8 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
                                              raw=brightness_raw, tests=panel_tests,
                                              bottom=DBV_MIN if brightness_min is None else brightness_min,
                                              elvss=elvss_offset, harden=hardening,
-                                             wake_fixes=wake_fixes)   # + counters
+                                             wake_fixes=wake_fixes,
+                                             ec_timeout_ms=STOCK_EC_TIMEOUT_MS if own_panel_table else EC_TIMEOUT_MS)   # + counters
     elif probe_counters:
         patch_probe_counters(image)
     if native_brightness:
@@ -3779,7 +3859,8 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
             raise PatchError("--clean-reset needs --panel-restart (it uses the tick wait)")
         patch_clean_reset(image, restart_labels["wait_tick"])
     if edid is not None:
-        patch_own_edid(image, edid, caps=HBR2_CAPS if hardening and advertise_hbr2 else None)
+        patch_own_edid(image, edid, caps=HBR2_CAPS if hardening and advertise_hbr2 else None,
+                       panel_table=R04_PANEL_TABLE if own_panel_table else None)
     image.finish()
     return image
 
@@ -3883,6 +3964,11 @@ def main(argv=None):
     parser.add_argument("--own-edid", action="store_true",
                         help="the bridge serves its own EDID (r04's, see --edid-name) instead of the one the "
                              "EC pushes from the BIOS")
+    parser.add_argument("--own-panel-table", action="store_true",
+                        help="experimental (HW-tested on stock F7A0133 panel_id=1; panel_id=2 emulated): with "
+                             "--own-edid, --bridge-start, --advertise-hbr2 and --hardening, clear 0x01:0x92, write "
+                             "r04's panel timing table (0x01:0x9D-0xB1, 0x9E last) before TABLE_LOAD and HPD, and "
+                             f"extend A2's EC wait to {STOCK_EC_TIMEOUT_MS} ticks")
     parser.add_argument("--edid-name", metavar="TEXT",
                         help=f"with --own-edid: the EDID's monitor name (max {EDID_NAME_MAX} characters)")
     parser.add_argument("--edid-modes", metavar="HZ,HZ,...",
@@ -3932,7 +4018,8 @@ def main(argv=None):
                       edid_modes=args.edid_modes, edid_colour=args.edid_colour,
                       brightness_measured=args.brightness_measured, edid_peak=args.edid_peak,
                       hbm1=args.hbm1, elvss_offset=args.elvss_offset,
-                      hardening=args.hardening, wake_fixes=args.wake_fixes)
+                      hardening=args.hardening, wake_fixes=args.wake_fixes,
+                      own_panel_table=args.own_panel_table)
     except PatchError as error:
         sys.exit(f"error: {error}")
     data = bytes(image.data)

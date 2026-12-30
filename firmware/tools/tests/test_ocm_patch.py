@@ -4113,6 +4113,341 @@ class OwnEdid(unittest.TestCase):
         self.assertTrue(ocm_patch.check_edid(ocm_patch.edid_checksum_fix(bad)))   # not DSO 5001
 
 
+@unittest.skipUnless(os.path.exists(STOCK), "stock OCM image not present")
+class OwnPanelTable(unittest.TestCase):
+    """--own-panel-table (experimental; HW-tested on stock F7A0133 panel_id=1, panel_id=2
+    emulated): clear 0x01:0x92 (bit 3 alters dsi_pll_setup 0x13C0 on stock panel_id=2),
+    write r04's 21-byte panel timing table (0x01:0x9D..0xB1, 0x9E last) inside edid_hook
+    before TABLE_LOAD and HPD, and extend state A2's EC-finish timeout to STOCK_EC_TIMEOUT_MS."""
+
+    OPTIONS = dict(bridge.FIX_V3_OPTIONS, own_panel_table=True)
+    STOCK_P1_TIMING = bytes.fromhex("20032000140014000005100002001a00")
+    STOCK_P2_TIMING = bytes.fromhex("200328000400280000051e0004000800")
+
+    @classmethod
+    def setUpClass(cls):
+        with open(STOCK, "rb") as f:
+            cls.stock = f.read()
+        cls.ref_image = ocm_patch.build(cls.stock, **bridge.FIX_V3_OPTIONS)
+        cls.ref_data = cls.ref_image.finish()
+        cls.image = ocm_patch.build(cls.stock, **cls.OPTIONS)
+        cls.data = cls.image.finish()
+
+    @staticmethod
+    def _seed_xdata(opts, frame_rate, timing, info0, info1, caps, edid):
+        x = bytearray(b"\xa5" * 0x10000)
+        x[ocm_patch.OCM_OPTS] = opts
+        x[0x019D] = frame_rate
+        x[0x019E] = 0xC0
+        x[0x019F] = 0x7B
+        x[0x01A0:0x01B0] = timing
+        x[0x01B0] = info0
+        x[0x01B1] = info1
+        x[ocm_patch.LINK_CAPS:ocm_patch.LINK_CAPS + 2] = caps
+        x[ocm_patch.EDID_BUFFER:ocm_patch.EDID_BUFFER + 256] = edid
+        return x
+
+    @staticmethod
+    def _run_edid_hook(image_data, xdata, stub_table_load=False, run_pll=False):
+        cpu = Cpu(image_data + b"\xff" * (0x10000 - len(image_data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = bytearray(xdata)
+        seen = {}
+        if stub_table_load:
+            cpu.hooks[ocm_patch.TABLE_LOAD] = lambda c: seen.setdefault("sp", c.sfr[0x81])
+        hook = image_data[ocm_patch.EDID_CALL + 1] << 8 | image_data[ocm_patch.EDID_CALL + 2]
+        cpu.call(hook, 500_000)
+        if run_pll:
+            cpu.hooks[0x1BB5] = lambda c: None
+            cpu.hooks[0x3DAB] = lambda c: None
+            cpu.call(0x13C0, 500_000)
+        return cpu, seen
+
+    def test_r04_panel_table_matches_decksight_panel(self):
+        self.assertEqual(len(ocm_patch.R04_PANEL_TABLE), 21)
+        self.assertEqual(ocm_patch.R04_PANEL_TABLE, bytes.fromhex("50c07b38048800010018008007140001000f000c44"))
+        self.assertEqual(ocm_patch.R04_PANEL_TABLE, ocm_patch.panel_table_bytes())
+        with self.assertRaisesRegex(ocm_patch.PatchError, "21"):
+            ocm_patch.patch_own_edid(ocm_patch.Image(self.stock), ocm_patch.R04_EDID, panel_table=b"short")
+        bad_notify = b"\x50\x80" + ocm_patch.R04_PANEL_TABLE[2:]
+        with self.assertRaisesRegex(ocm_patch.PatchError, "0xC0"):
+            ocm_patch.patch_own_edid(ocm_patch.Image(self.stock), ocm_patch.R04_EDID, panel_table=bad_notify)
+
+    def test_options_and_fix_v38_reproducibility(self):
+        for flag in ("own_edid", "bridge_start", "advertise_hbr2", "hardening"):
+            with self.subTest(missing=flag):
+                opts = dict(self.OPTIONS, **{flag: False})
+                with self.assertRaisesRegex(ocm_patch.PatchError, "--own-panel-table"):
+                    ocm_patch.build(self.stock, **opts)
+        self.assertEqual(hashlib.sha256(self.ref_data).hexdigest(), bridge.FIX_V3_SHA256)
+        self.assertEqual(bridge.check_image(self.data), [])
+
+    def test_only_panel_table_hook_ec_timeout_and_crc_change(self):
+        diffs = {i for i in range(len(self.ref_data)) if self.ref_data[i] != self.data[i]}
+        hook = {a for a, _, new, why in self.image.changes if "own EDID + panel table" in why
+                for a in range(a, a + len(new))}
+        ref_hook = {a for a, _, new, why in self.ref_image.changes if "own EDID:" in why
+                    for a in range(a, a + len(new))}
+        restart_range = next(range(a, a + len(new)) for a, _, new, why in self.image.changes
+                             if "panel restart:" in why)
+        timeout_diffs = sorted(i for i in diffs if i in restart_range)
+        # Exactly two 16-bit mov r6/r5 loads (sm_a1 and sm_a5): EC_TIMEOUT_MS -> STOCK_EC_TIMEOUT_MS
+        self.assertEqual(len(timeout_diffs), 4, [hex(i) for i in timeout_diffs])
+        old_t = ocm_patch._ticks(ocm_patch.EC_TIMEOUT_MS)
+        new_t = ocm_patch._ticks(ocm_patch.STOCK_EC_TIMEOUT_MS)
+        self.assertEqual({(self.ref_data[i], self.data[i]) for i in timeout_diffs},
+                         {(old_t >> 8, new_t >> 8), (old_t & 0xFF, new_t & 0xFF)})
+        allowed = hook | ref_hook | set(timeout_diffs) | set(range(0x7FFC, 0x8000))
+        self.assertLessEqual(diffs, allowed)
+
+    def test_stock_panel_tables_become_identical_to_r04_through_table_load(self):
+        r04_x = self._seed_xdata(0x00, 0x50, ocm_patch.R04_PANEL_TABLE[3:19], 0x0C, 0x44, b"\x0a\x82", ocm_patch.R04_EDID)
+        ref_cpu, _ = self._run_edid_hook(self.ref_data, r04_x, stub_table_load=False)
+        ref_edid = bytes(ref_cpu.xdata[ocm_patch.EDID_BUFFER:ocm_patch.EDID_BUFFER + 256])
+
+        cases = (
+            ("panel_id=1", 0x00, self.STOCK_P1_TIMING, b"\x00" * 256),
+            ("panel_id=2", 0x08, self.STOCK_P2_TIMING, b"\xaa" * 256),
+        )
+        for label, opts, timing, stock_edid in cases:
+            with self.subTest(label):
+                x = self._seed_xdata(opts, 0x3C, timing, 0x0C, 0x48, b"\x06\x82", stock_edid)
+                cpu, _ = self._run_edid_hook(self.data, x, stub_table_load=False)
+                self.assertEqual(cpu.xdata[ocm_patch.OCM_OPTS], 0x00)
+                self.assertEqual(bytes(cpu.xdata[0x019D:0x01B2]), ocm_patch.R04_PANEL_TABLE)
+                self.assertEqual(bytes(cpu.xdata[ocm_patch.LINK_CAPS:ocm_patch.LINK_CAPS + 2]), bytes(ocm_patch.HBR2_CAPS))
+                self.assertEqual(bytes(cpu.xdata[ocm_patch.EDID_BUFFER:ocm_patch.EDID_BUFFER + 256]), ref_edid)
+                # Full IRAM + upper IDATA 0x80..0xEF (where TABLE_LOAD stores decoded panel fields)
+                self.assertEqual(bytes(cpu.iram[0x00:0xF0]), bytes(ref_cpu.iram[0x00:0xF0]))
+                self.assertEqual(cpu.iram[0x9B], 0x50)
+                self.assertEqual(cpu.iram[0x9C], 1)
+                self.assertEqual(bytes(cpu.iram[0xB2:0xB4]), b"\x04\x38")
+                self.assertEqual(bytes(cpu.iram[0xB4:0xB6]), b"\x07\x80")
+                for addr in (0x0191, 0x0193, 0x019C, 0x01B2, 0x02FF, 0x0400):
+                    self.assertEqual(cpu.xdata[addr], 0xA5, hex(addr))
+                _, seen = self._run_edid_hook(self.data, x, stub_table_load=True)
+                self.assertEqual(seen["sp"], 0xEF + 2)
+
+        # Verify write order inside edid_hook: 0x01:0x9E (MISC_NOTIFY_OCM0) written last
+        class _Page1Log(bytearray):
+            def __init__(self, init):
+                super().__init__(init)
+                self.writes = []
+
+            def __setitem__(self, addr, val):
+                if isinstance(addr, int) and 0x0100 <= addr <= 0x01FF:
+                    self.writes.append(addr)
+                super().__setitem__(addr, val)
+
+        logged = _Page1Log(x)
+        cpu = Cpu(self.data + b"\xff" * (0x10000 - len(self.data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = logged
+        cpu.hooks[ocm_patch.TABLE_LOAD] = lambda c: None
+        hook = self.data[ocm_patch.EDID_CALL + 1] << 8 | self.data[ocm_patch.EDID_CALL + 2]
+        cpu.call(hook, 500_000)
+        panel_writes = [addr for addr in logged.writes if addr == ocm_patch.OCM_OPTS or 0x019D <= addr <= 0x01B1]
+        self.assertEqual(panel_writes[0], ocm_patch.OCM_OPTS)
+        self.assertEqual(panel_writes[-1], 0x019E)
+        self.assertEqual(set(panel_writes), {ocm_patch.OCM_OPTS} | set(range(0x019D, 0x01B2)))
+
+    def test_dirty_registers_through_full_video_init(self):
+        def run_video_init(image_data, xdata):
+            cpu = Cpu(image_data + b"\xff" * (0x10000 - len(image_data)))
+            cpu.sfr[0x81] = 0xEF
+            cpu.xdata = bytearray(xdata)
+            cpu.hooks[0x1BB5] = lambda c: None
+            cpu.hooks[0x3DAB] = lambda c: None
+            cpu.pc = 0x2069
+            for _ in range(500_000):
+                if cpu.pc == 0x213E:
+                    return cpu
+                if cpu.pc in cpu.hooks:
+                    cpu.hooks[cpu.pc](cpu)
+                    cpu.ret()
+                else:
+                    cpu.step()
+            self.fail(f"video_init did not reach 0x213E (at {cpu.pc:#06x})")
+
+        r04_x = self._seed_xdata(0x00, 0x50, ocm_patch.R04_PANEL_TABLE[3:19], 0x0C, 0x44, b"\x0a\x82", ocm_patch.R04_EDID)
+        ref_cpu = run_video_init(self.ref_data, r04_x)
+
+        # Seed non-matching dirty values in 0x019E (0xFF keeps bit 6 set while setting bits 5/3/1),
+        # 0x019F (0x00), and 0x01B0 (0xFF) so skipped writes cannot pass by coincidence.
+        dirty_x = self._seed_xdata(0x08, 0x3C, self.STOCK_P2_TIMING, 0xFF, 0x48, b"\x06\x82", b"\xaa" * 256)
+        dirty_x[0x019E] = 0xFF
+        dirty_x[0x019F] = 0x00
+        cpu = run_video_init(self.data, dirty_x)
+
+        self.assertEqual(bytes(cpu.xdata), bytes(ref_cpu.xdata))
+        self.assertEqual(bytes(cpu.iram[0x00:0xF0]), bytes(ref_cpu.iram[0x00:0xF0]))
+        self.assertEqual((cpu.xdata[0x0192], cpu.xdata[0x019E], cpu.xdata[0x019F], cpu.xdata[0x01B0], cpu.iram[0x5F]),
+                         (0x00, 0xC0, 0x7B, 0x0C, 0x00))
+
+    def test_clears_ocm_opts_bit3_for_dsi_pll_setup_and_bit1_for_video_init(self):
+        # Seed realistic 60 Hz HBR2 big-endian DP M_VID/N_VID/LINK_BW_SET so dsi_pll_setup
+        # (0x13C0) runs on real timing ratios instead of 0xA5 sentinel bytes.
+        def seed_dp(x):
+            x[0x2290], x[0x2294], x[0x2298] = 0x00, 0x21, 0xF0   # M_VID = 0x0021F0
+            x[0x229C], x[0x22A0], x[0x22A4] = 0x00, 0x80, 0x00   # N_VID = 0x008000
+            x[0x1100] = 0x14                                     # LINK_BW_SET = HBR2 (5.4 Gbps)
+            return x
+
+        # Bit 3 (0x08, what stock Valve panel_id=2 actually writes) is consumed by dsi_pll_setup (0x13C0)
+        r04_x = seed_dp(self._seed_xdata(0x00, 0x50, ocm_patch.R04_PANEL_TABLE[3:19], 0x0C, 0x44, b"\x0a\x82", ocm_patch.R04_EDID))
+        ref_cpu, _ = self._run_edid_hook(self.ref_data, r04_x, stub_table_load=False, run_pll=True)
+        ref_pll = bytes(ref_cpu.xdata[0x20A0:0x20AC])
+        self.assertEqual((ref_pll[0], ref_pll[4], ref_pll[8]), (0x0A, 0xFA, 0xAA))
+
+        # Control: r04 panel table with ONLY 0x01:0x92 = 0x08 diverges in dsi_pll_setup
+        ctrl_x = seed_dp(self._seed_xdata(0x08, 0x50, ocm_patch.R04_PANEL_TABLE[3:19], 0x0C, 0x44, b"\x0a\x82", ocm_patch.R04_EDID))
+        ctrl_cpu, _ = self._run_edid_hook(self.ref_data, ctrl_x, stub_table_load=False, run_pll=True)
+        ctrl_pll = bytes(ctrl_cpu.xdata[0x20A0:0x20AC])
+        self.assertNotEqual(ctrl_pll, ref_pll)
+        self.assertEqual((ctrl_pll[0], ctrl_pll[4], ctrl_pll[8]), (0x0B, 0x01, 0x9A))
+
+        # Fixed: full stock panel_id=2 (including 0x01:0x92 = 0x08) matches r04 across TABLE_LOAD + 0x13C0
+        p2_x = seed_dp(self._seed_xdata(0x08, 0x3C, self.STOCK_P2_TIMING, 0x0C, 0x48, b"\x06\x82", b"\xaa" * 256))
+        p2_cpu, _ = self._run_edid_hook(self.data, p2_x, stub_table_load=False, run_pll=True)
+        self.assertEqual(p2_cpu.xdata[ocm_patch.OCM_OPTS], 0x00)
+        self.assertEqual(bytes(p2_cpu.xdata[0x20A0:0x20AC]), ref_pll)
+        self.assertEqual(bytes(p2_cpu.iram[0x00:0xF0]), bytes(ref_cpu.iram[0x00:0xF0]))
+
+        # Bit 1 (0x02) check at video_init 0x20CD..0x20E0
+        x = self._seed_xdata(0x0A, 0x3C, self.STOCK_P2_TIMING, 0x0C, 0x48, b"\x06\x82", b"\xaa" * 256)
+        raw_cpu = Cpu(self.ref_data + b"\xff" * (0x10000 - len(self.ref_data)))
+        raw_cpu.xdata = bytearray(x)
+        raw_cpu.iram[0x5F] = 0xEE
+        raw_cpu.pc = 0x20CD
+        for _ in range(100):
+            if raw_cpu.pc == 0x20E0:
+                break
+            raw_cpu.step()
+        self.assertEqual(raw_cpu.pc, 0x20E0)
+        self.assertEqual(raw_cpu.iram[0x5F], 0x01)
+
+        cpu, _ = self._run_edid_hook(self.data, x, stub_table_load=True)
+        cpu.iram[0x5F] = 0xEE
+        cpu.pc = 0x20CD
+        for _ in range(100):
+            if cpu.pc == 0x20E0:
+                break
+            cpu.step()
+        self.assertEqual(cpu.pc, 0x20E0)
+        self.assertEqual(cpu.xdata[ocm_patch.OCM_OPTS], 0x00)
+        self.assertEqual(cpu.iram[0x5F], 0x00)
+
+    @staticmethod
+    def _replay_hold(image_data, labels, events, end_ms):
+        state = {"ticks": 0}
+        cpu = Cpu(image_data + b"\xff" * (0x10000 - len(image_data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = bytearray(0x10000)
+        cpu.xdata[ocm_patch.HOLD] = 2
+        cpu.xdata[0xC004] = 0
+        cpu.xdata[ocm_patch.PANEL_ENABLE] = 1
+        cpu.iram[ocm_patch.STREAM_STABLE] = 1
+        cpu.hooks[ocm_patch.MAIN_LOOP_TARGET] = lambda c: None
+        restarts, stable, queue = [], [], sorted(events, key=lambda e: e[0])
+
+        def apply_until(ticks):
+            while queue and queue[0][0] / 1.13 <= ticks:
+                _, kind = queue.pop(0)
+                if kind == "stable":
+                    stable.append(1)
+                elif kind in ("ec-start", "ec-end"):
+                    cpu.xdata[0xC034] = 1 if kind == "ec-start" else 0
+                elif kind in ("on", "off"):
+                    cpu.xdata[ocm_patch.PANEL_ENABLE] = 1 if kind == "on" else 0
+
+        def restart(c):
+            c.xdata[ocm_patch.HOLD] = 0
+            c.xdata[0xC004] = 1
+            c.xdata[0xC034] = 0
+            restarts.append((state["ticks"] * 1.13, c.xdata[ocm_patch.REASON]))
+
+        cpu.hooks[labels["restart"]] = restart
+        cpu.hooks[labels["wait_tick"]] = lambda c: None
+        while state["ticks"] * 1.13 < end_ms:
+            state["ticks"] += 1
+            apply_until(state["ticks"])
+            cpu.iram[ocm_patch.TICK_RAW] = state["ticks"] & 0xFF
+            while stable:
+                stable.pop()
+                cpu.call(labels["vs_hook"], 10_000)
+            cpu.call(labels["loop_hook"], 100_000)
+        return restarts
+
+    def test_a2_waits_past_r04_ec_timeout_for_slow_stock_ec(self):
+        slow = [(100, "stable"), (130, "ec-start"), (1600, "ec-end")]
+        ref_res = self._replay_hold(self.ref_data, self.ref_image.labels, slow, 3500)
+        self.assertEqual(ref_res[0][1], 5)
+        self.assertLess(ref_res[0][0], 1600)
+
+        pt_res = self._replay_hold(self.data, self.image.labels, slow, 3500)
+        self.assertEqual(pt_res[0][1], 2)
+        self.assertGreater(pt_res[0][0], 1600)
+
+        # sm_a5 -> A2 (panel turned off before ec-start) also uses STOCK_EC_TIMEOUT_MS
+        via_a5 = [(100, "stable"), (110, "off"), (130, "ec-start"), (1600, "ec-end"), (1650, "on")]
+        ref_a5 = self._replay_hold(self.ref_data, self.ref_image.labels, via_a5, 3500)
+        self.assertEqual(ref_a5[0][1], 5)
+        self.assertLess(ref_a5[0][0], 1600)
+
+        pt_a5 = self._replay_hold(self.data, self.image.labels, via_a5, 3500)
+        self.assertEqual(pt_a5[0][1], 2)
+        self.assertGreater(pt_a5[0][0], 1650)
+
+        # Hung EC in A2 still times out cleanly around STOCK_EC_TIMEOUT_MS (in ms, at 1.13 ms/tick)
+        hung = self._replay_hold(self.data, self.image.labels, [(100, "stable"), (130, "ec-start")], 3500)
+        self.assertEqual(hung[0][1], 5)
+        expected_hung_ms = 130 + ocm_patch._ticks(ocm_patch.STOCK_EC_TIMEOUT_MS) * 1.13
+        self.assertTrue(expected_hung_ms - 5 <= hung[0][0] <= expected_hung_ms + 30, (hung[0][0], expected_hung_ms))
+
+        # A1 vs_long (no ec-start) stays at EC_TIMEOUT_MS = 1000 ticks, not STOCK_EC_TIMEOUT_MS
+        no_ec = self._replay_hold(self.data, self.image.labels, [(100, "stable")], 3500)
+        self.assertEqual(no_ec[0][1], 1)
+        expected_vs_ms = 100 + ocm_patch._ticks(ocm_patch.EC_TIMEOUT_MS) * 1.13
+        self.assertTrue(expected_vs_ms - 5 <= no_ec[0][0] <= expected_vs_ms + 30, (no_ec[0][0], expected_vs_ms))
+
+    def test_composes_with_burst(self):
+        burst_data = ocm_patch.build(self.stock, **dict(self.OPTIONS, burst=True)).finish()
+        x = self._seed_xdata(0x08, 0x3C, self.STOCK_P2_TIMING, 0x0C, 0x00, b"\x06\x82", b"\x00" * 256)
+        cpu, _ = self._run_edid_hook(burst_data, x, stub_table_load=False)
+        self.assertEqual(cpu.xdata[ocm_patch.OCM_OPTS], 0x00)
+        self.assertEqual(cpu.xdata[0x01B1], 0x48)
+        self.assertEqual(cpu.iram[0x9C], 2)
+        self.assertEqual(bytes(cpu.xdata[0x019D:0x01B1]), ocm_patch.R04_PANEL_TABLE[:-1])
+
+    def test_cli_and_audit_output(self):
+        import contextlib
+        import io
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = os.path.join(tmp, "out.bin")
+            argv = [
+                STOCK, out_path,
+                "--version-build", hex(bridge.FIX_BUILD), "--name", "DeckSight Fix v3.8",
+                "--panel-restart", "--fast-restart", "--native-brightness", "--advertise-oled",
+                "--follow-panel-enable", "--bridge-start", "--advertise-hbr2", "--panel-reads",
+                "--no-panel-dimming", "--panel-writes", "--panel-diag", "--panel-tests",
+                "--brightness-raw", "--brightness-min", "0x0005", "--brightness-max", "0x0B6B",
+                "--brightness-measured", "--hbm1", "--elvss-offset", "8B", "--hardening",
+                "--wake-fixes", "--own-edid", "--edid-name", "DeckSight",
+                "--edid-modes", "60,85,75,72,50,48", "--edid-colour", "measured",
+                "--edid-peak", "520", "--own-panel-table", "--audit",
+            ]
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = ocm_patch.main(argv)
+            self.assertEqual(rc, 0)
+            with open(out_path, "rb") as f:
+                self.assertEqual(f.read(), self.data)
+            text = buf.getvalue()
+            self.assertIn("own EDID + panel table", text)
+            self.assertIn("write our panel table and serve our own EDID first", text)
+
+
 class MeasuredBrightness(unittest.TestCase):
     """--brightness-measured / --edid-peak (E38): the table sends the level whose measured light
     is the asked-for millinits; the EDID's peak sets the driver's maximum."""
