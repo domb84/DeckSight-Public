@@ -200,15 +200,16 @@ Experiments (D-PHY settings where r04 differs from the Linux driver):
   --own-panel-table   EXPERIMENTAL (hardware-tested on stock Valve F7A0133
                       panel_id=1; panel_id=2 0x01:0x92 clear emulator-verified).
                       Needs --own-edid, --bridge-start, --advertise-hbr2 and
-                      (0x01:0x92 = 0x00; stock Valve F7A0133 EC panel_id=2 sets
-                      bit 3 = 0x08, which alters dsi_pll_setup 0x13C0), writes
-                      r04's 21-byte panel timing table (0x01:0x9D-0xB1, with
-                      notify byte 0x01:0x9E written last) inside video_init's
-                      table-load hook (0x2078, before TABLE_LOAD and HPD;
-                      requires EC 0x01:0x9E bit 6 set as on F7A0133), and
-                      extends state A2's EC-finish timeout from EC_TIMEOUT_MS
-                      (1000 ticks) to STOCK_EC_TIMEOUT_MS (2000 ticks) for
-                      stock EC's 169-206 block writes in state 0x13.
+                      --hardening: clears OCM option bits (0x01:0x92 = 0x00;
+                      stock Valve F7A0133 EC panel_id=2 sets bit 3 = 0x08,
+                      which alters dsi_pll_setup 0x13C0), writes r04's 21-byte
+                      panel timing table (0x01:0x9D-0xB1, with notify byte
+                      0x01:0x9E written last) inside video_init's table-load
+                      hook (0x2078, before TABLE_LOAD and HPD; requires EC
+                      0x01:0x9E bit 6 set as on F7A0133), and extends state
+                      A2's EC-finish timeout from EC_TIMEOUT_MS (1000 ticks)
+                      to STOCK_EC_TIMEOUT_MS (2000 ticks) for stock EC's
+                      167-204 DCS blocks in state 0x13.
   --stop-wait N      PHY_STOP_WAIT_TIME (DSI 0xA4 bits 8-15) = N instead of
                       0 (Linux dw-mipi-dsi: 0x20). The DSI set-up (0x0103)
                       builds 0xA4 from the lane count with the other bytes
@@ -373,7 +374,7 @@ ELVSS_OFFSETS = range(0x84, 0x8D)
 DBV_E39_TOP = 0x0A6A
 DISPLAY_ON_DELAY_MS = 40          # ~2 frames of video before display-on
 SETTLE_MS, EC_TIMEOUT_MS, POST_EC_MS, COOLDOWN_MS = 250, 1000, 100, 500
-STOCK_EC_TIMEOUT_MS = 2000        # --own-panel-table: stock Valve EC sends 169-206 blocks in state 0x13
+STOCK_EC_TIMEOUT_MS = 2000        # --own-panel-table: stock Valve EC sends 167-204 DCS blocks in state 0x13
 FIFO_TICKS = 20
 
 # --fast-restart (fix4, released as Fix v1). Wait values are ticks (1.13 ms each).
@@ -737,6 +738,9 @@ R04_EDID = bytes.fromhex(
 OCM_OPTS = 0x0192                 # OCM option bits (stock panel_id=2 sets bit 3 = 0x08, read by dsi_pll_setup 0x13C0)
 PANEL_TABLE_BASE = 0x019D         # contiguous panel table 0x019D..0x01B1 (21 bytes)
 PANEL_TABLE_SIZE = 0x01B1 - PANEL_TABLE_BASE + 1
+# r04's 21-byte ANX OCM panel table (0x01:0x9D..0xB1), matching decksight_panel.OcmConfig():
+# 80 Hz, notify 0xC0/0x7B, 1080x1920 (H 136/1/24, V 20/1/15), 4 lanes, non-burst sync events.
+R04_PANEL_TABLE = bytes.fromhex("50c07b38048800010018008007140001000f000c44")
 
 
 def panel_table_bytes(config=None) -> bytes:
@@ -748,14 +752,14 @@ def panel_table_bytes(config=None) -> bytes:
         reg, val = raw[i], raw[i + 1]
         if (reg, val) == (0xFF, 0xFF):
             break
-        entries[0x0100 | reg] = val
+        addr = 0x0100 | reg
+        if addr in entries:
+            raise PatchError(f"duplicate panel table register {addr:#06x}")
+        entries[addr] = val
     expected = set(range(PANEL_TABLE_BASE, PANEL_TABLE_BASE + PANEL_TABLE_SIZE))
     if set(entries) != expected:
         raise PatchError(f"panel table registers mismatch: got {sorted(hex(r) for r in entries)}")
     return bytes(entries[r] for r in range(PANEL_TABLE_BASE, PANEL_TABLE_BASE + PANEL_TABLE_SIZE))
-
-
-R04_PANEL_TABLE = panel_table_bytes()
 
 
 def edid_checksum_fix(edid):
@@ -923,6 +927,8 @@ def patch_own_edid(image, edid, caps=None, panel_table=None):
         raise PatchError("EDID: " + "; ".join(problems))
     if panel_table is not None and len(panel_table) != PANEL_TABLE_SIZE:
         raise PatchError(f"panel table is {len(panel_table)} bytes, expected {PANEL_TABLE_SIZE}")
+    if panel_table is not None and (panel_table[1] & 0xC0) != 0xC0:
+        raise PatchError(f"panel table 0x01:0x9E ({panel_table[1]:#04x}) must keep bits 7:6 (0xC0) set")
     data = image.place("edid_data: db " + ", ".join(f"{b:#04x}" for b in edid),
                        "own EDID: the 256 bytes the bridge serves (page-aligned)", align=256)
     page = data["edid_data"] >> 8
