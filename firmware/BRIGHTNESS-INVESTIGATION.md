@@ -21,8 +21,10 @@ In short:
 - **Update (Fix v3.8 and later research):** Fix v3.8 raised the safe full-white
   top to about 520 nits with static ELVSS offset `8B`
   ([POWER-REFERENCE.md](POWER-REFERENCE.md)). Static inspection of Chipone's own
-  ICNA3512 tuning tool later turned up two further untested firmware-only leads:
-  group 12 `IRC` hardware APL/OPR limiting and per-level ELVSS (§10).
+  ICNA3512 tuning tool later turned up two further firmware-only leads:
+  group 12 `IRC` hardware APL/OPR limiting (now **hardware-confirmed** on the
+  Deck in video bypass mode `48 03`; full flat-table bridge ROM prototype next)
+  and per-level ELVSS (§10).
 
 Nits are estimates, good to about 10%: they come from camera and phone readings of
 a small white square, and a completely white screen probably reads lower. They
@@ -455,13 +457,14 @@ Without more power to the panel, about 484 nits is the end of the firmware road.
 - `test auto-limit [--watch] [--limit N]` and `test auto-limit-speed`: the dropped
   helper prototype and its reaction time (§7.3).
 
-## 10. Untested firmware-only leads: group 12 IRC and per-level ELVSS
+## 10. Firmware-only leads: group 12 IRC (hardware-confirmed) and per-level ELVSS
 
-**REF / INF — untested on the Deck.** Static inspection of Chipone's
-`OneSys-3512` tuning tool (`Gamma3512.dll` / `ICNA3512_TOOL`, in
-`github.com/Darcy-Lee/THU_COB_test_macro`) and public Xiaomi `n16t` / Huawei
-`abr` ICNA35xx device trees surfaced two firmware-only mechanisms that weren't
-checked in rounds 1-12.
+**HW / REF / INF.** Static inspection of Chipone's `OneSys-3512` tuning tool
+(`Gamma3512.dll` / `ICNA3512_TOOL`, in `github.com/Darcy-Lee/THU_COB_test_macro`)
+and public Xiaomi `n16t` / Huawei `abr` ICNA35xx device trees surfaced two
+firmware-only mechanisms that weren't checked in rounds 1-12. Group 12 `IRC-GC`
+is now confirmed working live on DeckSight hardware (§10.1); full flat-table
+bridge ROM testing and per-level ELVSS (§10.2) remain next.
 
 ### 10.1 Inverting group 12 (`9F 0C`) `IRC` as a hardware APL/OPR limiter
 
@@ -498,20 +501,47 @@ Two sub-blocks exist inside group 12:
   two DBV bands (**REF**). Harder to map out than `IRC-GC`, but better suited
   for smooth limiting if `IRC-GC` steps visibly between its three APL bins.
 
-**What still needs confirming on hardware:**
+**Hardware test results (2027-01-01, HW):**
 
-- What DeckSight's OTP currently loads into group 12, and whether group 12
-  answers `panel-read` while asleep.
-- Whether `IRC-GC` or `RGBC` runs in this panel's video bypass mode (`48 03`).
-- Whether gain values below `1024` attenuate cleanly and interpolate smoothly
-  across `APL_SET0..2`.
-- Whether `Form_IRC::GC_RegUpload`'s 5-byte write to group 2 `BE`
-  (`5F 1A 04 5F 7F`) is bench-only. GVO G1700 puts a 16-byte timing/power
-  setting at group 2 `BE`, so do not overwrite it blindly.
-- How to write the tables: each `GC0`-`GC8` register is 54 bytes, larger than
-  the bridge's 28-byte RAM test list. RAM prototypes need `9B` parameter
-  offsets ([PANEL-REFERENCE.md](PANEL-REFERENCE.md) §5.1) or a small
-  `ocm_patch.py` test build.
+- **Read-only OTP dump (`panel-read` while asleep, video bypass `48 03`):**
+  Group 12 matches `Gamma3512.dll` / GVO G1700 defaults:
+  - `B7 = F3 C0 C0 1B 1B 00 00` (Data Remap is **already enabled in factory OTP**:
+    `DT_RM_EN=1`, `DT_BOIS_SEL=1`, `GAIN1=GAIN2=0x3C0` = `0.9375×`, `L255 -> L239`).
+  - `BF = 00 00 09 00 14 00 17`, `C0 = 00`, `C1 = 01`.
+  - `C2 = 00 00 02 81 06 DD` (`DBV0 = 0x000`, `DBV1 = 0x502`, `DBV2 = 0xDBA`).
+  - `C3 = 20 40 80` (`12.5% / 25% / 50%`), `C4 = 3F FF FF FF`, `C5 = 58 03`.
+  - `C6` bytes `0..48` are all `77 FF FF` (`0x7FF` = max `2×` gain).
+  - `D0 = 00 00`, `D1 = 00 00`, `D3 = 00 00 00 00 00` (`IRC-FP` registers exist
+    on silicon, zeroed).
+  - Group 2 `BE` reads `0C 00 10 10 00 03 02 07 A4 01 00 00 40 20 00 00` (16/16
+    match to GVO G1700 — confirms `Form_IRC::GC_RegUpload`'s 5-byte `BE` write
+    is bench-only and must not be sent).
+  - Group `A` reads `B2 = 0F 00 01 20 15 46`, `B5 = 00 00 00 00 00 00`.
+- **Live volatile-RAM writes (`panel-write` at wake slot `init`):**
+  - `B7` Data Remap takes effect live (`B7 A3 00 00 1B 1B 00 00` = `0.5×`
+    visibly dimmed the whole screen; `F3 C0 C0 1B 1B 00 00` restored it).
+  - `Sleep In` (`10h`) reloads group 12 from OTP: turning `panel-write` off and
+    cycling the refresh rate restored normal brightness immediately. Group 12
+    writes therefore must run on every wake in bridge ROM, not once at boot.
+  - **`IRC-GC` (`C0 = 01`) is live and APL-switching in video bypass mode
+    (`48 03`):** enabling `C0 = 01` alone with the factory OTP `0x7FF` tables
+    clipped the screen bright (`2×`). Pinning `DBV2` (`C2 = 00..00`), writing
+    `0x100` (`0.25×`) to taps `0..5` of `CE` (`GC8`, `APL >= 50%`), and setting
+    `C0 = 01` kept two small white corner squares at equal brightness against a
+    black background (~4% APL, `GC6` active), and immediately dimmed the
+    bottom-left corner (where taps `0..5` sit on the rotated 9×4 bilinear mesh)
+    when toggling the background to full white (100% APL, `GC8` active).
+
+**What remains to test:**
+
+- Full 54-byte flat `C6`-`CE` tables sent from bridge ROM (`ocm_patch.py`, since
+  each register exceeds the 28-byte RAM test list) — confirming uniform
+  full-screen attenuation with no shading and smooth transitions across
+  `APL_SET0..2`.
+- Full-white vs small-window brightness and the rolling-bar limit at higher DBV
+  (`0x0DAA` / `0x0FFF`).
+- `B7` Data Remap off vs OTP.
+- Per-level `51h` byte 5 ELVSS (§10.2).
 
 ### 10.2 Dynamic per-level ELVSS (`51h` byte 5), paired with `IRC`
 
@@ -539,12 +569,16 @@ and Huawei `abr` writes group 4 after sleep-out (**REF**). Changing `51h` byte 5
 from the bridge is safer to test first, because reading group 4 left the panel
 black here ([POWER-REFERENCE.md](POWER-REFERENCE.md#dont-read-group-4)).
 
-### 10.3 Safe first test sequence
+### 10.3 Test sequence
 
-1. Read-only `panel-read` dump of group 12 (`B7`, `BF`, `C0`-`C5`, start of
-   `C6`, `D0`-`D3`) and group `A` `B5` (skipping group 4).
-2. Volatile-RAM `IRC-GC` check (cleared at power-off): write a flat high-APL
-   attenuation table (for example `0x3FF` at low APL and `0x200` at high APL)
-   and compare a 10% white box against full white.
-3. Per-level `51h` byte 5 test across band boundaries (especially `>= 0x0DBB`),
-   checking for blinks, colour shifts, and the full-grey bar edge from §7.4.
+1. **Done (HW, 2027-01-01):** Read-only `panel-read` dump of group 12 (`B7`,
+   `BF`, `C0`-`C5`, start of `C6`, `D0`-`D3`), group 2 `BE`, and group `A`
+   (`B2`, `B5`), skipping group 4.
+2. **Proof-of-concept done (HW, 2027-01-01):** Volatile-RAM `B7` Data Remap and
+   partial `CE` (`GC8`) `IRC-GC` APL-switching check in video bypass mode
+   (`48 03`). **Next:** full 54-byte flat-table bridge ROM prototype
+   (`ocm_patch.py`), measuring uniform full-screen attenuation, peak highlight
+   nits, and the full-white rolling-bar edge at higher DBV.
+3. **Pending:** Per-level `51h` byte 5 test across band boundaries (especially
+   `>= 0x0DBB`), checking for blinks, colour shifts, and the full-grey bar edge
+   from §7.4.
