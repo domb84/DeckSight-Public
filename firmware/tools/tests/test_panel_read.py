@@ -204,6 +204,9 @@ class PanelWrite(unittest.TestCase):
             self.assertEqual(chunk[0], (12, 0x9B, (off,)))
             self.assertEqual(chunk[-1], (12, 0x9B, (0,)))
             ocm_patch.encode_writes(chunk, ocm_patch.TESTS_LIST_MAX)
+        for name in ("irc-gc-only", "irc-gc-poc", "irc-gc-poc-dbv2"):
+            self.assertIn(name, pw.EXPERIMENTS)
+            ocm_patch.encode_writes(pw.EXPERIMENTS[name][0], ocm_patch.TESTS_LIST_MAX)
         self.assertEqual(pw.main(["irc-load", "--enable", "--dry-run"]), 0)
 
     def test_layout_matches_the_firmware(self):
