@@ -183,9 +183,28 @@ class PanelWrite(unittest.TestCase):
         from decksight_lib import panel_write as pw
         for name, (writes, source, lasts) in pw.EXPERIMENTS.items():
             with self.subTest(name):
-                ocm_patch.encode_writes(writes, ocm_patch.WRITES_LIST_MAX)
+                ocm_patch.encode_writes(writes, ocm_patch.TESTS_LIST_MAX)
                 self.assertTrue(source and lasts)
         self.assertEqual(pw.EXPERIMENTS["hf3"][0], ((0, 0x48, (0x33,)),))
+
+    def test_irc_gc_packing_chunks_and_dry_run(self):
+        from decksight_lib import panel_write as pw
+        self.assertEqual(pw.pack_flat_gc_table(0x7FF), bytes((0x77, 0xFF, 0xFF)) * 18)
+        self.assertEqual(pw.pack_flat_gc_table(0x3FF), bytes((0x33, 0xFF, 0xFF)) * 18)
+        self.assertEqual(pw.pack_flat_gc_table(0x300), bytes((0x33, 0x00, 0x00)) * 18)
+        self.assertEqual(pw.pack_flat_gc_table(0x200), bytes((0x22, 0x00, 0x00)) * 18)
+        for bad in (-1, 0x800, True):
+            with self.subTest(bad=bad), self.assertRaises(pw.WriteError):
+                pw.pack_flat_gc_table(bad)
+        chunks = pw.irc_table_chunks(0xC6, 0x3FF)
+        self.assertEqual(len(chunks), 4)
+        self.assertEqual([c[0][2][0] for c in chunks], [0, 15, 30, 45])
+        self.assertEqual(sum(len(c[1][2]) for c in chunks), 54)
+        for off, chunk in zip((0, 15, 30, 45), chunks):
+            self.assertEqual(chunk[0], (12, 0x9B, (off,)))
+            self.assertEqual(chunk[-1], (12, 0x9B, (0,)))
+            ocm_patch.encode_writes(chunk, ocm_patch.TESTS_LIST_MAX)
+        self.assertEqual(pw.main(["irc-load", "--enable", "--dry-run"]), 0)
 
     def test_layout_matches_the_firmware(self):
         from decksight_lib import panel_write as pw
