@@ -18,6 +18,11 @@ In short:
 - **The DeckSight takes all its power from the Deck's 3.3 V LCD-VDD line**, which
   carried 72 mA for the stock LCD. A separate, stronger supply wire is the likely
   way to go further (§6). It hasn't been tried.
+- **Update (Fix v3.8 and later research):** Fix v3.8 raised the safe full-white
+  top to about 520 nits with static ELVSS offset `8B`
+  ([POWER-REFERENCE.md](POWER-REFERENCE.md)). Static inspection of Chipone's own
+  ICNA3512 tuning tool later turned up two further untested firmware-only leads:
+  group 12 `IRC` hardware APL/OPR limiting and per-level ELVSS (§10).
 
 Nits are estimates, good to about 10%: they come from camera and phone readings of
 a small white square, and a completely white screen probably reads lower. They
@@ -133,8 +138,16 @@ while it sleeps, and by then it shows its power-up values.
     panel settings, and Honor's ACL hook on its Qualcomm phones is an empty stub
   - Motorola's moto g85 (ICNA3508): its config is public, and it sends `53 E0`,
     the level, a refresh switch, DC dimming and local HBM, but no ACL
-  - the kernel trees of Xiaomi, OPPO/OnePlus/realme, Nothing and Transsion: no
-    Chipone OLED panels at all
+  - the kernel trees of Xiaomi (`n16t` / POCO F6 / Redmi Turbo 3,
+    `peridot-dev/android_kernel_xiaomi_sm8635-devicetrees`) and Huawei (`abr` / P50,
+    `0wnerDied/android_kernel_huawei_sm8350`) do have public Chipone ICNA35xx
+    panel configs, and neither enables `55h` ACL either; OPPO/OnePlus/realme,
+    Nothing and Transsion had no Chipone OLED panels at all
+  - Chipone's own `ICNA3512_TOOL` (`Gamma3512.dll` in
+    `Darcy-Lee/THU_COB_test_macro`, inspected statically) has no `55h`/`5Dh`
+    control anywhere and confirms group 5 `BB`-`C6` (`BA` thresholds) is static
+    DBV compensation rather than ACL, while documenting group 12 (`9F 0C`) `IRC`
+    as a programmable hardware APL/OPR pixel-scaling block (§10)
 
   Everyone caps the level in host software instead (Odin: 3413, Pocket Max:
   3515, Motorola: `0x0DBA`, `0x0FFF` in sunlight).
@@ -441,3 +454,97 @@ Without more power to the panel, about 484 nits is the end of the firmware road.
 - `test bounce`: a moving white box at a fixed level, to see how long it holds.
 - `test auto-limit [--watch] [--limit N]` and `test auto-limit-speed`: the dropped
   helper prototype and its reaction time (§7.3).
+
+## 10. Untested firmware-only leads: group 12 IRC and per-level ELVSS
+
+**REF / INF — untested on the Deck.** Static inspection of Chipone's
+`OneSys-3512` tuning tool (`Gamma3512.dll` / `ICNA3512_TOOL`, in
+`github.com/Darcy-Lee/THU_COB_test_macro`) and public Xiaomi `n16t` / Huawei
+`abr` ICNA35xx device trees surfaced two firmware-only mechanisms that weren't
+checked in rounds 1-12.
+
+### 10.1 Inverting group 12 (`9F 0C`) `IRC` as a hardware APL/OPR limiter
+
+In §7.3, dimming by picture content failed because a host helper reacted 16-24 ms
+after scanout, too late to stop rolling bars on a sudden white frame. Group 12
+(`9F 0C`, IR-drop compensation; [PANEL-REFERENCE.md](PANEL-REFERENCE.md) §5.5)
+runs inside the panel chip on every frame with no host polling, no extra
+service, and works in both Game Mode and Desktop Mode.
+
+Panel makers normally use `IRC` to boost pixels on high-APL frames (or
+pre-attenuate low-APL frames with Data Remap at `9F 0C B7`) so glass IR drop
+doesn't dim bright white screens. The gain tables sit in volatile RAM and
+accept attenuation as well as boost (**REF**). Inverting them — unity on low-APL
+frames, below unity on high-APL frames — would make the panel chip itself cap
+large white areas in real time while leaving small highlights bright (**INF**).
+
+Two sub-blocks exist inside group 12:
+
+- **`IRC-GC` (`9F 0C C0` bit 0 `GC_EN`, `C1`-`CE`):** 9 tables (`GC0`-`GC8`:
+  3 DBV thresholds × 3 APL thresholds), each a 9×4 spatial mesh of 36 × 11-bit
+  gain taps (`0..2047`, unity `1024`, unity reset `0x3FF`). `C5` holds the 4-bit
+  RGB weights for per-frame APL (default `58 03`: 5/16 R, 8/16 G, 3/16 B), `C3`
+  holds `APL_SET0..2` (0-255), and `C2` holds `DBV_SET0..2` (`DBV >> 1`).
+  Setting all 36 taps of a table to the same flat value gives spatially uniform
+  attenuation with no shading across the panel (**INF**). Because `IRC` sits
+  before gamma/TCON and scales pixel code (in `GC_Tune1`,
+  `(Lv_target / Lv_meas)^power_k × 1024`), a `0.75×` code scale is roughly
+  `0.53×` linear light.
+- **`IRC-FP` / `RGBC` (`9F 0C C0` bit 1 `RGBC_EN`, `D0`-`E8`):** computes
+  linear-light OPR using `(gray/255)^exp` weighted by 12-bit R/G/B ratios
+  (`D3`), includes temporal smoothing (`D0`: `OPR_cnt_period`, `OPR_step_th`;
+  `D1`: `FP_off_th`) to reduce flicker on fast scene changes, and applies a
+  signed `(a × OPR + b)` curve per grey level (`sign_a_l` / `sign_a_h`) across
+  two DBV bands (**REF**). Harder to map out than `IRC-GC`, but better suited
+  for smooth limiting if `IRC-GC` steps visibly between its three APL bins.
+
+**What still needs confirming on hardware:**
+
+- What DeckSight's OTP currently loads into group 12, and whether group 12
+  answers `panel-read` while asleep.
+- Whether `IRC-GC` or `RGBC` runs in this panel's video bypass mode (`48 03`).
+- Whether gain values below `1024` attenuate cleanly and interpolate smoothly
+  across `APL_SET0..2`.
+- Whether `Form_IRC::GC_RegUpload`'s 5-byte write to group 2 `BE`
+  (`5F 1A 04 5F 7F`) is bench-only. GVO G1700 puts a 16-byte timing/power
+  setting at group 2 `BE`, so do not overwrite it blindly.
+- How to write the tables: each `GC0`-`GC8` register is 54 bytes, larger than
+  the bridge's 28-byte RAM test list. RAM prototypes need `9B` parameter
+  offsets ([PANEL-REFERENCE.md](PANEL-REFERENCE.md) §5.1) or a small
+  `ocm_patch.py` test build.
+
+### 10.2 Dynamic per-level ELVSS (`51h` byte 5), paired with `IRC`
+
+Two measurements already in this repo point the same way:
+
+- In §7.4, holding the panel at **800 nits** (`< 0x0DBB`, band 1, ELVSS
+  −3.0 V) gave **400 nits full grey 3 of 3 times** even before Fix v3.8's `8B`
+  offset, whereas at **1110 nits** (`>= 0x0DBB`, band 0, ELVSS −4.0 V) full
+  grey broke at **240 nits** because −4.0 V burns more power per nit.
+- In [POWER-REFERENCE.md](POWER-REFERENCE.md), `8D` (about 565 nits) and `8E`
+  (about 575 nits) were clean on full white and only broke dim pictures
+  (`< 0x0516`, where ELVSS starts at −2.0 V and runs out of margin at `8C`).
+  Band 1 (−3.0 V) has 10 more steps of room than dim levels, and band 0
+  (`>= 0x0DBB`, −4.0 V) has 20 more steps of room (up to 32 steps).
+
+Sending a brightness-dependent `51h` byte 5 from the bridge — keeping `8A`/`8B`
+when dim and raising the offset in band 1 and band 0, once checked that crossing
+bands causes no blink or colour shift — adds full-white headroom by itself and
+could remove the band 0 −4.0 V efficiency cliff if `IRC` lets DBV run at
+800-1000 nits for small HDR highlights (**INF**).
+
+For reference, Xiaomi `n16t` writes group `F` `B3` ("Group 2 and Group 4 Reload
+Disable") to keep panel-side group 4 (`CC`-`CF`) overrides across sleep-out,
+and Huawei `abr` writes group 4 after sleep-out (**REF**). Changing `51h` byte 5
+from the bridge is safer to test first, because reading group 4 left the panel
+black here ([POWER-REFERENCE.md](POWER-REFERENCE.md#dont-read-group-4)).
+
+### 10.3 Safe first test sequence
+
+1. Read-only `panel-read` dump of group 12 (`B7`, `BF`, `C0`-`C5`, start of
+   `C6`, `D0`-`D3`) and group `A` `B5` (skipping group 4).
+2. Volatile-RAM `IRC-GC` check (cleared at power-off): write a flat high-APL
+   attenuation table (for example `0x3FF` at low APL and `0x200` at high APL)
+   and compare a 10% white box against full white.
+3. Per-level `51h` byte 5 test across band boundaries (especially `>= 0x0DBB`),
+   checking for blinks, colour shifts, and the full-grey bar edge from §7.4.

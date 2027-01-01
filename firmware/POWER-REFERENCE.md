@@ -180,7 +180,12 @@ saves about 0.18 W more at full white. (The slight purple first noted with `8B` 
 - **`8C`**: no room left at dim levels, and no clear saving over `8B`.
 - A cold or ageing panel probably needs more voltage, so it would run out sooner (INF). Not tested.
 - Untested idea: a big offset when bright and a smaller one when dim, sent by the bridge with the level. That
-  needs the panel to take it without a blink.
+  needs the panel to take it without a blink. The band table above shows why this matters most above `0x0516`
+  and especially above `0x0DBB` (band 0, −4.0 V, 32 steps of room against 12 when dim): `8D` and `8E` were
+  clean on full white (about 565-575 nits) and only broke dim pictures. Raising ELVSS in band 0 could also
+  undo the −4.0 V power penalty seen at 1110 nits in [BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md)
+  §7.4 if paired with group 12 `IRC` (§10.2). (Xiaomi `n16t` uses group `F` `B3` to disable group 2/4 OTP
+  reload, but `51h` byte 5 is the safer route over touching group 4 here.)
 
 ### Before a release
 
@@ -250,6 +255,10 @@ Best first.
 6. **Cheap checks**, for information only: `panel-read request --preset ddb` (the module's identity, never read)
    and `--preset errors` after bars (`8Fh`, bits not documented). One read at a time, well away from other
    restarts.
+7. **Group 12 (`9F 0C`) `IRC` hardware APL/OPR limiting and per-level `51h` ELVSS** (untested on the Deck,
+   **REF/INF**): see [BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md) §10 and
+   [PANEL-REFERENCE.md](PANEL-REFERENCE.md) §5.5. Group 12 writes are volatile RAM; start with a read-only
+   `panel-read` dump before trying any write.
 
 Changing ELVSS per brightness band (group 4) could do better than one offset, but the group is
 [risky to touch](#dont-read-group-4) and our panel's values are unknown.
@@ -273,7 +282,7 @@ Documented, but not tried on purpose. Each needs care:
 | ULPS, deep standby | Only with the screen off: see [Low-power modes](#low-power-modes-static-dim-blank-and-asleep) |
 | "Normal mode" (`13h`) | Only means "not partial screen" (DS p.126). Already on |
 | LTPO mode (`63h`) | The command exists (DS p.193: bit 0 on, bit 1 mode control, bits 7-4 one of 16 unexplained modes), but LTPO is a kind of glass, and this module's is LTPS (MOD). The datasheet also calls the chip an "LTPS AMOLED driver IC" (p.7). **Never sent on the Deck**, so this is reasoning, not a test result |
-| ACL, MCL | No missed condition or order found in the datasheet. Rechecked 2026-12-20: one page each (p.177, p.189), allowed in every mode, no enable bit; our byte layout matches; the manufacturer unlock (`9C A5A5`, `FD 5A5A`) is already sent. The ICNA35xx Linux driver merged in June 2026 (AYN, Ayaneo panels) sends no ACL either (SRC). By eye with 8B on (`test elvss --acl-eye`, 2026-12-20): ACL rates 1 and 3, sent at start-up or just after display on, looked the same as 8B alone; MCL 1 was never close to black. Three searches the same day (public code, datasheets and module specs, handheld forums) found no one who has used ACL or MCL on any ICNA35xx. Chipone's public CO5300 datasheet keeps its ACL settings on a separate manufacturer page ("BC/ACL"), with `55h` only an on/off switch, so ours probably needs factory settings we can't see (INF). Chipone's patents (CN110223658A, CN112435636A) describe an ACL that measures each frame inside the chip, starts above a stored threshold and dims to a stored floor; the group 5 `BB` table (100% down to 56%) has that shape, but no public source names the switch. The commented bench script names no group 5 register as ACL; `B8`/`BA` are zeros there and `B9` (`90 78 5A 3C` x3) is unnamed. **Closed for good** |
+| ACL, MCL | No missed condition or order found in the datasheet. Rechecked 2026-12-20: one page each (p.177, p.189), allowed in every mode, no enable bit; our byte layout matches; the manufacturer unlock (`9C A5A5`, `FD 5A5A`) is already sent. The ICNA35xx Linux driver merged in June 2026 (AYN, Ayaneo panels) sends no ACL either (SRC). By eye with 8B on (`test elvss --acl-eye`, 2026-12-20): ACL rates 1 and 3, sent at start-up or just after display on, looked the same as 8B alone; MCL 1 was never close to black. Three searches the same day (public code, datasheets and module specs, handheld forums) found no one who has used ACL or MCL on any ICNA35xx. Chipone's public CO5300 datasheet keeps its ACL settings on a separate manufacturer page ("BC/ACL"), with `55h` only an on/off switch, so ours probably needs factory settings we can't see (INF). Chipone's patents (CN110223658A, CN112435636A) describe an ACL that measures each frame inside the chip, starts above a stored threshold and dims to a stored floor; the group 5 `BB` table (100% down to 56%) has that shape, but no public source names the switch. The commented bench script names no group 5 register as ACL; `B8`/`BA` are zeros there and `B9` (`90 78 5A 3C` x3) is unnamed. Static inspection of Chipone's `ICNA3512_TOOL` (`Gamma3512.dll` in `Darcy-Lee/THU_COB_test_macro`) and Xiaomi `n16t` / Huawei `abr` device trees later agreed: none has `55h`/`5Dh` controls, `Form_Gamma` confirms group 5 `BB`-`C6` (`BA` thresholds) is static DBV compensation rather than ACL, `ACL_MD` in `Form_FPS` is a fingerprint-circle bit, and group `A` `B5` bit 0 is labelled `MACL` after SPR with no tuning form. **Closed for good** |
 | Oscillator as the cause of the bars | Unlikely: the edge follows the total light, in both HBM ranges (HW). One check is left: the bar edge with `panel-write try osc-126` |
 
 The link speeds in our other notes (1.19 and 1.33 Gbps per lane) leave out that 1.23 factor. The real ones are

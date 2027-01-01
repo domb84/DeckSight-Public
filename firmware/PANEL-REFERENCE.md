@@ -13,7 +13,7 @@ place, with how each one is known.
 | **EC** | In the r04 EC firmware (the panel init it sends) |
 | **DS** | The ICNA3512 Preliminary Datasheet V0.00 (Chipone, marked confidential: summarised here, not copied. Copy in github.com/csvke/panel-chipone-icna3512, `reference/ICNA3512/`) |
 | **MOD** | A module datasheet for a 7" 1080x1920 ICNA3512 module: DXQ7D0023 (csvke repo, `datasheet/`) or Hongguang HG070FH002 (hongguangdisplay.com). DeckSight's exact module part number is unknown |
-| **REF** | Reference code for this panel: mainline Linux `panel-chipone-icna35xx.c` (AYN Odin 2 Portal, Ayaneo Pocket DS), AYN's Android tree, Chipone/Visionox "GVO G1700" bench scripts and an RK3288 device tree (csvke repo) |
+| **REF** | Reference code for this panel: mainline Linux `panel-chipone-icna35xx.c` (AYN Odin 2 Portal, Ayaneo Pocket DS), AYN's Android tree, Chipone/Visionox "GVO G1700" bench scripts and an RK3288 device tree (csvke repo), Chipone's `OneSys-3512` tuning tool (`Gamma3512.dll` / `ICNA3512_TOOL` in `github.com/Darcy-Lee/THU_COB_test_macro`, inspected statically), Xiaomi `n16t` (`github.com/peridot-dev/android_kernel_xiaomi_sm8635-devicetrees`, `dsi-panel-n16t-36-0f-0b-dsc-vid.dtsi`) and Huawei `abr` (`github.com/0wnerDied/android_kernel_huawei_sm8350`, `abr_190_d01_6p46_qcom.dtsi`) |
 | **INF** | Our inference. Not proven. |
 
 ## 1. Identity
@@ -299,9 +299,21 @@ these is known to be safe on this panel.
 | 1 | `C7`-`C9` | Stored PPS |
 | 2 | `EF` | GPO map: error flag / TE / touch sync outputs |
 | 4 | `C5`/`C6`/`C8`/`C9` | SWIRE, rails, AVDD/ELVDD, brightness bands |
+| 4 | `CC`-`CF` | Per-band ELVSS control (`15 1F 24 29 29` = −4.0 / −3.0 / −2.5 / −2.0 / −2.0 V in GVO G1700; Huawei `abr` writes them after sleep-out) |
+| 5 | `BA`, `BB`-`C6` | Static per-DBV/per-channel compensation thresholds (`BA`) and tables (`BB`-`C6`), written by `Form_Gamma` (`Gamma3512.dll`) — not ACL |
 | 6 | `F1`-`FF` | Gamma tables |
 | 7 | `B2`-`E5` | PWM/EM pulse counts per mode, DC dimming |
+| `A` | `B2`-`B5`, `BF` | SPR filter tables (GVO G1700); `B5` bit 0 is labelled `MACL` in `Gamma3512.dll` `Form_General` (right after SPR, no tuning form) |
+| `C` | `B7` | Data Remap, 7 bytes (`DT_RM_GAIN1`/`2`, dither, `DT_BOIS_SEL`, `DT_RM_EN` bit 0, `DBV_INTER`, `DBV_THRE`; GVO G1700: `F0 C0 C0 1B 1B 00 00`, "Data Remapping L255 -> L239") |
+| `C` | `BF` | IRC DE gate windows, 7 bytes (leading `00`, then `GC`/`RGBC`/`APB` start and end; `Gamma3512.dll` default `00 00 09 00 14 00 17`) |
+| `C` | `C0` | IRC enables, 1 byte: bit 7 `IRC_EN_DLY`, bit 2 `APB_EN`, bit 1 `RGBC_EN`, bit 0 `GC_EN` |
+| `C` | `C1`-`C5` | `IRC-GC` config: `C1` control (`AD_SET_MASK` bit 7, `SRC_DIR_MODE` bits 3:2, `APL_SET` bit 1, `CLAMP_EN` bit 0; default `01`), `C2` 3 × 11-bit `DBV_SET0..2` (`DBV >> 1`, 6 bytes), `C3` 3 × 8-bit `APL_SET0..2` (3 bytes), `C4` 3 × 10-bit `R/G/B_RATIO_GC` (4 bytes; unity `3F FF FF FF`), `C5` 3 × 4-bit APL weights (2 bytes; default `58 03` = 5/16 R, 8/16 G, 3/16 B) |
+| `C` | `C6`-`CE` | `IRC-GC` gain meshes (`GC0`-`GC8`, 3 DBV × 3 APL = 9 tables × 54 bytes = 36 × 11-bit taps on a 9×4 spatial grid, packed as 18 three-byte pairs `((t0&0x700)>>4)|((t1&0x700)>>8), t0&0xFF, t1&0xFF`; unity `1024` / `0x400`, unity reset `0x3FF` = `33 FF FF`, range `0..2047`) |
+| `C` | `D0`-`E8` | `IRC-FP` / `RGBC` loading-effect (OPR) compensation: `D0` 2 bytes (`OPR_cnt_period` / `OPR_step_th`), `D1` 2 bytes (`FP_off_th`), `D3` 5 bytes (12-bit R/G/B OPR weights), `D4`-`E8` `(gray/255)^exp` linear-light OPR tables and signed `(a * OPR + b)` per-gray curves across two DBV bands |
+| `F` | `B3` | Per-group OTP reload disable (Xiaomi `n16t` writes `B3 02 00 00 00 00 00 00 FF EB` before sleep-out: "Group 2 and Group 4 Reload Disable") |
 | `F` | `CE 22` | Both oscillators at 126 MHz; in every reference init, **not** in r04's |
+
+`Gamma3512.dll` (`Form_General`) lays out the ICNA3512 pixel pipeline as: `MIPI -> DSC -> HW Decoder -> Conv -> R&N -> 3D LUT -> SPR -> MACL -> BOIS F -> BOIS I / Data Remap -> ECC -> BOIS A -> BOIS B -> IRC -> BOIS C / DBI -> BOIS DE / Demura -> BOIS H -> ODC -> CTB -> FPS -> TCON`. Its `Form_IRC::GC_RegUpload` also writes 5 bytes (`5F 1A 04 5F 7F`) to group 2 `BE` before writing group 12, whereas GVO G1700 puts a 16-byte timing/power setting at group 2 `BE`; do not overwrite group 2 `BE` without reading the panel's own bytes first.
 
 Never write manufacturer registers without a known-good source: some hold
 gamma and OTP-backed settings for this one panel.
