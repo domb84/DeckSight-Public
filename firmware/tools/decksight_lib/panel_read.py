@@ -113,6 +113,25 @@ MANUFACTURER = {
     # DSC (Chipone bench script): C6 decoders/slices (11 8A = 2 x 540, 11 88 = 1 x 1080), C7-C9 = PPS bytes 0-87
     (1, 0xC6): (2, "DSC decoders and slice width"), (1, 0xC7): (31, "PPS copy, bytes 0-31 (31 fit after 0A)"),
     (1, 0xC8): (31, "PPS copy, bytes 32-63 (31 fit after 0A)"), (1, 0xC9): (24, "PPS copy, bytes 64-87"),
+    # group 2 BE: Gamma3512.dll GC_RegUpload writes 5 bytes here before group 12,
+    # while GVO G1700 puts a 16-byte timing/power setting here; read before ever touching group 12.
+    (2, 0xBE): (16, "timing/power (GVO 16B; Gamma3512.dll writes 5B)"),
+    # group 10 (SPR / MACL): B5 bit 0 is labelled MACL in Gamma3512.dll Form_General
+    (10, 0xB2): (6, "SPR control (GVO 0F 00 01 20 15 46)"),
+    (10, 0xB5): (6, "SPR table / MACL enable (bit 0 in Gamma3512.dll)"),
+    # group 12 (IRC): hardware APL/OPR pixel scaling from Gamma3512.dll Form_IRC
+    (12, 0xB7): (7, "IRC Data Remap (GVO F0 C0 C0 1B 1B 00 00)"),
+    (12, 0xBF): (7, "IRC DE gate windows (Gamma3512.dll 00 00 09 00 14 00 17)"),
+    (12, 0xC0): (1, "IRC enables (bit 7 dly, 2 APB, 1 RGBC, 0 GC)"),
+    (12, 0xC1): (1, "IRC-GC control (bit 0 CLAMP_EN; default 01)"),
+    (12, 0xC2): (6, "IRC-GC DBV_SET0..2 (3 x 11-bit, DBV >> 1)"),
+    (12, 0xC3): (3, "IRC-GC APL_SET0..2 (3 x 8-bit)"),
+    (12, 0xC4): (4, "IRC-GC R/G/B ratio (default 3F FF FF FF)"),
+    (12, 0xC5): (2, "IRC-GC APL RGB weights (default 58 03)"),
+    **{(12, 0xC6 + i): (18, f"IRC-GC GC{i} taps (first 12 of 36; unity 33 FF FF x6)") for i in range(9)},
+    (12, 0xD0): (2, "IRC-FP OPR_cnt_period / OPR_step_th"),
+    (12, 0xD1): (2, "IRC-FP FP_off_th"),
+    (12, 0xD3): (5, "IRC-FP 12-bit R/G/B OPR weights"),
 }
 # The first read of a run only returns 4 good bytes, then repeats them (B2, B3, CB on the Deck,
 # 2026-12-13; the same registers read fine in second place or later). So every group preset
@@ -141,7 +160,12 @@ GROUP_PRESETS = {name: (group, (FIRST, *reads)) for name, (group, reads) in {
     # image enhancement (group 14): does the panel hold AYN's / Chipone's HDR settings already?
     "hdr-1": (14, ((0xB2, 3), (0xB3, 5), (0xB4, 1), (0xB5, 1), (0xB6, 1), (0xD6, 3))),
     "hdr-2": (14, ((0xB7, 16), (0xB5, 1))),
-    "dsc": (1, ((0xC6, 2), (0xC9, 24)))}.items()}
+    "dsc": (1, ((0xC6, 2), (0xC9, 24))),
+    # group 12 (IRC), group 2 BE, and group 10 (SPR/MACL) read-only probes
+    "irc-1": (12, ((0xB7, 7), (0xBF, 7), (0xC0, 1), (0xC1, 1), (0xC2, 6), (0xC3, 3), (0xC4, 4))),
+    "irc-2": (12, ((0xC5, 2), (0xC6, 18), (0xD0, 2), (0xD1, 2), (0xD3, 5))),
+    "irc-be": (2, ((0xBE, 16),)),
+    "macl": (10, ((0xB2, 6), (0xB5, 6)))}.items()}
 PRESETS = {
     "status": ((0xDA, 1), (0xDB, 1), (0xDC, 1), (0x0A, 1), (0x0E, 1), (0x0F, 1), (0x05, 1), (0x54, 1)),
     "ids": ((0xDA, 1), (0xDB, 1), (0xDC, 1), (0xA0, 27)),
@@ -405,7 +429,7 @@ def main(argv=None):
     req.add_argument("commands", nargs="*", help="hex commands, optionally :length (e.g. 0A 0F A0:27)")
     req.add_argument("--preset", choices=tuple(PRESETS) + tuple(GROUP_PRESETS),
                      help="a ready-made list (E29 group presets: " + ", ".join(GROUP_PRESETS) + ")")
-    req.add_argument("--group", type=int, default=0, help="E29: manufacturer group to read (1, 2, 5, 7 or 15; default 0)")
+    req.add_argument("--group", type=int, default=0, help="E29: manufacturer group to read (1, 2, 5, 7, 10, 12, 14 or 15; default 0)")
     req.add_argument("--skip", type=int, default=0, help="E34: one command, its first SKIP bytes thrown away "
                                                          "(e.g. A2:31 --skip 31 for PPS bytes 31-61)")
     res = sub.add_parser("results", help="show the last reads")
