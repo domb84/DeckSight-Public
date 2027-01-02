@@ -179,8 +179,16 @@ saves about 0.18 W more at full white. (The slight purple first noted with `8B` 
 - **`8B`**: most of the extra saving, one step of room at dim levels.
 - **`8C`**: no room left at dim levels, and no clear saving over `8B`.
 - A cold or ageing panel probably needs more voltage, so it would run out sooner (INF). Not tested.
-- Untested idea: a big offset when bright and a smaller one when dim, sent by the bridge with the level. That
-  needs the panel to take it without a blink.
+- Big offset when bright and smaller when dim: tested live in Band 0 (`0x0F80`,
+  `>= 0x0DBB`, −4.0 V) with `IRC-GC` (**HW, 2027-01-01**): `51h` byte 5 = `0x90`
+  and `0x93` still showed rolling bars on 100% full white, and `0x90` washed out
+  dim Desktop greys (~130 nits, black stayed true black). Staying in Band 1
+  (`< 0x0DBB`, −3.0 V) with plain `8B` ELVSS, `B7` Data Remap off, and `IRC-GC`
+  reached an estimated **~704 nits peak w/ `8B`** (`~778` pre-`8B`, `0x0C38`)
+  under the 60 Hz sudden `0%->100%` edge (~727 nits est. w/ `8B`, ~803 pre-`8B`;
+  uncalibrated, 40–50 Hz untested) ([BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md)
+  §10). (Xiaomi `n16t` uses group `F` `B3` to disable group 2/4 OTP reload, but
+  `51h` byte 5 is the safer route over touching group 4 here.)
 
 ### Before a release
 
@@ -250,6 +258,15 @@ Best first.
 6. **Cheap checks**, for information only: `panel-read request --preset ddb` (the module's identity, never read)
    and `--preset errors` after bars (`8Fh`, bits not documented). One read at a time, well away from other
    restarts.
+7. **Group 12 (`9F 0C`) `IRC` hardware APL limiting and per-level `51h` ELVSS**
+   (**HW/REF/INF**): see [BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md) §10 and
+   [PANEL-REFERENCE.md](PANEL-REFERENCE.md) §5.5. Band-0 `51h` byte 5 = `0x90`/`0x93` still
+   barred on `0x0F80` full white (and washed out dim greys). Band 1 (`< 0x0DBB`, `8B` ELVSS)
+   with `B7` Data Remap off, `IRC-GC` (`ocm_patch.py --irc-abl hdr-band1`), 2-step soft wake,
+   and 1024-millinit brightness table reaches an estimated **~704 nits peak w/ `8B`**
+   (`~778` pre-`8B`, `0x0C38`) / ~405–423 nits full white w/ `8B` (~447–467 pre-`8B`,
+   gamma 2.2) under the 60 Hz 1-frame sudden `0%->100%` edge (~727 nits est. w/ `8B`,
+   ~803 pre-`8B`; uncalibrated, 40–50 Hz and `C5` blue weighting remain to test).
 
 Changing ELVSS per brightness band (group 4) could do better than one offset, but the group is
 [risky to touch](#dont-read-group-4) and our panel's values are unknown.
@@ -273,7 +290,7 @@ Documented, but not tried on purpose. Each needs care:
 | ULPS, deep standby | Only with the screen off: see [Low-power modes](#low-power-modes-static-dim-blank-and-asleep) |
 | "Normal mode" (`13h`) | Only means "not partial screen" (DS p.126). Already on |
 | LTPO mode (`63h`) | The command exists (DS p.193: bit 0 on, bit 1 mode control, bits 7-4 one of 16 unexplained modes), but LTPO is a kind of glass, and this module's is LTPS (MOD). The datasheet also calls the chip an "LTPS AMOLED driver IC" (p.7). **Never sent on the Deck**, so this is reasoning, not a test result |
-| ACL, MCL | No missed condition or order found in the datasheet. Rechecked 2026-12-20: one page each (p.177, p.189), allowed in every mode, no enable bit; our byte layout matches; the manufacturer unlock (`9C A5A5`, `FD 5A5A`) is already sent. The ICNA35xx Linux driver merged in June 2026 (AYN, Ayaneo panels) sends no ACL either (SRC). By eye with 8B on (`test elvss --acl-eye`, 2026-12-20): ACL rates 1 and 3, sent at start-up or just after display on, looked the same as 8B alone; MCL 1 was never close to black. Three searches the same day (public code, datasheets and module specs, handheld forums) found no one who has used ACL or MCL on any ICNA35xx. Chipone's public CO5300 datasheet keeps its ACL settings on a separate manufacturer page ("BC/ACL"), with `55h` only an on/off switch, so ours probably needs factory settings we can't see (INF). Chipone's patents (CN110223658A, CN112435636A) describe an ACL that measures each frame inside the chip, starts above a stored threshold and dims to a stored floor; the group 5 `BB` table (100% down to 56%) has that shape, but no public source names the switch. The commented bench script names no group 5 register as ACL; `B8`/`BA` are zeros there and `B9` (`90 78 5A 3C` x3) is unnamed. **Closed for good** |
+| ACL, MCL | No missed condition or order found in the datasheet. Rechecked 2026-12-20: one page each (p.177, p.189), allowed in every mode, no enable bit; our byte layout matches; the manufacturer unlock (`9C A5A5`, `FD 5A5A`) is already sent. The ICNA35xx Linux driver merged in June 2026 (AYN, Ayaneo panels) sends no ACL either (SRC). By eye with 8B on (`test elvss --acl-eye`, 2026-12-20): ACL rates 1 and 3, sent at start-up or just after display on, looked the same as 8B alone; MCL 1 was never close to black. Three searches the same day (public code, datasheets and module specs, handheld forums) found no one who has used ACL or MCL on any ICNA35xx. Chipone's public CO5300 datasheet keeps its ACL settings on a separate manufacturer page ("BC/ACL"), with `55h` only an on/off switch, so ours probably needs factory settings we can't see (INF). Chipone's patents (CN110223658A, CN112435636A) describe an ACL that measures each frame inside the chip, starts above a stored threshold and dims to a stored floor; the group 5 `BB` table (100% down to 56%) has that shape, but no public source names the switch. The commented bench script names no group 5 register as ACL; `B8`/`BA` are zeros there and `B9` (`90 78 5A 3C` x3) is unnamed. Static inspection of Chipone's `ICNA3512_TOOL` (`Gamma3512.dll` in `Darcy-Lee/THU_COB_test_macro`) and Xiaomi `n16t` / Huawei `abr` device trees later agreed: none has `55h`/`5Dh` controls, `Form_Gamma` confirms group 5 `BB`-`C6` (`BA` thresholds) is static DBV compensation rather than ACL, `ACL_MD` in `Form_FPS` is a fingerprint-circle bit, and group `A` `B5` bit 0 is labelled `MACL` after SPR with no tuning form. **Closed for good** |
 | Oscillator as the cause of the bars | Unlikely: the edge follows the total light, in both HBM ranges (HW). One check is left: the bar edge with `panel-write try osc-126` |
 
 The link speeds in our other notes (1.19 and 1.33 Gbps per lane) leave out that 1.23 factor. The real ones are

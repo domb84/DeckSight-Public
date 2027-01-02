@@ -18,6 +18,15 @@ In short:
 - **The DeckSight takes all its power from the Deck's 3.3 V LCD-VDD line**, which
   carried 72 mA for the stock LCD. A separate, stronger supply wire is the likely
   way to go further (§6). It hasn't been tried.
+- **Update (Fix v3.8 and later research):** Fix v3.8 raised the safe full-white
+  top to about 520 nits with static ELVSS offset `8B`
+  ([POWER-REFERENCE.md](POWER-REFERENCE.md)). Static inspection of Chipone's own
+  ICNA3512 tuning tool later turned up two further firmware-only leads:
+  group 12 `IRC` hardware APL limiting (now **hardware-verified** with `B7`
+  Data Remap off and a 2-step soft wake up to **~704 nits est. peak at `0x0C38`**
+  with `8B` ELVSS [`~778` pre-`8B`] and ~405–423 nits full white w/ `8B`
+  [`~447–467` pre-`8B`], pending `0x0C38` splash-screen, sub-60 Hz, and
+  photometer verification) and per-level ELVSS (§10).
 
 Nits are estimates, good to about 10%: they come from camera and phone readings of
 a small white square, and a completely white screen probably reads lower. They
@@ -133,8 +142,16 @@ while it sleeps, and by then it shows its power-up values.
     panel settings, and Honor's ACL hook on its Qualcomm phones is an empty stub
   - Motorola's moto g85 (ICNA3508): its config is public, and it sends `53 E0`,
     the level, a refresh switch, DC dimming and local HBM, but no ACL
-  - the kernel trees of Xiaomi, OPPO/OnePlus/realme, Nothing and Transsion: no
-    Chipone OLED panels at all
+  - the kernel trees of Xiaomi (`n16t` / POCO F6 / Redmi Turbo 3,
+    `peridot-dev/android_kernel_xiaomi_sm8635-devicetrees`) and Huawei (`abr` / P50,
+    `0wnerDied/android_kernel_huawei_sm8350`) do have public Chipone ICNA35xx
+    panel configs, and neither enables `55h` ACL either; OPPO/OnePlus/realme,
+    Nothing and Transsion had no Chipone OLED panels at all
+  - Chipone's own `ICNA3512_TOOL` (`Gamma3512.dll` in
+    `Darcy-Lee/THU_COB_test_macro`, inspected statically) has no `55h`/`5Dh`
+    control anywhere and confirms group 5 `BB`-`C6` (`BA` thresholds) is static
+    DBV compensation rather than ACL, while documenting group 12 (`9F 0C`) `IRC`
+    as a programmable hardware APL/OPR pixel-scaling block (§10)
 
   Everyone caps the level in host software instead (Odin: 3413, Pocket Max:
   3515, Motorola: `0x0DBA`, `0x0FFF` in sunlight).
@@ -441,3 +458,201 @@ Without more power to the panel, about 484 nits is the end of the firmware road.
 - `test bounce`: a moving white box at a fixed level, to see how long it holds.
 - `test auto-limit [--watch] [--limit N]` and `test auto-limit-speed`: the dropped
   helper prototype and its reaction time (§7.3).
+
+## 10. Firmware-only leads: group 12 IRC (hardware-confirmed) and per-level ELVSS
+
+**HW / REF / INF.** Static inspection of Chipone's `OneSys-3512` tuning tool
+(`Gamma3512.dll` / `ICNA3512_TOOL`, in `github.com/Darcy-Lee/THU_COB_test_macro`)
+and public Xiaomi `n16t` / Huawei `abr` ICNA35xx device trees surfaced two
+firmware-only mechanisms that weren't checked in rounds 1-12. Group 12 `IRC-GC`
+is now confirmed working live on DeckSight hardware (§10.1); full flat-table
+bridge ROM testing and per-level ELVSS (§10.2) remain next.
+
+### 10.1 Inverting group 12 (`9F 0C`) `IRC` as a hardware APL/OPR limiter
+
+In §7.3, dimming by picture content failed because a host helper reacted 16-24 ms
+after scanout, too late to stop rolling bars on a sudden white frame. Group 12
+(`9F 0C`, IR-drop compensation; [PANEL-REFERENCE.md](PANEL-REFERENCE.md) §5.5)
+runs inside the panel chip on every frame with no host polling, no extra
+service, and works in both Game Mode and Desktop Mode.
+
+Panel makers normally use `IRC` to boost pixels on high-APL frames (or
+pre-attenuate low-APL frames with Data Remap at `9F 0C B7`) so glass IR drop
+doesn't dim bright white screens. The gain tables sit in volatile RAM and
+accept attenuation as well as boost (**REF**). Inverting them — unity on low-APL
+frames, below unity on high-APL frames — would make the panel chip itself cap
+large white areas in real time while leaving small highlights bright (**INF**).
+
+Two sub-blocks exist inside group 12:
+
+- **`IRC-GC` (`9F 0C C0` bit 0 `GC_EN`, `C1`-`CE`):** 9 tables (`GC0`-`GC8`:
+  3 DBV thresholds × 3 APL thresholds), each a 9×4 spatial mesh of 36 × 11-bit
+  gain taps (`0..2047`, unity `1024`, unity reset `0x3FF`). `C5` holds the 4-bit
+  RGB weights for per-frame APL (default `58 03`: 5/16 R, 8/16 G, 3/16 B), `C3`
+  holds `APL_SET0..2` (0-255), and `C2` holds `DBV_SET0..2` (`DBV >> 2`, verified
+  in `Gamma3512.dll` `GC_Tune1` IL and on hardware — 13-bit DBV shifted right
+  by 2).
+  Setting all 36 taps of a table to the same flat value gives spatially uniform
+  attenuation with no shading across the panel (**INF**). Because `IRC` sits
+  before gamma/TCON and scales pixel code (in `GC_Tune1`,
+  `(Lv_target / Lv_meas)^power_k × 1024`), a `0.75×` code scale is roughly
+  `0.53×` linear light.
+- **`IRC-FP` / `RGBC` (`9F 0C C0` bit 1 `RGBC_EN`, `D0`-`E8`):** computes
+  linear-light OPR using `(gray/255)^exp` weighted by 12-bit R/G/B ratios
+  (`D3`), includes temporal smoothing (`D0`: `OPR_cnt_period`, `OPR_step_th`;
+  `D1`: `FP_off_th`) to reduce flicker on fast scene changes, and applies a
+  signed `(a × OPR + b)` curve per grey level (`sign_a_l` / `sign_a_h`) across
+  two DBV bands (**REF**). Harder to map out than `IRC-GC`, but better suited
+  for smooth limiting if `IRC-GC` steps visibly between its three APL bins.
+
+**Hardware test results (2027-01-01, HW):**
+
+- **Read-only OTP dump (`panel-read` while asleep, video bypass `48 03`):**
+  Group 12 matches `Gamma3512.dll` / GVO G1700 defaults:
+  - `B7 = F3 C0 C0 1B 1B 00 00` (Data Remap is **already enabled in factory OTP**:
+    `DT_RM_EN=1`, `DT_BOIS_SEL=1`, `GAIN1=GAIN2=0x3C0` = `0.9375×`, `L255 -> L239`).
+  - `BF = 00 00 09 00 14 00 17`, `C0 = 00`, `C1 = 01`.
+  - `C2 = 00 00 02 81 06 DD` (`DBV0 = 0x000`, `DBV1 = 0x0A04`, `DBV2 = 0x1B74`).
+  - `C3 = 20 40 80` (`12.5% / 25% / 50%`), `C4 = 3F FF FF FF`, `C5 = 58 03`.
+  - `C6` bytes `0..48` are all `77 FF FF` (`0x7FF` = max `2×` gain).
+  - `D0 = 00 00`, `D1 = 00 00`, `D3 = 00 00 00 00 00` (`IRC-FP` registers exist
+    on silicon, zeroed).
+  - Group 2 `BE` reads `0C 00 10 10 00 03 02 07 A4 01 00 00 40 20 00 00` (16/16
+    match to GVO G1700 — confirms `Form_IRC::GC_RegUpload`'s 5-byte `BE` write
+    is bench-only and must not be sent).
+  - Group `A` reads `B2 = 0F 00 01 20 15 46`, `B5 = 00 00 00 00 00 00`.
+- **Live volatile-RAM writes (`panel-write` at wake slot `init`):**
+  - `B7` Data Remap takes effect live (`B7 A3 00 00 1B 1B 00 00` = `0.5×`
+    visibly dimmed the whole screen; `F3 C0 C0 1B 1B 00 00` restored it).
+  - `Sleep In` (`10h`) reloads group 12 from OTP: turning `panel-write` off and
+    cycling the refresh rate restored normal brightness immediately. Group 12
+    writes therefore must run on every wake in bridge ROM, not once at boot.
+  - **`IRC-GC` (`C0 = 01`) is live and APL-switching in video bypass mode
+    (`48 03`):** enabling `C0 = 01` alone with the factory OTP `0x7FF` tables
+    clipped the screen bright (`2×`). Pinning `DBV2` (`C2 = 00..00`), writing
+    `0x100` (`0.25×`) to taps `0..5` of `CE` (`GC8`, `APL >= 50%`), and setting
+    `C0 = 01` kept two small white corner squares at equal brightness against a
+    black background (~4% APL, `GC6` active), and immediately dimmed the
+    bottom-left corner (where taps `0..5` sit on the rotated 9×4 bilinear mesh)
+    when toggling the background to full white (100% APL, `GC8` active).
+- **Full 54-byte flat-table bridge ROM prototype (`ocm_patch.py --irc-abl hdr`):**
+  - All nine 54-byte flat `C6`-`CE` tables stream cleanly through the ANX7580 TX
+    FIFO on cold boot and every wake; flat `0x400` unity looks clean and uniform
+    across the whole panel with zero blobs or clipping.
+  - Pinning `DBV2` (`C2 = 00..00`) confirmed uniform full-screen APL dimming
+    across the entire display (visible even on the taskbar outside a windowed
+    browser).
+  - With corrected `DBV >> 2` thresholds (`0x0A00 / 0x0C80 / 0x0F80` ->
+    `02 80 03 20 03 E0`), `APL_SET = 20 58 A0`, `GC3`-`GC5` = `400/390/330`,
+    `GC6`-`GC8` = `400/350/2D0`, and Fix v3.8's `8B` ELVSS:
+    - **`0x0C80` (~700 nits small window)** and **`0x0DAA` (~800 nits small
+      window, top of Band 1 `-3.0 V`)** both survived a sudden black -> **100%
+      full-white** flash cleanly with **zero rolling bars** (**HW**).
+    - **`0x0F80` (~950-1000 nits small window, Band 0 `-4.0 V`)** showed rolling
+      bars on 100% full white (clearing immediately on black), matching the
+      Band-0 `-4.0 V` power cliff from §7.4.
+- **`B7` Data Remap off, 1-frame `IRC-GC` pipeline delay, and 2-step soft wake (HW, 2027-01-01/02):**
+  - **Disabling OTP's `B7` Data Remap (`9F 0C B7 F2 C0 C0 1B 1B 00 00`, `DT_RM_EN = 0`):**
+    (derived from one panel's OTP `F3 C0 C0 1B 1B 00 00` — verify `B7` OTP on
+    other units) recovers ~13.3% linear light (`+15.3%` over OTP's `L255 -> L239`
+    `0.9375×` remap) with clean colors and no clipping, reaching an estimated
+    **~704 nits w/ `8B`** (`~778` pre-`8B`) at `0x0C38` and **~835 nits w/ `8B`**
+    (`~922` pre-`8B`) at `0x0DAA` without leaving Band 1 (`< 0x0DBB`).
+  - **1-frame `IRC-GC` APL pipeline delay & 60 Hz sudden `0%->100%` ceiling:**
+    in video bypass mode (`48 03`, no full-frame buffer), `IRC-GC` measures
+    frame `N`'s APL during scanout and applies gain on frame `N+1` (`16.7 ms`
+    at 60 Hz; **`20–25 ms` at 40–50 Hz**). Confirmed by forcing `C3 = 00 00 00`
+    (removing the frame-0 spike): steady `GC8 = 0x2FA` (**~435 nits est. w/ `8B`**,
+    `~481` pre-`8B`, `B7` off) survived repeated fullscreen `0%->100%` snaps
+    cleanly, whereas active APL switching (`C3 = 30 68 B0`) at `0x0DAA`
+    (**~835 nits est. w/ `8B`**, `~922` pre-`8B`) passed a gradual `10%->100%`
+    sweep yet latched rolling bars on sudden `0%->100%` cuts (both a
+    black-to-white test page and Doom Eternal's white Bethesda splash screen).
+    Stepping down on repeated fullscreen `0%->100%` snaps at **60 Hz** pinned
+    the 1-frame spike limit: **`0x0C93` (~735 nits est. w/ `8B`, ~813 pre-`8B`)**
+    barred 1/5 snaps, and **`0x0C7A` (~727 nits est. w/ `8B`, ~803 pre-`8B`)**
+    was clean 5/5. Capping peak at **`0x0C38` (~704 nits est. w/ `8B`, ~778
+    pre-`8B`, ~4.3% margin)** with `C3 = 30 68 B0` (`19% / 41% / 69%`) gives
+    full-white estimates of **`~405 → 410 → 423 nits` w/ `8B`** (`~447 → 453 →
+    467` pre-`8B` at gamma 2.2, fixing a 70%->80% mid-slider dip; at the
+    panel's ICC `gamma = 2.36`, `DBV1` dips ~5 nits). *All nit figures above
+    `0x09E8` (419 nits camera) are uncalibrated phone-extrapolated estimates
+    adjusted by `× 0.905` for `8B` ELVSS (~9.5% dimming) until photometer-measured.*
+  - **Wake-to-white turn-on surge & 2-step soft wake:** waking (`DPMS off ->
+    on`) directly onto 100% white at `0x0DAA` triggered rolling bars even with
+    `C3 = 00 00 00`, whereas waking at 50% (~`0x0900`) and then jumping straight
+    to `0x0DAA` was clean. Capping pre-`29h` DBV at `<= 0x0900` (leaving dim
+    levels untouched) and stepping to full DBV `~113 ms` after `29h` Display On
+    passed 2/2 full-brightness wake-to-white cycles bar-free.
+  - **Extended brightness table:** using 1024-millinit steps (activates at
+    `--edid-peak >= 525`, covering up to `--edid-peak 1048` / `1040 nits` in the
+    same 2 KB table) lets `--edid-peak 704` (`driver_max_nits = 704`) match the
+    estimated `8B` peak in Game Mode and Desktop Mode.
+
+**What remains to test:**
+
+- Confirming the tuned `0x0C38` (`~704 nits est. w/ 8B`) build on Doom Eternal's
+  white Bethesda splash screen and across 60 Hz `0%->100%` cuts + wake-to-white.
+- Testing **40, 48, and 50 Hz** sudden `0%->100%` cuts (`20–25 ms` 1-frame delay
+  exceeds the ~20 ms overload threshold) and **85 Hz** (`11.76 ms`) headroom.
+- Checking whether `DBV_SET` / `APL_SET` linearly interpolate or step-switch
+  (`0x0AEF` vs `0x0AF0` at 100% white; `68%` vs `69%` APL at `0x0C38`).
+- Measuring fullscreen pure R/G/B bar edges to power-weight `C5` (OTP `58 03`
+  scores pure blue `(0,0,255)` at `18.75% < 19%` `APL_SET0`, bypassing `GC7`/`GC8`).
+- Long-duration soak testing across sleep/wake, Game <-> Desktop switches, and
+  HDR games, plus photometer calibration (with `8B` ON + `B7` OFF) and power measurements.
+
+### 10.2 Dynamic per-level ELVSS (`51h` byte 5), paired with `IRC`
+
+Two measurements already in this repo point the same way:
+
+- In §7.4, holding the panel at **800 nits** (`< 0x0DBB`, band 1, ELVSS
+  −3.0 V) gave **400 nits full grey 3 of 3 times** even before Fix v3.8's `8B`
+  offset, whereas at **1110 nits** (`>= 0x0DBB`, band 0, ELVSS −4.0 V) full
+  grey broke at **240 nits** because −4.0 V burns more power per nit.
+- In [POWER-REFERENCE.md](POWER-REFERENCE.md), `8D` (about 565 nits) and `8E`
+  (about 575 nits) were clean on full white and only broke dim pictures
+  (`< 0x0516`, where ELVSS starts at −2.0 V and runs out of margin at `8C`).
+  Band 1 (−3.0 V) has 10 more steps of room than dim levels, and band 0
+  (`>= 0x0DBB`, −4.0 V) has 20 more steps of room (up to 32 steps).
+
+Sending a brightness-dependent `51h` byte 5 from the bridge — keeping `8A`/`8B`
+when dim and raising the offset in band 1 and band 0, once checked that crossing
+bands causes no blink or colour shift — adds full-white headroom by itself and
+could remove the band 0 −4.0 V efficiency cliff if `IRC` lets DBV run at
+800-1000 nits for small HDR highlights (**INF**).
+
+For reference, Xiaomi `n16t` writes group `F` `B3` ("Group 2 and Group 4 Reload
+Disable") to keep panel-side group 4 (`CC`-`CF`) overrides across sleep-out,
+and Huawei `abr` writes group 4 after sleep-out (**REF**). Changing `51h` byte 5
+from the bridge is safer to test first, because reading group 4 left the panel
+black here ([POWER-REFERENCE.md](POWER-REFERENCE.md#dont-read-group-4)).
+
+**Hardware test results (2027-01-01, HW):**
+
+- Raising `51h` byte 5 to `0x90` and `0x93` on `0x0F80` (~950-1000 nits, Band 0
+  `-4.0 V`) with `IRC-GC` still produced rolling bars on 100% full white; `0x90`
+  also washed out mid-greys whenever Desktop dropped back to ~130 nits (while
+  pure black stayed true black).
+- `0x0E00` (~840 nits, just inside Band 0) on `8B` passed a gradual sweep but
+  barred on wake-to-white.
+- Band 1 (`< 0x0DBB`, `-3.0 V`) with plain `8B` ELVSS, `B7` Data Remap off, and
+  `IRC-GC` is therefore the cleaner, higher-efficiency operating regime.
+
+### 10.3 Test sequence
+
+1. **Done (HW, 2027-01-01):** Read-only `panel-read` dump of group 12 (`B7`,
+   `BF`, `C0`-`C5`, start of `C6`, `D0`-`D3`), group 2 `BE`, and group `A`
+   (`B2`, `B5`), skipping group 4.
+2. **Done (HW, 2027-01-01/02):** Full 54-byte flat-table `IRC-GC` bridge ROM
+   prototype (`ocm_patch.py --irc-abl`), Band-0 `51h` ELVSS (`0x90`/`0x93`),
+   `B7` Data Remap off, 1-frame `IRC-GC` pipeline delay measurement at 60 Hz
+   (`0x0C7A` clean 5/5, `0x0C93` bars 1/5), 2-step soft wake (`<= 0x0900`
+   pre-`29h`, full DBV `~113 ms` post-`29h`), and 1024-millinit brightness
+   table.
+3. **Next:** Confirm `0x0C38` (`~704 nits est. w/ 8B`, `~405–423 nits est.`
+   full white w/ `8B` at gamma 2.2) on Doom Eternal's Bethesda splash screen,
+   test 40/48/50 Hz (`20–25 ms` delay) and 85 Hz (`11.76 ms`) cuts, check
+   `DBV_SET`/`APL_SET` interpolation vs stepping (`0x0AEF` vs `0x0AF0`),
+   measure pure R/G/B bar edges for `C5`, soak-test in real games, and run
+   photometer/wattage measurements.
