@@ -111,7 +111,7 @@ class GroupReads(unittest.TestCase):
         written = {(g, c): len(p) for _, w in ocm_patch.WRITE_PRESETS for g, c, p in w}
         for key, length in written.items():                  # every register AYN writes can be read
             self.assertEqual(pr.MANUFACTURER[key][0], length)
-        self.assertTrue({g for g, _ in pr.MANUFACTURER} <= {1, 2, 5, 7, 14, 15})   # 5: BC Control 2, 14: AYN image enhancement (2026-12-18)
+        self.assertTrue({g for g, _ in pr.MANUFACTURER} <= {1, 2, 5, 7, 10, 12, 14, 15})   # 5: BC Control 2, 10: SPR/MACL, 12: IRC, 14: AYN image enhancement
         for group, reads in pr.GROUP_PRESETS.values():         # every preset is on the list
             self.assertEqual(reads[0], pr.FIRST)                    # the throwaway first read
             self.assertTrue(all((group, c) in pr.MANUFACTURER for c, _ in reads[1:]))
@@ -141,6 +141,27 @@ class GroupReads(unittest.TestCase):
         with self.assertRaises(pr.ReadError):
             pr.cmd_request(b2, A, lines.append)
 
+    def test_irc_and_macl_presets_on_build_ce(self):
+        self.assertNotIn(4, {g for g, _ in pr.MANUFACTURER})
+        expected = {
+            "irc-1": (12, ((0x0A, 1), (0xB7, 7), (0xBF, 7), (0xC0, 1), (0xC1, 1), (0xC2, 6), (0xC3, 3), (0xC4, 4))),
+            "irc-2": (12, ((0x0A, 1), (0xC5, 2), (0xC6, 18), (0xD0, 2), (0xD1, 2), (0xD3, 5))),
+            "irc-be": (2, ((0x0A, 1), (0xBE, 16))),
+            "macl": (10, ((0x0A, 1), (0xB2, 6), (0xB5, 6))),
+        }
+        for name, (group, reads) in expected.items():
+            with self.subTest(name):
+                b, lines = FakeBridge(), []
+                b.build = 0xCE
+
+                class A:
+                    preset, commands, group, skip = name, [], 0, 0
+                pr.cmd_request(b, A, lines.append)
+                self.assertEqual(b.mem[pr.GROUP & 0xFF], group)
+                self.assertEqual(bytes(b.mem[0x60:0x70]), pr.encode(reads))
+                self.assertEqual(b.mem[pr.REQUEST & 0xFF], pr.READ_BIT)
+        self.assertEqual(pr.skip_list(["C6:31"], 12, 18), ((0x0A, 1), (0xC6, 31)))
+
 
 class PanelWrite(unittest.TestCase):
     def test_osc_value_parsing(self):
@@ -162,9 +183,23 @@ class PanelWrite(unittest.TestCase):
         from decksight_lib import panel_write as pw
         for name, (writes, source, lasts) in pw.EXPERIMENTS.items():
             with self.subTest(name):
-                ocm_patch.encode_writes(writes, ocm_patch.WRITES_LIST_MAX)
+                ocm_patch.encode_writes(writes, ocm_patch.TESTS_LIST_MAX)
                 self.assertTrue(source and lasts)
         self.assertEqual(pw.EXPERIMENTS["hf3"][0], ((0, 0x48, (0x33,)),))
+
+    def test_single_wake_irc_experiments_only(self):
+        from decksight_lib import panel_write as pw
+        for name in ("irc-remap-half", "irc-remap-off", "irc-remap-default",
+                     "irc-gc-off", "irc-gc-only", "irc-gc-poc", "irc-gc-poc-dbv2"):
+            with self.subTest(name):
+                self.assertIn(name, pw.EXPERIMENTS)
+                writes, source, lasts = pw.EXPERIMENTS[name]
+                ocm_patch.encode_writes(writes, ocm_patch.TESTS_LIST_MAX)
+                self.assertTrue(source)
+                self.assertIn("Sleep In reloads group 12", lasts)
+        for removed in ("irc-gc-on", "irc-9b-check-0", "irc-9b-check-1"):
+            self.assertNotIn(removed, pw.EXPERIMENTS)
+        self.assertFalse(hasattr(pw, "cmd_irc_load"))
 
     def test_layout_matches_the_firmware(self):
         from decksight_lib import panel_write as pw

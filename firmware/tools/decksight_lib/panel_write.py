@@ -145,6 +145,29 @@ EXPERIMENTS.update({
                       "ICNA3512 datasheet 55h WRACL (rate 3, value 64) and 5Dh WRMCL (64), after 53 E0: "
                       "to read back with panel-read --preset brightness",
                       "until the panel powers off (53h: until a wake without it)"),
+    # Group 12 (9F 0C) IRC volatile-RAM proof-of-concept (Gamma3512.dll Form_IRC; DeckSight OTP read 2027-01-01):
+    # B7 OTP is F3 C0 C0 1B 1B 00 00 (Data Remap already enabled at 0.9375x), C0=00, C2=00 00 02 81 06 DD, C3=20 40 80.
+    "irc-remap-half": (((12, 0xB7, (0xA3, 0x00, 0x00, 0x1B, 0x1B, 0x00, 0x00)),),
+                       "Group 12 B7 Data Remap: DT_RM_GAIN1/2=0x200 (0.50x code, ~22% light), DT_BOIS_SEL=1, DT_RM_EN=1",
+                       "while selected (Sleep In reloads group 12 from OTP; select off + one wake restores normal)"),
+    "irc-remap-off": (((12, 0xB7, (0xF2, 0xC0, 0xC0, 0x1B, 0x1B, 0x00, 0x00)),),
+                      "Group 12 B7 Data Remap: DT_RM_EN=0 (disables OTP L255->L239 remap)",
+                      "while selected (Sleep In reloads group 12 from OTP; select off + one wake restores normal)"),
+    "irc-remap-default": (((12, 0xB7, (0xF3, 0xC0, 0xC0, 0x1B, 0x1B, 0x00, 0x00)),),
+                          "DeckSight OTP Group 12 B7 read back 2027-01-01",
+                          "while selected (Sleep In reloads group 12 from OTP; select off + one wake restores normal)"),
+    "irc-gc-off": (((12, 0xC0, (0x00,)), (12, 0xC2, (0x00, 0x00, 0x02, 0x81, 0x06, 0xDD)), (12, 0xC3, (0x20, 0x40, 0x80))),
+                   "Group 12 IRC-GC off + DeckSight OTP C2/C3 read back 2027-01-01",
+                   "while selected (Sleep In reloads group 12 from OTP; select off + one wake restores normal)"),
+    "irc-gc-only": (((12, 0xC0, (0x01,)),),
+                    "Single-wake check: GC_EN=1 with OTP 0x7FF tables (set brightness slider ~25-30% first)",
+                    "while selected (Sleep In reloads group 12 from OTP; select off + one wake restores normal)"),
+    "irc-gc-poc": (((12, 0xC2, (0x07, 0xFF, 0x07, 0xFF, 0x07, 0xFF)), (12, 0xC8, (0x11, 0x00, 0x00) * 3), (12, 0xC0, (0x01,))),
+                   "Single-wake proof-of-concept: pin DBV0, set GC2 (C8, APL>=50%) taps 0-5 to 0x100 (0.25x), GC_EN=1",
+                   "while selected (Sleep In reloads group 12 from OTP; select off + one wake restores normal)"),
+    "irc-gc-poc-dbv2": (((12, 0xC2, (0x00, 0x00, 0x00, 0x00, 0x00, 0x00)), (12, 0xCE, (0x11, 0x00, 0x00) * 3), (12, 0xC0, (0x01,))),
+                        "Single-wake proof-of-concept: pin DBV2, set GC8 (CE, APL>=50%) taps 0-5 to 0x100 (0.25x), GC_EN=1",
+                        "while selected (Sleep In reloads group 12 from OTP; select off + one wake restores normal)"),
 })
 
 
