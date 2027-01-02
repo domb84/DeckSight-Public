@@ -124,7 +124,7 @@ MANUFACTURER = {
     (12, 0xBF): (7, "IRC DE gate windows (Gamma3512.dll 00 00 09 00 14 00 17)"),
     (12, 0xC0): (1, "IRC enables (bit 7 dly, 2 APB, 1 RGBC, 0 GC)"),
     (12, 0xC1): (1, "IRC-GC control (bit 0 CLAMP_EN; default 01)"),
-    (12, 0xC2): (6, "IRC-GC DBV_SET0..2 (3 x 11-bit, DBV >> 1)"),
+    (12, 0xC2): (6, "IRC-GC DBV_SET0..2 (3 x 11-bit, DBV >> 2)"),
     (12, 0xC3): (3, "IRC-GC APL_SET0..2 (3 x 8-bit)"),
     (12, 0xC4): (4, "IRC-GC R/G/B ratio (default 3F FF FF FF)"),
     (12, 0xC5): (2, "IRC-GC APL RGB weights (default 58 03)"),

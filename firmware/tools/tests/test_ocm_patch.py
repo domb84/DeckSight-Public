@@ -4322,6 +4322,272 @@ class FixV38(WakeFixes, NoDimmingStart):
 for _name, _why in FixV38.CHANGED.items():
     setattr(FixV38, _name, None)
 
+class IrcAblPrototype(unittest.TestCase):
+    """--irc-abl: write full 54-byte flat Group 12 IRC-GC tables on every cold boot and wake."""
+
+    BASE_OPTS = dict(bridge.FIX_V3_OPTIONS)
+
+    @classmethod
+    def setUpClass(cls):
+        with open(STOCK, "rb") as f:
+            cls.stock = f.read()
+
+    @staticmethod
+    def _expected_packets(spec):
+        dbv_sets, apl_sets, gains = ocm_patch.parse_irc_abl(spec)
+        pkts = [(0x15, 0x0C9F15, b"")]
+        if spec in ocm_patch.IRC_ABL_REMAP_OFF:
+            pkts.append((0x39, 0x0839, ocm_patch.IRC_REMAP_OFF_B7))
+        c2 = bytes([0xC2]) + bytes(b for d in dbv_sets for b in (((d >> 2) >> 8) & 0x07, (d >> 2) & 0xFF))
+        pkts.append((0x39, 0x0739, c2.ljust(8, b"\0")))
+        c3 = bytes([0xC3]) + bytes(apl_sets)
+        pkts.append((0x39, 0x0439, c3))
+        for i, g in enumerate(gains):
+            b0 = ((g & 0x700) >> 4) | ((g & 0x700) >> 8)
+            lo = g & 0xFF
+            body = bytes([0xC6 + i]) + bytes([b0, lo, lo]) * 18
+            pkts.append((0x39, (55 << 8) | 0x39, body.ljust(56, b"\0")))
+        pkts.append((0x15, 0x01C015, b""))
+        pkts.append((0x15, 0x019F15, b""))
+        return pkts
+
+    @staticmethod
+    def _run_table(image, asleep, writes_list=b"", fifo_busy_polls=0, bl_level=0):
+        data = image.finish()
+        cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = bytearray(0x10000)
+        cpu.xdata[ocm_patch.ASLEEP] = asleep
+        cpu.xdata[ocm_patch.HOLD] = 2 if asleep == 0 else 0
+        cpu.xdata[0xC004] = 1
+        cpu.xdata[0xC034] = 0
+        cpu.xdata[0xC074] = 0x05  # TX/RX FIFOs empty
+        if bl_level:
+            cpu.xdata[ocm_patch.BL_LEVEL:ocm_patch.BL_LEVEL + 4] = bl_level.to_bytes(4, "little")
+        if writes_list:
+            cpu.xdata[ocm_patch.WRITES_SELECT] = 0xFF
+            cpu.xdata[ocm_patch.WRITES_LIST:ocm_patch.WRITES_LIST + len(writes_list)] = writes_list
+        cpu.hooks[image.labels["wait_tick"]] = lambda c: None
+
+        pld = bytearray(4)
+        hdr = bytearray(4)
+        captured = []
+        busy_left = {"n": 0}
+
+        class WatchXdata(bytearray):
+            def __setitem__(self, k, v):
+                if isinstance(k, int):
+                    if 0xC070 <= k <= 0xC073:
+                        pld[k - 0xC070] = v
+                        if k == 0xC073:
+                            word_log.append(bytes(pld))
+                            if fifo_busy_polls:
+                                busy_left["n"] = fifo_busy_polls
+                    elif 0xC06C <= k <= 0xC06F:
+                        hdr[k - 0xC06C] = v
+                        if k == 0xC06F:
+                            dt = hdr[0]
+                            val = int.from_bytes(hdr, "little")
+                            if dt == 0x39:
+                                n_words = ((hdr[1] | (hdr[2] << 8)) + 3) // 4
+                                payload = b"".join(word_log[-n_words:])
+                                word_log.clear()
+                                captured.append((dt, val, payload))
+                            else:
+                                captured.append((dt, val, b""))
+                super().__setitem__(k, v)
+
+            def __getitem__(self, k):
+                if k == 0xC074 and busy_left["n"] > 0:
+                    busy_left["n"] -= 1
+                    return 0x0D  # bit 3 PLD_W_FULL set
+                return super().__getitem__(k)
+
+        word_log = []
+        cpu.xdata = WatchXdata(cpu.xdata)
+        max_sp = [0xEF]
+        orig_step = cpu.step
+
+        def traced_step():
+            orig_step()
+            if cpu.sfr[0x81] > max_sp[0]:
+                max_sp[0] = cpu.sfr[0x81]
+
+        cpu.step = traced_step
+        cpu.call(image.labels["restart"], 500_000)
+        return captured, max_sp[0], cpu.xdata[0xC034]
+
+    def test_parse_irc_abl_presets_and_custom(self):
+        for name in ("test-dim", "hdr-band1", "hdr"):
+            d, a, g = ocm_patch.parse_irc_abl(name)
+            self.assertEqual((len(d), len(a), len(g)), (3, 3, 9))
+        self.assertEqual(
+            ocm_patch.parse_irc_abl("0xA00,0xC00,0xE00:32,80,160:0x400,0x400,0x400,0x400,0x380,0x320,0x400,0x360,0x2E0"),
+            ((0xA00, 0xC00, 0xE00), (32, 80, 160), (0x400, 0x400, 0x400, 0x400, 0x380, 0x320, 0x400, 0x360, 0x2E0)),
+        )
+        for bad in ("unknown", "0:0:0", "0,0:0,0,0:0,0,0,0,0,0,0,0,0",
+                    "0,0,0x2000:0,0,0:0,0,0,0,0,0,0,0,0",
+                    "0,0,0:0,0,256:0,0,0,0,0,0,0,0,0",
+                    "0,0,0:0,0,0:0,0,0,0,0,0,0,0,0x800",
+                    "notint,0,0:0,0,0:0,0,0,0,0,0,0,0,0"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ocm_patch.PatchError):
+                    ocm_patch.parse_irc_abl(bad)
+
+    def test_validation_and_fix_v38_unchanged(self):
+        ref = ocm_patch.build(self.stock, **bridge.FIX_V3_OPTIONS).finish()
+        self.assertEqual(hashlib.sha256(ref).hexdigest(), bridge.FIX_V3_SHA256)
+        with self.assertRaisesRegex(ocm_patch.PatchError, "--bridge-start"):
+            ocm_patch.build(self.stock, panel_restart=True, irc_abl="hdr")
+        img = ocm_patch.build(self.stock, **dict(self.BASE_OPTS, irc_abl="hdr"))
+        data = img.finish()
+        self.assertEqual(bridge.check_image(data), [])
+        self.assertGreater(img.free, 8000)
+
+    def test_emulated_restart_and_wake_emit_exact_flat_tables(self):
+        for spec in ("hdr", "test-dim"):
+            img = ocm_patch.build(self.stock, **dict(self.BASE_OPTS, irc_abl=spec))
+            expected = self._expected_packets(spec)
+            for asleep in (0, 1):
+                with self.subTest(spec=spec, asleep=asleep):
+                    pkts, max_sp, mode_cfg = self._run_table(img, asleep)
+                    self.assertEqual(mode_cfg, 0)
+                    self.assertLessEqual(max_sp, 0xEF + 8)
+                    start = pkts.index((0x15, 0x0C9F15, b""))
+                    self.assertEqual(pkts[start:start + len(expected)], expected)
+                    if spec == "hdr":
+                        self.assertEqual(pkts[start + 1], (0x39, 0x0739, bytes.fromhex("c20280032003e000")))
+                    self.assertEqual(pkts[-1], (0x05, 0x2905, b""))
+
+    def test_panel_writes_override_after_irc_abl(self):
+        img = ocm_patch.build(self.stock, **dict(self.BASE_OPTS, irc_abl="hdr"))
+        # Custom host list: 9F 0C, C0 00 (turns IRC-GC back off after rs_irc)
+        wlist = ocm_patch.encode_writes([(12, 0xC0, (0x00,))], ocm_patch.TESTS_LIST_MAX)
+        pkts, max_sp, _ = self._run_table(img, asleep=1, writes_list=wlist)
+        expected = self._expected_packets("hdr")
+        start = pkts.index((0x15, 0x0C9F15, b""))
+        self.assertEqual(pkts[start:start + len(expected)], expected)
+        after = pkts[start + len(expected):start + len(expected) + 3]
+        self.assertEqual(after, [
+            (0x15, 0x0C9F15, b""),
+            (0x39, 0x0239, bytes([0xC0, 0x00, 0x00, 0x00])),
+            (0x15, 0x019F15, b""),
+        ])
+        self.assertLessEqual(max_sp, 0xEF + 8)
+
+    def test_fifo_backpressure_preserves_every_byte(self):
+        img = ocm_patch.build(self.stock, **dict(self.BASE_OPTS, irc_abl="hdr"))
+        expected = self._expected_packets("hdr")
+        pkts, max_sp, mode_cfg = self._run_table(img, asleep=0, fifo_busy_polls=3)
+        self.assertEqual(mode_cfg, 0)
+        self.assertLessEqual(max_sp, 0xEF + 8)
+        start = pkts.index((0x15, 0x0C9F15, b""))
+        self.assertEqual(pkts[start:start + len(expected)], expected)
+
+    def test_extended_800nit_band1_hdr_build_and_bl_lookup(self):
+        # Without --irc-abl, 0x0DAA and 800-nit EDID peak are still rejected
+        with self.assertRaisesRegex(ocm_patch.PatchError, "--brightness-max"):
+            ocm_patch.build(self.stock, **dict(self.BASE_OPTS, brightness_max=0x0DAA))
+        with self.assertRaisesRegex(ocm_patch.PatchError, "--edid-peak"):
+            ocm_patch.build(self.stock, **dict(self.BASE_OPTS, edid_peak=800))
+
+        opts = dict(self.BASE_OPTS, irc_abl="hdr-band1", brightness_max=0x0DAA,
+                    edid_peak=800, name="DeckSight v3.8hdr")
+        img = ocm_patch.build(self.stock, **opts)
+        data = img.finish()
+        self.assertEqual(bridge.check_image(data), [])
+        self.assertGreater(img.free, 8000)
+
+        # EDID max CLL / max FALL both encode 800 nits (code 128 -> driver_max_nits == 800)
+        code = ocm_patch.edid_peak_code(800)
+        self.assertEqual(code, 128)
+        self.assertEqual(ocm_patch.driver_max_nits(code), 800)
+        edid_addr = next(a for a, _, _, why in img.changes if why.startswith("own EDID: the 256 bytes"))
+        edid = data[edid_addr:edid_addr + 256]
+        self.assertEqual(edid[ocm_patch.EDID_HDR_BLOCK + 4], code)
+        self.assertEqual(edid[ocm_patch.EDID_HDR_BLOCK + 5], code)
+
+        # Verify FIX_V3_SHA256 stays unchanged
+        ref = ocm_patch.build(self.stock, **bridge.FIX_V3_OPTIONS).finish()
+        self.assertEqual(hashlib.sha256(ref).hexdigest(), bridge.FIX_V3_SHA256)
+
+        # Expected 1024-mN brightness table
+        table = ocm_patch.brightness_table(
+            gamma=(ocm_patch.MEASURED, 800), top=0x0DAA, bottom=0x0005,
+            step=1024, max_top=ocm_patch.DBV_BAND1_MAX,
+        )
+        self.assertEqual(table[0], 0x0005)
+        self.assertEqual(table[800_000 >> 10], 0x0DAA)
+        self.assertEqual(table[-1], 0x0DAA)
+        self.assertEqual(table, sorted(table))
+
+        # Emulate bl_send across the 1024-mN table range and raw mode
+        def run_bl(level_u32):
+            cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+            cpu.sfr[0x81] = 0xEF
+            cpu.xdata = bytearray(0x10000)
+            cpu.xdata[ocm_patch.ENABLE] = 0
+            cpu.xdata[ocm_patch.BL_CONTROL] = 1
+            cpu.xdata[ocm_patch.BL_LEVEL:ocm_patch.BL_LEVEL + 4] = level_u32.to_bytes(4, "little")
+            cpu.call(img.labels["bl_send"], 50_000)
+            self.assertEqual(cpu.xdata[0xC070], 0x51)
+            self.assertEqual(cpu.xdata[0xC073], 0x00)
+            return (cpu.xdata[0xC071] << 8) | cpu.xdata[0xC072]
+
+        for millinits in (1, 1023, 1024, 150_000, 400_000, 520_000, 800_000, 1_048_575, 0xFFFFFFFF):
+            with self.subTest(millinits=millinits):
+                self.assertEqual(run_bl(millinits), table[min(millinits >> 10, len(table) - 1)])
+        self.assertEqual(run_bl((ocm_patch.RAW_MARK << 24) | 0x0DAA), 0x0DAA)
+
+    def test_hdr_band1_b7_remap_off_and_two_step_soft_wake(self):
+        opts = dict(self.BASE_OPTS, irc_abl="hdr-band1", brightness_max=0x0C38,
+                    edid_peak=780, name="DeckSight v3.8hdr")
+        img = ocm_patch.build(self.stock, **opts)
+        data = img.finish()
+        self.assertEqual(bridge.check_image(data), [])
+        self.assertGreater(img.free, 8000)
+        self.assertEqual(ocm_patch.edid_peak_code(780), 127)
+        self.assertEqual(ocm_patch.driver_max_nits(127), 784)
+
+        expected = self._expected_packets("hdr-band1")
+        self.assertEqual(expected[1], (0x39, 0x0839, bytes.fromhex("b7f2c0c01b1b0000")))
+        self.assertEqual(expected[2], (0x39, 0x0739, bytes.fromhex("c2026802bc030e00")))
+        self.assertEqual(expected[3], (0x39, 0x0439, bytes.fromhex("c33068b0")))
+
+        # Wake at 100% brightness (784_000 mN -> 0x0C38): pre-29h capped at 0x0900, post-29h full 0x0C38
+        pkts, max_sp, _ = self._run_table(img, asleep=1, bl_level=784_000)
+        self.assertLessEqual(max_sp, 0xEF + 8)
+        start = pkts.index((0x15, 0x0C9F15, b""))
+        self.assertEqual(pkts[start:start + len(expected)], expected)
+        self.assertEqual(pkts[-3:], [
+            (0x39, 0x0339, bytes([0x51, 0x09, 0x00, 0x00])),
+            (0x05, 0x2905, b""),
+            (0x39, 0x0339, bytes([0x51, 0x0C, 0x38, 0x00])),
+        ])
+
+        # Wake at dim night brightness (50_000 mN, DBV < 0x0900): no bright flash, same DBV pre- and post-29h
+        dim_table = ocm_patch.brightness_table(
+            gamma=(ocm_patch.MEASURED, 784), top=0x0C38, bottom=0x0005,
+            step=1024, max_top=ocm_patch.DBV_BAND1_MAX,
+        )
+        dim_dbv = dim_table[50_000 >> 10]
+        self.assertLess(dim_dbv, 0x0900)
+        dim_pkt = (0x39, 0x0339, bytes([0x51, dim_dbv >> 8, dim_dbv & 0xFF, 0x00]))
+        pkts_dim, max_sp_dim, _ = self._run_table(img, asleep=1, bl_level=50_000)
+        self.assertLessEqual(max_sp_dim, 0xEF + 8)
+        self.assertEqual(pkts_dim[-3:], [dim_pkt, (0x05, 0x2905, b""), dim_pkt])
+
+        # Direct bl_send (live slider update) is uncapped
+        cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = bytearray(0x10000)
+        cpu.xdata[ocm_patch.ENABLE] = 0
+        cpu.xdata[ocm_patch.BL_CONTROL] = 1
+        cpu.xdata[ocm_patch.BL_LEVEL:ocm_patch.BL_LEVEL + 4] = (784_000).to_bytes(4, "little")
+        cpu.call(img.labels["bl_send"], 50_000)
+        self.assertEqual(bytes(cpu.xdata[0xC070:0xC074]), bytes([0x51, 0x0C, 0x38, 0x00]))
+
+
 def wanted(case):
     """False for a test a class only inherits when it is marked OWN_ONLY (a build that
     doesn't ship: its own tests still run; the inherited ones run in the classes that do)."""
