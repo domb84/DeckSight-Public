@@ -179,13 +179,15 @@ saves about 0.18 W more at full white. (The slight purple first noted with `8B` 
 - **`8B`**: most of the extra saving, one step of room at dim levels.
 - **`8C`**: no room left at dim levels, and no clear saving over `8B`.
 - A cold or ageing panel probably needs more voltage, so it would run out sooner (INF). Not tested.
-- Untested idea: a big offset when bright and a smaller one when dim, sent by the bridge with the level. That
-  needs the panel to take it without a blink. The band table above shows why this matters most above `0x0516`
-  and especially above `0x0DBB` (band 0, −4.0 V, 32 steps of room against 12 when dim): `8D` and `8E` were
-  clean on full white (about 565-575 nits) and only broke dim pictures. Raising ELVSS in band 0 could also
-  undo the −4.0 V power penalty seen at 1110 nits in [BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md)
-  §7.4 if paired with group 12 `IRC` (§10.2). (Xiaomi `n16t` uses group `F` `B3` to disable group 2/4 OTP
-  reload, but `51h` byte 5 is the safer route over touching group 4 here.)
+- Big offset when bright and smaller when dim: tested live in Band 0 (`0x0F80`,
+  `>= 0x0DBB`, −4.0 V) with `IRC-GC` (**HW, 2027-01-01**): `51h` byte 5 = `0x90`
+  and `0x93` still showed rolling bars on 100% full white, and `0x90` washed out
+  dim Desktop greys (~130 nits, black stayed true black). Staying in Band 1
+  (`< 0x0DBB`, −3.0 V) with plain `8B` ELVSS, `B7` Data Remap off, and `IRC-GC`
+  reached ~778 nits peak (`0x0C38`) safely under the 60 Hz sudden `0%->100%`
+  edge (~803 nits) ([BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md)
+  §10). (Xiaomi `n16t` uses group `F` `B3` to disable group 2/4 OTP reload, but
+  `51h` byte 5 is the safer route over touching group 4 here.)
 
 ### Before a release
 
@@ -255,13 +257,13 @@ Best first.
 6. **Cheap checks**, for information only: `panel-read request --preset ddb` (the module's identity, never read)
    and `--preset errors` after bars (`8Fh`, bits not documented). One read at a time, well away from other
    restarts.
-7. **Group 12 (`9F 0C`) `IRC` hardware APL/OPR limiting and per-level `51h` ELVSS**
+7. **Group 12 (`9F 0C`) `IRC` hardware APL limiting and per-level `51h` ELVSS**
    (**HW/REF/INF**): see [BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md) §10 and
-   [PANEL-REFERENCE.md](PANEL-REFERENCE.md) §5.5. Full 54-byte flat `IRC-GC` tables loaded from
-   bridge ROM (`ocm_patch.py --irc-abl hdr`) with `DBV >> 2` thresholds and `8B` ELVSS now hold
-   sudden 100% full-white flashes cleanly with zero rolling bars up to `0x0DAA` (~800 nits, top
-   of Band 1); `0x0F80` (Band 0 `-4.0 V`) still bars on full white. Band-0 per-level `51h` byte 5
-   ELVSS and extending the bridge brightness table / EDID peak for ~800-nit HDR are next.
+   [PANEL-REFERENCE.md](PANEL-REFERENCE.md) §5.5. Band-0 `51h` byte 5 = `0x90`/`0x93` still
+   barred on `0x0F80` full white (and washed out dim greys). Band 1 (`< 0x0DBB`, `8B` ELVSS)
+   with `B7` Data Remap off, `IRC-GC` (`ocm_patch.py --irc-abl hdr-band1`), 2-step soft wake,
+   and 1024-millinit brightness table reaches ~778 nits peak (`0x0C38`) / ~467 nits monotonic
+   full white safely under the 60 Hz 1-frame sudden `0%->100%` edge (~803 nits).
 
 Changing ELVSS per brightness band (group 4) could do better than one offset, but the group is
 [risky to touch](#dont-read-group-4) and our panel's values are unknown.
