@@ -184,8 +184,9 @@ saves about 0.18 W more at full white. (The slight purple first noted with `8B` 
   and `0x93` still showed rolling bars on 100% full white, and `0x90` washed out
   dim Desktop greys (~130 nits, black stayed true black). Staying in Band 1
   (`< 0x0DBB`, −3.0 V) with plain `8B` ELVSS, `B7` Data Remap off, and `IRC-GC`
-  reached ~778 nits peak (`0x0C38`) safely under the 60 Hz sudden `0%->100%`
-  edge (~803 nits) ([BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md)
+  reached an estimated **~704 nits peak w/ `8B`** (`~778` pre-`8B`, `0x0C38`)
+  under the 60 Hz sudden `0%->100%` edge (~727 nits est. w/ `8B`, ~803 pre-`8B`;
+  uncalibrated, 40–50 Hz untested) ([BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md)
   §10). (Xiaomi `n16t` uses group `F` `B3` to disable group 2/4 OTP reload, but
   `51h` byte 5 is the safer route over touching group 4 here.)
 
@@ -262,8 +263,10 @@ Best first.
    [PANEL-REFERENCE.md](PANEL-REFERENCE.md) §5.5. Band-0 `51h` byte 5 = `0x90`/`0x93` still
    barred on `0x0F80` full white (and washed out dim greys). Band 1 (`< 0x0DBB`, `8B` ELVSS)
    with `B7` Data Remap off, `IRC-GC` (`ocm_patch.py --irc-abl hdr-band1`), 2-step soft wake,
-   and 1024-millinit brightness table reaches ~778 nits peak (`0x0C38`) / ~467 nits monotonic
-   full white safely under the 60 Hz 1-frame sudden `0%->100%` edge (~803 nits).
+   and 1024-millinit brightness table reaches an estimated **~704 nits peak w/ `8B`**
+   (`~778` pre-`8B`, `0x0C38`) / ~405–423 nits full white w/ `8B` (~447–467 pre-`8B`,
+   gamma 2.2) under the 60 Hz 1-frame sudden `0%->100%` edge (~727 nits est. w/ `8B`,
+   ~803 pre-`8B`; uncalibrated, 40–50 Hz and `C5` blue weighting remain to test).
 
 Changing ELVSS per brightness band (group 4) could do better than one offset, but the group is
 [risky to touch](#dont-read-group-4) and our panel's values are unknown.

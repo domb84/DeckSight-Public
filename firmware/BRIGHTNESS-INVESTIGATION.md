@@ -23,9 +23,10 @@ In short:
   ([POWER-REFERENCE.md](POWER-REFERENCE.md)). Static inspection of Chipone's own
   ICNA3512 tuning tool later turned up two further firmware-only leads:
   group 12 `IRC` hardware APL limiting (now **hardware-verified** with `B7`
-  Data Remap off and a 2-step soft wake up to **~778 nits peak at `0x0C38`**
-  in Band 1 with `8B` ELVSS and ~467 nits full white, surviving 60 Hz sudden
-  `0%->100%` cuts and wake-to-white) and per-level ELVSS (§10).
+  Data Remap off and a 2-step soft wake up to **~704 nits est. peak at `0x0C38`**
+  with `8B` ELVSS [`~778` pre-`8B`] and ~405–423 nits full white w/ `8B`
+  [`~447–467` pre-`8B`], pending `0x0C38` splash-screen, sub-60 Hz, and
+  photometer verification) and per-level ELVSS (§10).
 
 Nits are estimates, good to about 10%: they come from camera and phone readings of
 a small white square, and a completely white screen probably reads lower. They
@@ -552,41 +553,54 @@ Two sub-blocks exist inside group 12:
       Band-0 `-4.0 V` power cliff from §7.4.
 - **`B7` Data Remap off, 1-frame `IRC-GC` pipeline delay, and 2-step soft wake (HW, 2027-01-01/02):**
   - **Disabling OTP's `B7` Data Remap (`9F 0C B7 F2 C0 C0 1B 1B 00 00`, `DT_RM_EN = 0`):**
-    recovers ~13.3% linear light (`+15.3%` over OTP's `L255 -> L239` `0.9375×`
-    remap) with clean colors and no clipping, reaching ~778 nits at `0x0C38`
-    (~922 nits at `0x0DAA`) without leaving Band 1 (`< 0x0DBB`).
+    (derived from one panel's OTP `F3 C0 C0 1B 1B 00 00` — verify `B7` OTP on
+    other units) recovers ~13.3% linear light (`+15.3%` over OTP's `L255 -> L239`
+    `0.9375×` remap) with clean colors and no clipping, reaching an estimated
+    **~704 nits w/ `8B`** (`~778` pre-`8B`) at `0x0C38` and **~835 nits w/ `8B`**
+    (`~922` pre-`8B`) at `0x0DAA` without leaving Band 1 (`< 0x0DBB`).
   - **1-frame `IRC-GC` APL pipeline delay & 60 Hz sudden `0%->100%` ceiling:**
     in video bypass mode (`48 03`, no full-frame buffer), `IRC-GC` measures
     frame `N`'s APL during scanout and applies gain on frame `N+1` (`16.7 ms`
-    at 60 Hz). Confirmed by forcing `C3 = 00 00 00` (removing the frame-0
-    spike): steady `GC8 = 0x2FA` (~481 nits full white with `B7` off) survived
-    repeated fullscreen `0%->100%` snaps cleanly, whereas active APL switching
-    (`C3 = 30 68 B0`) at `0x0DAA` (~922 nits peak) passed a gradual
-    `10%->100%` sweep yet latched rolling bars on sudden `0%->100%` cuts (both
-    a black-to-white test page and Doom Eternal's white Bethesda splash
-    screen). Stepping down on repeated fullscreen `0%->100%` snaps at **60 Hz**
-    pinned the 1-frame spike limit: **`0x0C93` (~813 nits)** barred 1/5 snaps,
-    and **`0x0C7A` (~803 nits)** was clean 5/5. Capping peak at **`0x0C38`
-    (~778 nits, ~4.3% margin)** with a strictly monotonic full-white ramp
-    (`447 -> 453 -> 467 nits`, `C3 = 30 68 B0` = `19% / 41% / 69%`, fixing a
-    70%->80% mid-slider dip) stays safely under both limits.
+    at 60 Hz; **`20–25 ms` at 40–50 Hz**). Confirmed by forcing `C3 = 00 00 00`
+    (removing the frame-0 spike): steady `GC8 = 0x2FA` (**~435 nits est. w/ `8B`**,
+    `~481` pre-`8B`, `B7` off) survived repeated fullscreen `0%->100%` snaps
+    cleanly, whereas active APL switching (`C3 = 30 68 B0`) at `0x0DAA`
+    (**~835 nits est. w/ `8B`**, `~922` pre-`8B`) passed a gradual `10%->100%`
+    sweep yet latched rolling bars on sudden `0%->100%` cuts (both a
+    black-to-white test page and Doom Eternal's white Bethesda splash screen).
+    Stepping down on repeated fullscreen `0%->100%` snaps at **60 Hz** pinned
+    the 1-frame spike limit: **`0x0C93` (~735 nits est. w/ `8B`, ~813 pre-`8B`)**
+    barred 1/5 snaps, and **`0x0C7A` (~727 nits est. w/ `8B`, ~803 pre-`8B`)**
+    was clean 5/5. Capping peak at **`0x0C38` (~704 nits est. w/ `8B`, ~778
+    pre-`8B`, ~4.3% margin)** with `C3 = 30 68 B0` (`19% / 41% / 69%`) gives
+    full-white estimates of **`~405 → 410 → 423 nits` w/ `8B`** (`~447 → 453 →
+    467` pre-`8B` at gamma 2.2, fixing a 70%->80% mid-slider dip; at the
+    panel's ICC `gamma = 2.36`, `DBV1` dips ~5 nits). *All nit figures above
+    `0x09E8` (419 nits camera) are uncalibrated phone-extrapolated estimates
+    adjusted by `× 0.905` for `8B` ELVSS (~9.5% dimming) until photometer-measured.*
   - **Wake-to-white turn-on surge & 2-step soft wake:** waking (`DPMS off ->
     on`) directly onto 100% white at `0x0DAA` triggered rolling bars even with
     `C3 = 00 00 00`, whereas waking at 50% (~`0x0900`) and then jumping straight
     to `0x0DAA` was clean. Capping pre-`29h` DBV at `<= 0x0900` (leaving dim
     levels untouched) and stepping to full DBV `~113 ms` after `29h` Display On
     passed 2/2 full-brightness wake-to-white cycles bar-free.
-  - **Extended brightness table:** using 1024-millinit steps (covering up to
-    1048 nits in the same 2 KB table) lets `--edid-peak 780`
-    (`driver_max_nits = 784`) drive real HDR highlights in Game Mode and
-    Desktop Mode.
+  - **Extended brightness table:** using 1024-millinit steps (activates at
+    `--edid-peak >= 525`, covering up to `--edid-peak 1048` / `1040 nits` in the
+    same 2 KB table) lets `--edid-peak 704` (`driver_max_nits = 704`) match the
+    estimated `8B` peak in Game Mode and Desktop Mode.
 
 **What remains to test:**
 
-- Confirming the tuned `0x0C38` (`~778 nits`) build on Doom Eternal's white
-  Bethesda splash screen and across 60 Hz `0%->100%` cuts + wake-to-white.
+- Confirming the tuned `0x0C38` (`~704 nits est. w/ 8B`) build on Doom Eternal's
+  white Bethesda splash screen and across 60 Hz `0%->100%` cuts + wake-to-white.
+- Testing **40, 48, and 50 Hz** sudden `0%->100%` cuts (`20–25 ms` 1-frame delay
+  exceeds the ~20 ms overload threshold) and **85 Hz** (`11.76 ms`) headroom.
+- Checking whether `DBV_SET` / `APL_SET` linearly interpolate or step-switch
+  (`0x0AEF` vs `0x0AF0` at 100% white; `68%` vs `69%` APL at `0x0C38`).
+- Measuring fullscreen pure R/G/B bar edges to power-weight `C5` (OTP `58 03`
+  scores pure blue `(0,0,255)` at `18.75% < 19%` `APL_SET0`, bypassing `GC7`/`GC8`).
 - Long-duration soak testing across sleep/wake, Game <-> Desktop switches, and
-  HDR games, plus camera/power measurements.
+  HDR games, plus photometer calibration (with `8B` ON + `B7` OFF) and power measurements.
 
 ### 10.2 Dynamic per-level ELVSS (`51h` byte 5), paired with `IRC`
 
@@ -636,6 +650,9 @@ black here ([POWER-REFERENCE.md](POWER-REFERENCE.md#dont-read-group-4)).
    (`0x0C7A` clean 5/5, `0x0C93` bars 1/5), 2-step soft wake (`<= 0x0900`
    pre-`29h`, full DBV `~113 ms` post-`29h`), and 1024-millinit brightness
    table.
-3. **Next:** Confirm `0x0C38` (`~778 nits`, monotonic `447 -> 453 -> 467 nits`
-   full white) on Doom Eternal's Bethesda splash screen, soak-test in real games,
-   and run camera/wattage measurements.
+3. **Next:** Confirm `0x0C38` (`~704 nits est. w/ 8B`, `~405–423 nits est.`
+   full white w/ `8B` at gamma 2.2) on Doom Eternal's Bethesda splash screen,
+   test 40/48/50 Hz (`20–25 ms` delay) and 85 Hz (`11.76 ms`) cuts, check
+   `DBV_SET`/`APL_SET` interpolation vs stepping (`0x0AEF` vs `0x0AF0`),
+   measure pure R/G/B bar edges for `C5`, soak-test in real games, and run
+   photometer/wattage measurements.
