@@ -128,7 +128,7 @@ MANUFACTURER = {
     (12, 0xC3): (3, "IRC-GC APL_SET0..2 (3 x 8-bit)"),
     (12, 0xC4): (4, "IRC-GC R/G/B ratio (default 3F FF FF FF)"),
     (12, 0xC5): (2, "IRC-GC APL RGB weights (default 58 03)"),
-    **{(12, 0xC6 + i): (18, f"IRC-GC GC{i} taps (first 12 of 36; unity 33 FF FF x6)") for i in range(9)},
+    **{(12, 0xC6 + i): (18, f"IRC-GC GC{i} taps (first 12 of 36; reset 33 FF FF = 0x3FF, unity 0x400)") for i in range(9)},
     (12, 0xD0): (2, "IRC-FP OPR_cnt_period / OPR_step_th"),
     (12, 0xD1): (2, "IRC-FP FP_off_th"),
     (12, 0xD3): (5, "IRC-FP 12-bit R/G/B OPR weights"),

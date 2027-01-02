@@ -187,27 +187,19 @@ class PanelWrite(unittest.TestCase):
                 self.assertTrue(source and lasts)
         self.assertEqual(pw.EXPERIMENTS["hf3"][0], ((0, 0x48, (0x33,)),))
 
-    def test_irc_gc_packing_chunks_and_dry_run(self):
+    def test_single_wake_irc_experiments_only(self):
         from decksight_lib import panel_write as pw
-        self.assertEqual(pw.pack_flat_gc_table(0x7FF), bytes((0x77, 0xFF, 0xFF)) * 18)
-        self.assertEqual(pw.pack_flat_gc_table(0x3FF), bytes((0x33, 0xFF, 0xFF)) * 18)
-        self.assertEqual(pw.pack_flat_gc_table(0x300), bytes((0x33, 0x00, 0x00)) * 18)
-        self.assertEqual(pw.pack_flat_gc_table(0x200), bytes((0x22, 0x00, 0x00)) * 18)
-        for bad in (-1, 0x800, True):
-            with self.subTest(bad=bad), self.assertRaises(pw.WriteError):
-                pw.pack_flat_gc_table(bad)
-        chunks = pw.irc_table_chunks(0xC6, 0x3FF)
-        self.assertEqual(len(chunks), 4)
-        self.assertEqual([c[0][2][0] for c in chunks], [0, 15, 30, 45])
-        self.assertEqual(sum(len(c[1][2]) for c in chunks), 54)
-        for off, chunk in zip((0, 15, 30, 45), chunks):
-            self.assertEqual(chunk[0], (12, 0x9B, (off,)))
-            self.assertEqual(chunk[-1], (12, 0x9B, (0,)))
-            ocm_patch.encode_writes(chunk, ocm_patch.TESTS_LIST_MAX)
-        for name in ("irc-gc-only", "irc-gc-poc", "irc-gc-poc-dbv2"):
-            self.assertIn(name, pw.EXPERIMENTS)
-            ocm_patch.encode_writes(pw.EXPERIMENTS[name][0], ocm_patch.TESTS_LIST_MAX)
-        self.assertEqual(pw.main(["irc-load", "--enable", "--dry-run"]), 0)
+        for name in ("irc-remap-half", "irc-remap-off", "irc-remap-default",
+                     "irc-gc-off", "irc-gc-only", "irc-gc-poc", "irc-gc-poc-dbv2"):
+            with self.subTest(name):
+                self.assertIn(name, pw.EXPERIMENTS)
+                writes, source, lasts = pw.EXPERIMENTS[name]
+                ocm_patch.encode_writes(writes, ocm_patch.TESTS_LIST_MAX)
+                self.assertTrue(source)
+                self.assertIn("Sleep In reloads group 12", lasts)
+        for removed in ("irc-gc-on", "irc-9b-check-0", "irc-9b-check-1"):
+            self.assertNotIn(removed, pw.EXPERIMENTS)
+        self.assertFalse(hasattr(pw, "cmd_irc_load"))
 
     def test_layout_matches_the_firmware(self):
         from decksight_lib import panel_write as pw

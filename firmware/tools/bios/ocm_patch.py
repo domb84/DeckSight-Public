@@ -203,10 +203,12 @@ Experiments (D-PHY settings where r04 differs from the Linux driver):
                       override live), writes group 12 IRC-GC C2 (DBV_SET0..2),
                       C3 (APL_SET0..2), all nine full 54-byte flat gain tables
                       C6-CE (GC0-GC8, 36 identical 11-bit taps each), enables
-                      C0 = 0x01, and restores 9F 01; hdr-band1 also disables
-                      B7 Data Remap. Uses a 2-step soft wake (caps pre-29h DBV
-                      at <= 0x0900, then restores full DBV after SOFT_WAKE_MS).
-                      SPEC is a preset (test-dim, hdr-band1, hdr) or custom
+                      C0 = 0x01, and restores 9F 01 (aborts to 9F 01 without
+                      C0 = 0x01 on FIFO timeout); hdr-band1 also disables
+                      B7 Data Remap (needs --hbm1 and --elvss-offset). Uses a
+                      2-step soft wake (caps pre-29h DBV at <= 0x0900, then
+                      restores full DBV after SOFT_WAKE_MS). SPEC is a preset
+                      (test-dim, hdr-band1, hdr) or custom
                       d0,d1,d2:a0,a1,a2:g0,...,g8 (each int base 0).
   --stop-wait N      PHY_STOP_WAIT_TIME (DSI 0xA4 bits 8-15) = N instead of
                       0 (Linux dw-mipi-dsi: 0x20). The DSI set-up (0x0103)
@@ -362,7 +364,10 @@ WRCTRL_NO_DIMMING = (GEN_HDR, 0x61 << 16 | 0x53 << 8 | 0x15)
 WRCTRL_HBM1 = (GEN_HDR, 0xE0 << 16 | 0x53 << 8 | 0x15)
 HBM1 = "hbm1"                     # restart_records' dimming value for 53 E0
 DBV_HBM1_SAFE = 0x0B80            # only the option's limit: 2026-12-19 it did give bars on full white
-DBV_BAND1_MAX = 0x0DAA            # top of Band 1 (-3.0 V, < 0x0DBB): HW-verified bar-free on full white with --irc-abl + 8B
+# top of Band 1 (-3.0 V, < 0x0DBB): HW-verified bar-free on full white with --irc-abl hdr + 8B
+# (B7 ON); with B7 OFF + 8B, 0x0DAA (~835 nits est. w/ 8B, ~922 nits pre-8B) passed gradual sweeps
+# but barred on sudden 0%->100% cuts at 60 Hz and Doom Eternal's splash screen.
+DBV_BAND1_MAX = 0x0DAA
 # --elvss-offset (E40): 51h's fifth byte (datasheet p.169). The wake's 51 09 00 00 00 00 is a long write: payload
 # word 51 09 00 00, then 00 00 (the fifth parameter is the second word's byte 1), then the header (6 bytes, 39).
 # test elvss, 2026-12-19/20: 84-8C fine, 8D/8E wrong when dim, 8F bars; C4/C8 (sign bit) add load. 8A/8B: full
@@ -640,7 +645,9 @@ DSC_RECORD = 0xAE                 # --panel-tests: the DSC test's wake record (T
 IRC_RECORD = 0xAF                 # --irc-abl: write full flat Group 12 IRC-GC tables (C2, C3, C6-CE, C0=01)
 SOFT_WAKE_MS = 100                # --irc-abl: wait after 29h Display On before stepping DBV above 0x0900
 SOFT_WAKE_CAP_HI = 0x09           # --irc-abl: cap pre-29h DBV at 0x0900 to avoid wake-to-white bars
-IRC_REMAP_OFF_B7 = bytes([0xB7, 0xF2, 0xC0, 0xC0, 0x1B, 0x1B, 0x00, 0x00])  # clears DT_RM_EN bit 0
+# Derived from one DeckSight panel's factory OTP (F3 C0 C0 1B 1B 00 00); clears DT_RM_EN bit 0.
+# Check per-panel B7 OTP before using on other DeckSight units.
+IRC_REMAP_OFF_B7 = bytes([0xB7, 0xF2, 0xC0, 0xC0, 0x1B, 0x1B, 0x00, 0x00])
 IRC_ABL_REMAP_OFF = {"hdr-band1"}
 IRC_ABL_PRESETS = {
     # Pin DBV2 (CC..CE) at all brightness levels so flat unity (0x400) vs ABL dimming (0x300/0x200)
@@ -650,8 +657,11 @@ IRC_ABL_PRESETS = {
         (0x20, 0x40, 0x80),
         (0x400, 0x400, 0x400, 0x400, 0x400, 0x400, 0x400, 0x300, 0x200),
     ),
-    # B7 Data Remap OFF (~778 nits peak at 0x0C38, ~4.3% under 60 Hz 0%->100% bar edge), shifted APL
-    # (19% / 41% / 69%), and strictly monotonic full white (447 -> 453 -> 467 nits, zero dip).
+    # B7 Data Remap OFF + 8B ELVSS (~9.5% dimmer than pre-8B curve): uncalibrated estimates ~704 nits
+    # peak at 0x0C38 (~778 nits pre-8B), ~4.3% under the 60 Hz 0%->100% bar edge (~727-735 nits w/ 8B);
+    # shifted APL (19% / 41% / 69%); full white ~405 -> 410 -> 423 nits w/ 8B (~447 -> 453 -> 467 pre-8B,
+    # assuming gamma 2.2 — ICC gamma 2.36 introduces a slight dip at DBV1). Sub-60 Hz (40-50 Hz) cuts
+    # hold the 1-frame delay for 20-25 ms and remain to be HW-verified.
     "hdr-band1": (
         (0x09A0, 0x0AF0, 0x0C38),
         (0x30, 0x68, 0xB0),
@@ -683,32 +693,48 @@ def parse_irc_abl(spec):
         raise PatchError(f"bad integer in --irc-abl {spec!r}: {error}") from error
     if len(dbv_sets) != 3 or not all(0 <= d <= 0x1FFF for d in dbv_sets):
         raise PatchError(f"--irc-abl DBV thresholds must be 3 values in 0..0x1FFF, got {dbv_sets}")
+    if not (dbv_sets[0] <= dbv_sets[1] <= dbv_sets[2]):
+        raise PatchError(f"--irc-abl DBV thresholds must be non-decreasing, got {dbv_sets}")
     if len(apl_sets) != 3 or not all(0 <= a <= 0xFF for a in apl_sets):
         raise PatchError(f"--irc-abl APL thresholds must be 3 values in 0..0xFF, got {apl_sets}")
-    if len(gains) != 9 or not all(0 <= g <= 0x7FF for g in gains):
-        raise PatchError(f"--irc-abl gains must be 9 values in 0..0x7FF, got {gains}")
+    if not (apl_sets[0] <= apl_sets[1] <= apl_sets[2]):
+        raise PatchError(f"--irc-abl APL thresholds must be non-decreasing, got {apl_sets}")
+    if len(gains) != 9 or not all(1 <= g <= 0x400 for g in gains):
+        raise PatchError(f"--irc-abl gains must be 9 values in 1..0x400 (no black screen or >1.0x boost), got {gains}")
     return dbv_sets, apl_sets, gains
 
 
 def _irc_abl_asm(spec):
     """--irc-abl: IRC_RECORD handler. Writes group 12 C2, C3, all nine full
     54-byte flat gain tables C6-CE (36 identical 11-bit taps each), enables
-    IRC-GC (C0 = 0x01), and restores page 1 (9F 01). Preserves R4/R5."""
+    IRC-GC (C0 = 0x01), and restores page 1 (9F 01). Aborts cleanly to 9F 01
+    without enabling C0 = 0x01 if any FIFO wait times out. Preserves R4/R5."""
     dbv_sets, apl_sets, gains = parse_irc_abl(spec)
     c2_bytes = bytes(b for d in dbv_sets for b in (((d >> 2) >> 8) & 0x07, (d >> 2) & 0xFF))
     c3_bytes = bytes(apl_sets)
     c2_padded = (bytes([0xC2]) + c2_bytes + b"\0")
     c3_padded = (bytes([0xC3]) + c3_bytes)
     pairs = bytes(b for g in gains for b in (((g & 0x700) >> 4) | ((g & 0x700) >> 8), g & 0xFF))
+    ok_seq = [0]
+
+    def _abort_on_carry():
+        ok_seq[0] += 1
+        lbl = f"irc_ok_{ok_seq[0]}"
+        return (f"                jnc   {lbl}\n"
+                f"                ljmp  irc_abort\n"
+                f"    {lbl}:")
 
     def _emit_fixed_pkt(data, pkt_len):
         assert len(data) % 4 == 0
         lines = [f"                mov   r0, #{GEN_PLD_DATA:#04x}"]
-        for b in data:
+        for idx, b in enumerate(data):
             lines.append("                clr   a" if b == 0 else f"                mov   a, #{b:#04x}")
             lines.append("                lcall irc_put")
+            if idx % 4 == 0:
+                lines.append(_abort_on_carry())
         lines.append(_header_asm(0x39, pkt_len, 0, 0))
         lines.append("                lcall irc_wait")
+        lines.append(_abort_on_carry())
         return "\n".join(lines)
 
     remap_pkt = (_emit_fixed_pkt(IRC_REMAP_OFF_B7, 8) + "\n") if spec in IRC_ABL_REMAP_OFF else ""
@@ -717,6 +743,7 @@ def _irc_abl_asm(spec):
     rs_irc:
 {_header_asm(0x15, 0x9F, 0x0C, 0)}
                 lcall irc_wait
+{_abort_on_carry()}
 {remap_pkt}{_emit_fixed_pkt(c2_padded, 7)}
 {_emit_fixed_pkt(c3_padded, 4)}
                 mov   r2, #0
@@ -734,29 +761,37 @@ def _irc_abl_asm(spec):
                 mov   a, r2
                 add   a, #0xc6
                 lcall irc_put
+{_abort_on_carry()}
                 mov   r3, #18
     irc_pair:   mov   a, r6
                 lcall irc_put
+{_abort_on_carry()}
                 mov   a, r7
                 lcall irc_put
+{_abort_on_carry()}
                 mov   a, r7
                 lcall irc_put
+{_abort_on_carry()}
                 djnz  r3, irc_pair
                 clr   a
                 lcall irc_put
+{_abort_on_carry()}
 {_header_asm(0x39, 55, 0, 0)}
                 lcall irc_wait
+{_abort_on_carry()}
                 inc   r2
                 cjne  r2, #9, irc_tbl
 {_header_asm(0x15, 0xC0, 0x01, 0)}
                 lcall irc_wait
+    irc_abort:
 {_header_asm(0x15, 0x9F, 0x01, 0)}
                 lcall irc_wait
                 ljmp  rs_next
 
     ; write one payload byte A to DSI_PAGE:R0 (R0 cycles 0x70..0x73).
     ; Before lane 0x70, wait (bounded) while payload FIFO is full (bit 3).
-    ; Preserves R2-R7; uses A, B, R0, R1, DPTR.
+    ; Returns C=0 if written, C=1 on timeout (nothing written).
+    ; Preserves R2-R7; uses A, B, R0, R1, DPTR, C.
     irc_put:    cjne  r0, #{GEN_PLD_DATA:#04x}, ip_lane
                 push  acc
                 mov   b, #16
@@ -766,6 +801,9 @@ def _irc_abl_asm(spec):
                 jnb   acc.3, ip_room
                 djnz  r1, ip_full
                 djnz  b, ip_full
+                pop   acc
+                setb  c
+                ret
     ip_room:    pop   acc
     ip_lane:    mov   dph, #{DSI_PAGE:#04x}
                 mov   dpl, r0
@@ -773,10 +811,25 @@ def _irc_abl_asm(spec):
                 inc   r0
                 cjne  r0, #{GEN_PLD_DATA + 4:#04x}, ip_done
                 mov   r0, #{GEN_PLD_DATA:#04x}
-    ip_done:    ret
+    ip_done:    clr   c
+                ret
 
-    irc_wait:   lcall ps_fifo
-                ljmp  wait_tick
+    ; wait (bounded) for both generic FIFOs empty + 1 tick pacing.
+    ; Inlined (no lcall ps_fifo) to keep peak SP <= 0xF7 from loop_hook.
+    ; Returns C=0 if empty, C=1 on timeout. Preserves R2-R5; clobbers A, B, R0, R1, R6, R7, DPTR, C.
+    irc_wait:   mov   r0, #{FIFO_TICKS}
+    iw_chk:     mov   dptr, #{DSI_PAGE << 8 | CMD_PKT_STATUS:#06x}
+                movx  a, @dptr
+                anl   a, #0x05
+                xrl   a, #0x05
+                jz    iw_ok
+                lcall wait_tick
+                djnz  r0, iw_chk
+                setb  c
+                ret
+    iw_ok:      lcall wait_tick
+                clr   c
+                ret
 
     irc_tables:
     db {", ".join(f"{b:#04x}" for b in pairs)}
@@ -1093,7 +1146,9 @@ MEASURED_LIGHT = ((0x0005, 0.86), (0x0015, 0.96), (0x002A, 0.98), (0x0051, 1.38)
                   # at the old top (the phone and the camera agree on the shape, not the level). Below 0x0A00
                   # E0 follows the same curve as 61. To be replaced by a camera run on E38.
                   (0x0B00, 566.0), (0x0C00, 656.0))
-# Extended Band-1 peak point for --irc-abl (HW-verified bar-free on full white at 0x0DAA with 8B).
+# Extended Band-1 peak point for --irc-abl (PROVISIONAL / UNCALIBRATED, pre-8B ELVSS and B7 ON;
+# 8B dims output by ~9.5%, and values above 0x09E8 are extrapolated from 2026-12-18 phone readings
+# until photometer-measured).
 MEASURED_LIGHT_BAND1 = MEASURED_LIGHT + ((DBV_BAND1_MAX, 800.0),)
 
 
@@ -1314,9 +1369,9 @@ def brightness_table(gamma=None, test_levels=False, top=DBV_MAX, bottom=DBV_MIN,
     if not DBV_PANEL_FLOOR <= bottom <= DBV_MIN:
         raise PatchError(f"--brightness-min must be {DBV_PANEL_FLOOR:#06x}-{DBV_MIN:#06x}")
     if test_levels and step != 512:
-        raise PatchError("--brightness-test-levels needs the 512-millinit table (--edid-peak < 524)")
+        raise PatchError("--brightness-test-levels needs the 512-millinit table (--edid-peak <= 524)")
     light_curve = MEASURED_LIGHT_BAND1 if top > DBV_HBM1_SAFE else MEASURED_LIGHT
-    low, high = 1000, MAX_NITS * 1000
+    low, high = 1000, (BL_TABLE_ENTRIES * step - 1) if step == 1024 else MAX_NITS * 1000
     table = []
     for i in range(BL_TABLE_ENTRIES):
         # highest level this entry stands for, so full brightness reaches DBV_MAX
@@ -1345,7 +1400,8 @@ def brightness_table(gamma=None, test_levels=False, top=DBV_MAX, bottom=DBV_MIN,
 def _brightness_asm(gamma=None, test_levels=False, top=DBV_MAX, raw=False, bottom=DBV_MIN,
                     step=512, max_top=DBV_HBM1_SAFE, soft_wake=False):
     """(code after the state machine, routines). bl_send is a leaf: it calls
-    nothing and leaves R0, R4 and R5 alone, so it fits where wait_tick does."""
+    nothing and leaves R0, R4 and R5 alone (also clobbers B when soft_wake=True),
+    so it fits where wait_tick does."""
     if step == 512:
         lookup = """                mov   a, r2
                 jnz   bl_clamp
@@ -3867,8 +3923,9 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
           own_edid=False, edid_name=None, edid_modes=None, edid_colour=None,
           brightness_measured=False, edid_peak=None, hbm1=False, elvss_offset=None,
           hardening=False, wake_fixes=False, irc_abl=None) -> Image:
+    irc_parsed = None
     if irc_abl is not None:
-        parse_irc_abl(irc_abl)
+        irc_parsed = parse_irc_abl(irc_abl)
         if not bridge_start:
             raise PatchError("--irc-abl needs --bridge-start (so every cold boot and wake sends the tables)")
     if panel_scaler and panel_dsc:
@@ -3929,9 +3986,17 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
             raise PatchError("--elvss-offset needs --hbm1 (tested only with 53 E0)")
         if elvss_offset not in ELVSS_OFFSETS:
             raise PatchError(f"--elvss-offset must be 0x84-0x8C, not {elvss_offset:#04x}")
-    max_top = DBV_BAND1_MAX if (hbm1 and irc_abl is not None) else DBV_HBM1_SAFE
+    if irc_abl == "hdr-band1" and not (hbm1 and elvss_offset is not None):
+        raise PatchError("--irc-abl hdr-band1 needs --hbm1 and --elvss-offset (e.g. 0x8B)")
+    max_top = (DBV_BAND1_MAX
+               if (hbm1 and irc_parsed is not None and elvss_offset is not None
+                   and irc_abl != "test-dim" and irc_parsed[2][8] < 0x400)
+               else DBV_HBM1_SAFE)
     if brightness_max is not None and brightness_max > DBV_PANEL_CAP and not hbm1:
         raise PatchError(f"--brightness-max above {DBV_PANEL_CAP:#06x} needs --hbm1 (53 61 caps the panel there)")
+    if brightness_max is not None and brightness_max > DBV_HBM1_SAFE and max_top == DBV_HBM1_SAFE:
+        raise PatchError(f"--brightness-max above {DBV_HBM1_SAFE:#06x} (up to {DBV_BAND1_MAX:#06x}) needs "
+                         "--hbm1, --elvss-offset, and an attenuating --irc-abl preset/spec")
     if brightness_max is not None or brightness_min is not None:
         brightness_table(top=DBV_MAX if brightness_max is None else brightness_max,
                          bottom=DBV_MIN if brightness_min is None else brightness_min,
@@ -3957,7 +4022,7 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
                                  f"{cap_nits}")
             brightness_gamma = (MEASURED, peak)
     if brightness_test_levels and bl_step != 512:
-        raise PatchError("--brightness-test-levels needs the 512-millinit table (--edid-peak < 524)")
+        raise PatchError("--brightness-test-levels needs the 512-millinit table (--edid-peak <= 524)")
     if follow_panel_enable and not advertise_oled:
         raise PatchError("--follow-panel-enable needs --advertise-oled (the driver must send the signal)")
     if native_brightness and not panel_restart:
@@ -4148,7 +4213,7 @@ def main(argv=None):
                         help="with --own-edid: the EDID's colour data from the Gamescope script's measured set")
     parser.add_argument("--edid-peak", type=float, metavar="NITS",
                         help=f"with --own-edid: the EDID's peak brightness (r04: 496.7; E38: {EDID_PEAK_E38}; "
-                             "up to 1047 with --irc-abl 1024-mN table); the driver's brightness maximum follows it")
+                             "up to 1048 with --irc-abl 1024-mN table); the driver's brightness maximum follows it")
     parser.add_argument("--elvss-offset", type=lambda t: int(t, 16), metavar="HEX",
                         help="with --hbm1: every wake's 51 carries this ELVSS offset (84-8C; E40: 8B)")
     parser.add_argument("--wake-fixes", action="store_true",

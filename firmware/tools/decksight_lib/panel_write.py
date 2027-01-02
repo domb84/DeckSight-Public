@@ -24,9 +24,7 @@ use, with the same parameter counts.
 import argparse
 import os
 import re
-import subprocess
 import sys
-import time
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -151,25 +149,16 @@ EXPERIMENTS.update({
     # B7 OTP is F3 C0 C0 1B 1B 00 00 (Data Remap already enabled at 0.9375x), C0=00, C2=00 00 02 81 06 DD, C3=20 40 80.
     "irc-remap-half": (((12, 0xB7, (0xA3, 0x00, 0x00, 0x1B, 0x1B, 0x00, 0x00)),),
                        "Group 12 B7 Data Remap: DT_RM_GAIN1/2=0x200 (0.50x code, ~22% light), DT_BOIS_SEL=1, DT_RM_EN=1",
-                       "until a full shutdown or irc-remap-default"),
+                       "while selected (Sleep In reloads group 12 from OTP; select off + one wake restores normal)"),
     "irc-remap-off": (((12, 0xB7, (0xF2, 0xC0, 0xC0, 0x1B, 0x1B, 0x00, 0x00)),),
                       "Group 12 B7 Data Remap: DT_RM_EN=0 (disables OTP L255->L239 remap)",
-                      "until a full shutdown or irc-remap-default"),
+                      "while selected (Sleep In reloads group 12 from OTP; select off + one wake restores normal)"),
     "irc-remap-default": (((12, 0xB7, (0xF3, 0xC0, 0xC0, 0x1B, 0x1B, 0x00, 0x00)),),
                           "DeckSight OTP Group 12 B7 read back 2027-01-01",
-                          "until a full shutdown (it is the power-up value)"),
-    "irc-9b-check-0": (((12, 0x9B, (0x00,)), (12, 0xC6, (0x33, 0xFF, 0xFF) * 5), (12, 0x9B, (0x00,))),
-                       "Group 12 C6 (GC0) bytes 0-14 = 0x3FF (unity), then 9B reset to 0",
-                       "until a full shutdown"),
-    "irc-9b-check-1": (((12, 0x9B, (0x0F,)), (12, 0xC6, (0x22, 0x00, 0x00) * 5), (12, 0x9B, (0x00,))),
-                       "Group 12 C6 (GC0) bytes 15-29 = 0x200 via 9B 0F offset, then 9B reset to 0",
-                       "until a full shutdown"),
-    "irc-gc-on": (((12, 0xC2, (0x07, 0xFF, 0x07, 0xFF, 0x07, 0xFF)), (12, 0xC3, (0x20, 0x50, 0x90)), (12, 0xC0, (0x01,))),
-                  "Group 12 IRC-GC on: pin DBV0, APL_SET=0x20/0x50/0x90 (~12.5/31/56%), GC_EN=1 (load C6-C8 first!)",
-                  "until a full shutdown or irc-gc-off"),
+                          "while selected (Sleep In reloads group 12 from OTP; select off + one wake restores normal)"),
     "irc-gc-off": (((12, 0xC0, (0x00,)), (12, 0xC2, (0x00, 0x00, 0x02, 0x81, 0x06, 0xDD)), (12, 0xC3, (0x20, 0x40, 0x80))),
                    "Group 12 IRC-GC off + DeckSight OTP C2/C3 read back 2027-01-01",
-                   "until a full shutdown (it is the power-up value)"),
+                   "while selected (Sleep In reloads group 12 from OTP; select off + one wake restores normal)"),
     "irc-gc-only": (((12, 0xC0, (0x01,)),),
                     "Single-wake check: GC_EN=1 with OTP 0x7FF tables (set brightness slider ~25-30% first)",
                     "while selected (Sleep In reloads group 12 from OTP; select off + one wake restores normal)"),
@@ -333,96 +322,6 @@ def parse_osc(text):
     return int(text, 16)
 
 
-def pack_flat_gc_table(tap):
-    """Pack one 11-bit IRC-GC gain (0..0x7FF; 0x400 = 1.0x, 0x3FF = unity reset) into 54 bytes (36 taps)."""
-    if not isinstance(tap, int) or isinstance(tap, bool) or not 0 <= tap <= 0x7FF:
-        raise WriteError(f"{tap!r}: IRC-GC tap must be 0..0x7FF (0..2047)")
-    b0 = ((tap & 0x700) >> 4) | ((tap & 0x700) >> 8)
-    b1 = tap & 0xFF
-    return bytes((b0, b1, b1)) * 18
-
-
-def irc_table_chunks(reg, tap):
-    """Split one 54-byte group 12 GC table (0xC6..0xCE) into <=26-byte wake lists using 9B parameter offsets.
-    Each wake list ends with 9B 00 so the offset never leaks into the rest of the wake sequence."""
-    if not 0xC6 <= reg <= 0xCE:
-        raise WriteError(f"{reg:#04x}: expected GC table register 0xC6..0xCE")
-    table = pack_flat_gc_table(tap)
-    chunks = []
-    for off in range(0, len(table), 15):
-        part = tuple(table[off:off + 15])
-        chunks.append(((12, 0x9B, (off,)), (12, reg, part), (12, 0x9B, (0x00,))))
-    return tuple(chunks)
-
-
-def parse_tap(text):
-    """Parse an 11-bit IRC-GC tap in hex (0x3FF) or decimal (1023)."""
-    try:
-        val = int(text, 0)
-    except ValueError as err:
-        raise WriteError(f"{text!r}: give an integer tap 0..0x7FF (e.g. 0x3FF or 512)") from err
-    if not 0 <= val <= 0x7FF:
-        raise WriteError(f"{text!r}: IRC-GC tap must be 0..0x7FF (0..2047)")
-    return val
-
-
-def parse_apl(text):
-    """Parse 3 comma-separated hex bytes for group 12 C3 (APL_SET0..2)."""
-    parts = [p.strip() for p in text.split(",")]
-    if len(parts) != 3 or not all(re.fullmatch(r"[0-9A-Fa-f]{1,2}", p) for p in parts):
-        raise WriteError(f"{text!r}: give 3 comma-separated hex bytes, e.g. 20,50,90")
-    return tuple(int(p, 16) for p in parts)
-
-
-def build_irc_load_steps(gc0, gc1, gc2, apl, enable=False):
-    """Build validated <=TESTS_LIST_MAX wake lists to load flat C6/C7/C8 (DBV0) and optionally enable IRC-GC."""
-    steps = []
-    for reg, tap in ((0xC6, gc0), (0xC7, gc1), (0xC8, gc2)):
-        steps.extend(irc_table_chunks(reg, tap))
-    if enable:
-        steps.append(((12, 0xC2, (0x07, 0xFF, 0x07, 0xFF, 0x07, 0xFF)), (12, 0xC3, tuple(apl)), (12, 0xC0, (0x01,))))
-    for step in steps:
-        ocm_patch.encode_writes(step, ocm_patch.TESTS_LIST_MAX)
-    return steps
-
-
-def cmd_irc_load(bridge, args):
-    gc0, gc1, gc2 = parse_tap(args.gc0), parse_tap(args.gc1), parse_tap(args.gc2)
-    apl = parse_apl(args.apl)
-    steps = build_irc_load_steps(gc0, gc1, gc2, apl, args.enable)
-    total = len(steps)
-    enabled_ok = False
-    try:
-        for i, step in enumerate(steps, 1):
-            label = "enable IRC-GC" if args.enable and i == total else f"chunk {i}/{total}"
-            before = sent_count(bridge)
-            how = send_list(bridge, step)
-            print(f"[{i}/{total}] armed ({how}) {label}: {describe(step)}", flush=True)
-            if args.wake_cmd:
-                res = subprocess.run(args.wake_cmd, shell=True)
-                if res.returncode != 0:
-                    print(f"  warning: --wake-cmd exited {res.returncode}", flush=True)
-            else:
-                print("  trigger one panel wake now (change refresh rate or screen off/on)...", flush=True)
-            deadline = time.monotonic() + args.timeout
-            while time.monotonic() < deadline:
-                if (sent_count(bridge) - before) % 256 > 0:
-                    break
-                time.sleep(0.25)
-            else:
-                raise WriteError(f"timed out after {args.timeout:.0f}s waiting for wake on step {i}/{total}")
-            print(f"  sent ({label})", flush=True)
-        enabled_ok = args.enable
-    finally:
-        if not enabled_ok:
-            send_list(bridge, [])
-            print("panel-write list cleared (off).")
-        else:
-            print("IRC-GC enabled (volatile RAM, cleared on power-off).")
-            print("To turn off: sudo python3 firmware/tools/decksight.py panel-write try irc-gc-off")
-            print("  (wake once), then: sudo python3 firmware/tools/decksight.py panel-write select off")
-
-
 def cmd_osc(bridge, args):
     value = parse_osc(args.value)
     writes = [(0x0F, 0xCE, (value,))]
@@ -456,15 +355,6 @@ def main(argv=None):
     sel.add_argument("preset", choices=[name for name, _ in ocm_patch.WRITE_PRESETS] + ["off"])
     lst = sub.add_parser("list", help="send your own values to the presets' registers")
     lst.add_argument("entries", nargs="+", metavar="GROUP:CMD:P1,P2,...")
-    irc = sub.add_parser("irc-load", help="load flat group 12 C6-C8 (GC0-GC2, DBV0) via 9B offsets")
-    irc.add_argument("--gc0", default="0x3FF", help="APL0 tap 0..0x7FF (default 0x3FF = unity)")
-    irc.add_argument("--gc1", default="0x300", help="APL1 tap 0..0x7FF (default 0x300 = 0.75x)")
-    irc.add_argument("--gc2", default="0x200", help="APL2 tap 0..0x7FF (default 0x200 = 0.50x)")
-    irc.add_argument("--apl", default="20,50,90", help="3 hex bytes for C3 APL_SET0..2 (default 20,50,90)")
-    irc.add_argument("--enable", action="store_true", help="pin DBV0 and set C0=01 after loading C6-C8")
-    irc.add_argument("--wake-cmd", default="", help="optional shell command run to trigger each wake")
-    irc.add_argument("--timeout", type=float, default=60.0, help="seconds to wait per wake (default 60)")
-    irc.add_argument("--dry-run", action="store_true", help="print all chunks and sizes without sudo")
     args = parser.parse_args(argv)
     if args.command == "presets":
         for number, (name, writes) in enumerate(ocm_patch.WRITE_PRESETS, 1):
@@ -481,15 +371,6 @@ def main(argv=None):
             parse_osc(args.value)
         if args.command == "list":              # check before touching anything
             ocm_patch.encode_writes([parse_entry(e) for e in args.entries], ocm_patch.TESTS_LIST_MAX)
-        if args.command == "irc-load":
-            gc0, gc1, gc2 = parse_tap(args.gc0), parse_tap(args.gc1), parse_tap(args.gc2)
-            apl = parse_apl(args.apl)
-            steps = build_irc_load_steps(gc0, gc1, gc2, apl, args.enable)
-            if args.dry_run:
-                for i, step in enumerate(steps, 1):
-                    raw = ocm_patch.encode_writes(step, ocm_patch.TESTS_LIST_MAX)
-                    print(f"  [{i}/{len(steps)}] ({len(raw)}B) {describe(step)}")
-                return 0
     except (WriteError, ocm_patch.PatchError) as error:
         sys.exit(f"error: {error}")
     if os.geteuid() != 0:
@@ -500,7 +381,7 @@ def main(argv=None):
         sys.exit(f"error: {error}")
     try:
         {"status": cmd_status, "select": cmd_select, "list": cmd_list, "try": cmd_try,
-         "osc": cmd_osc, "when": cmd_when, "irc-load": cmd_irc_load}[args.command](bridge, args)
+         "osc": cmd_osc, "when": cmd_when}[args.command](bridge, args)
     except (WriteError, OSError) as error:
         sys.exit(f"error: {error}")
     finally:
