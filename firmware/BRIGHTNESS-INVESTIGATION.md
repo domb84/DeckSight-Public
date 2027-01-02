@@ -487,7 +487,9 @@ Two sub-blocks exist inside group 12:
   3 DBV thresholds × 3 APL thresholds), each a 9×4 spatial mesh of 36 × 11-bit
   gain taps (`0..2047`, unity `1024`, unity reset `0x3FF`). `C5` holds the 4-bit
   RGB weights for per-frame APL (default `58 03`: 5/16 R, 8/16 G, 3/16 B), `C3`
-  holds `APL_SET0..2` (0-255), and `C2` holds `DBV_SET0..2` (`DBV >> 1`).
+  holds `APL_SET0..2` (0-255), and `C2` holds `DBV_SET0..2` (`DBV >> 2`, verified
+  in `Gamma3512.dll` `GC_Tune1` IL and on hardware — 13-bit DBV shifted right
+  by 2).
   Setting all 36 taps of a table to the same flat value gives spatially uniform
   attenuation with no shading across the panel (**INF**). Because `IRC` sits
   before gamma/TCON and scales pixel code (in `GC_Tune1`,
@@ -508,7 +510,7 @@ Two sub-blocks exist inside group 12:
   - `B7 = F3 C0 C0 1B 1B 00 00` (Data Remap is **already enabled in factory OTP**:
     `DT_RM_EN=1`, `DT_BOIS_SEL=1`, `GAIN1=GAIN2=0x3C0` = `0.9375×`, `L255 -> L239`).
   - `BF = 00 00 09 00 14 00 17`, `C0 = 00`, `C1 = 01`.
-  - `C2 = 00 00 02 81 06 DD` (`DBV0 = 0x000`, `DBV1 = 0x502`, `DBV2 = 0xDBA`).
+  - `C2 = 00 00 02 81 06 DD` (`DBV0 = 0x000`, `DBV1 = 0x0A04`, `DBV2 = 0x1B74`).
   - `C3 = 20 40 80` (`12.5% / 25% / 50%`), `C4 = 3F FF FF FF`, `C5 = 58 03`.
   - `C6` bytes `0..48` are all `77 FF FF` (`0x7FF` = max `2×` gain).
   - `D0 = 00 00`, `D1 = 00 00`, `D3 = 00 00 00 00 00` (`IRC-FP` registers exist
@@ -531,17 +533,31 @@ Two sub-blocks exist inside group 12:
     black background (~4% APL, `GC6` active), and immediately dimmed the
     bottom-left corner (where taps `0..5` sit on the rotated 9×4 bilinear mesh)
     when toggling the background to full white (100% APL, `GC8` active).
+- **Full 54-byte flat-table bridge ROM prototype (`ocm_patch.py --irc-abl hdr`):**
+  - All nine 54-byte flat `C6`-`CE` tables stream cleanly through the ANX7580 TX
+    FIFO on cold boot and every wake; flat `0x400` unity looks clean and uniform
+    across the whole panel with zero blobs or clipping.
+  - Pinning `DBV2` (`C2 = 00..00`) confirmed uniform full-screen APL dimming
+    across the entire display (visible even on the taskbar outside a windowed
+    browser).
+  - With corrected `DBV >> 2` thresholds (`0x0A00 / 0x0C80 / 0x0F80` ->
+    `02 80 03 20 03 E0`), `APL_SET = 20 58 A0`, `GC3`-`GC5` = `400/390/330`,
+    `GC6`-`GC8` = `400/350/2D0`, and Fix v3.8's `8B` ELVSS:
+    - **`0x0C80` (~700 nits small window)** and **`0x0DAA` (~800 nits small
+      window, top of Band 1 `-3.0 V`)** both survived a sudden black -> **100%
+      full-white** flash cleanly with **zero rolling bars** (**HW**).
+    - **`0x0F80` (~950-1000 nits small window, Band 0 `-4.0 V`)** showed rolling
+      bars on 100% full white (clearing immediately on black), matching the
+      Band-0 `-4.0 V` power cliff from §7.4.
 
 **What remains to test:**
 
-- Full 54-byte flat `C6`-`CE` tables sent from bridge ROM (`ocm_patch.py`, since
-  each register exceeds the 28-byte RAM test list) — confirming uniform
-  full-screen attenuation with no shading and smooth transitions across
-  `APL_SET0..2`.
-- Full-white vs small-window brightness and the rolling-bar limit at higher DBV
-  (`0x0DAA` / `0x0FFF`).
+- Per-level `51h` byte 5 ELVSS in Band 0 (`>= 0x0DBB`, §10.2) to see if
+  `0x0F80` also holds full white bar-free.
+- Extending the bridge brightness table / EDID peak for ~800-nit real-world HDR
+  in Game Mode and Desktop Mode.
 - `B7` Data Remap off vs OTP.
-- Per-level `51h` byte 5 ELVSS (§10.2).
+- Long-duration stability plus camera/power measurements.
 
 ### 10.2 Dynamic per-level ELVSS (`51h` byte 5), paired with `IRC`
 
@@ -574,11 +590,12 @@ black here ([POWER-REFERENCE.md](POWER-REFERENCE.md#dont-read-group-4)).
 1. **Done (HW, 2027-01-01):** Read-only `panel-read` dump of group 12 (`B7`,
    `BF`, `C0`-`C5`, start of `C6`, `D0`-`D3`), group 2 `BE`, and group `A`
    (`B2`, `B5`), skipping group 4.
-2. **Proof-of-concept done (HW, 2027-01-01):** Volatile-RAM `B7` Data Remap and
-   partial `CE` (`GC8`) `IRC-GC` APL-switching check in video bypass mode
-   (`48 03`). **Next:** full 54-byte flat-table bridge ROM prototype
-   (`ocm_patch.py`), measuring uniform full-screen attenuation, peak highlight
-   nits, and the full-white rolling-bar edge at higher DBV.
-3. **Pending:** Per-level `51h` byte 5 test across band boundaries (especially
-   `>= 0x0DBB`), checking for blinks, colour shifts, and the full-grey bar edge
-   from §7.4.
+2. **Full flat-table prototype done (HW, 2027-01-01):** Volatile-RAM `B7` Data
+   Remap, partial `CE`, and full 54-byte flat-table bridge ROM (`ocm_patch.py
+   --irc-abl hdr`) verified in video bypass mode (`48 03`). With `DBV >> 2`
+   thresholds and `8B` ELVSS, **`0x0C80` (~700 nits)** and **`0x0DAA` (~800
+   nits, Band 1)** both hold sudden 100% full white with zero rolling bars;
+   `0x0F80` (Band 0 `-4.0 V`) still bars on full white.
+3. **Next:** Per-level `51h` byte 5 ELVSS test in Band 0 (`>= 0x0DBB`,
+   checking for blinks, colour shifts, and whether `0x0F80` holds full white
+   bar-free), then extended brightness table / EDID peak for ~800-nit HDR.

@@ -257,10 +257,11 @@ Best first.
    restarts.
 7. **Group 12 (`9F 0C`) `IRC` hardware APL/OPR limiting and per-level `51h` ELVSS**
    (**HW/REF/INF**): see [BRIGHTNESS-INVESTIGATION.md](BRIGHTNESS-INVESTIGATION.md) §10 and
-   [PANEL-REFERENCE.md](PANEL-REFERENCE.md) §5.5. Group 12 OTP readback and live `IRC-GC`
-   APL-dependent attenuation in video bypass mode `48 03` are now confirmed on the Deck
-   (`Sleep In` reloads group 12 from OTP, so overrides must run on every wake). Full 54-byte
-   flat-table bridge ROM testing and per-level `51h` byte 5 ELVSS remain to test.
+   [PANEL-REFERENCE.md](PANEL-REFERENCE.md) §5.5. Full 54-byte flat `IRC-GC` tables loaded from
+   bridge ROM (`ocm_patch.py --irc-abl hdr`) with `DBV >> 2` thresholds and `8B` ELVSS now hold
+   sudden 100% full-white flashes cleanly with zero rolling bars up to `0x0DAA` (~800 nits, top
+   of Band 1); `0x0F80` (Band 0 `-4.0 V`) still bars on full white. Band-0 per-level `51h` byte 5
+   ELVSS and extending the bridge brightness table / EDID peak for ~800-nit HDR are next.
 
 Changing ELVSS per brightness band (group 4) could do better than one offset, but the group is
 [risky to touch](#dont-read-group-4) and our panel's values are unknown.
